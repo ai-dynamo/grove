@@ -52,6 +52,7 @@ func (r *Reconciler) reconcileSpec(ctx context.Context, logger logr.Logger, pcs 
 	}
 	reconcileStepFns := []ctrlcommon.ReconcileStepFn[grovecorev1beta1.PodCliqueSet]{
 		r.ensureFinalizer,
+		r.ensureCurrentControllerRevision,
 		syncResources,
 		r.updateObservedGeneration,
 	}
