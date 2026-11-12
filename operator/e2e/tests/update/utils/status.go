@@ -34,6 +34,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -203,6 +204,55 @@ func AssertGenerationHashConverged(tc *testctx.TestContext) {
 			tc.T.Fatalf("PodCliqueScalingGroup %s did not converge to generation hash %s, got %v", pcsg.Name, want, pcsg.Status.CurrentPodCliqueSetGenerationHash)
 		}
 	}
+	AssertRevisionsConverged(tc)
+}
+
+// AssertRevisionsConverged waits until the PodCliqueSet's CurrentRevision equals its UpdateRevision, and every
+// PodClique and PodCliqueScalingGroup of the workload carries that revision label. The PodCliqueSet status moves
+// after its children, so this polls.
+func AssertRevisionsConverged(tc *testctx.TestContext) {
+	tc.T.Helper()
+	var reason error
+	err := wait.PollUntilContextTimeout(tc.Ctx, 2*time.Second, time.Minute, true, func(ctx context.Context) (bool, error) {
+		reason = revisionsNotConverged(ctx, tc)
+		return reason == nil, nil
+	})
+	if err != nil {
+		tc.T.Fatalf("revisions did not converge: %v", reason)
+	}
+}
+
+// revisionsNotConverged returns why the workload's revisions have not converged, or nil.
+func revisionsNotConverged(ctx context.Context, tc *testctx.TestContext) error {
+	pcs := &grovev1beta1.PodCliqueSet{}
+	if err := tc.Client.Get(ctx, client.ObjectKey{Name: tc.Workload.Name, Namespace: tc.Namespace}, pcs); err != nil {
+		return err
+	}
+	revision := pcs.Status.UpdateRevision
+	if revision == "" || pcs.Status.CurrentRevision != revision {
+		return fmt.Errorf("PodCliqueSet %s current revision %q, update revision %q", pcs.Name, pcs.Status.CurrentRevision, revision)
+	}
+	inNamespace := client.InNamespace(tc.Namespace)
+	matchingPCS := client.MatchingLabels{apicommon.LabelPartOfKey: pcs.Name}
+	var pclqList grovev1beta1.PodCliqueList
+	if err := tc.Client.List(ctx, &pclqList, inNamespace, matchingPCS); err != nil {
+		return err
+	}
+	for _, pclq := range pclqList.Items {
+		if label := pclq.Labels[apicommon.LabelPodCliqueSetRevision]; label != revision {
+			return fmt.Errorf("PodClique %s revision label %q, want %q", pclq.Name, label, revision)
+		}
+	}
+	var pcsgList grovev1beta1.PodCliqueScalingGroupList
+	if err := tc.Client.List(ctx, &pcsgList, inNamespace, matchingPCS); err != nil {
+		return err
+	}
+	for _, pcsg := range pcsgList.Items {
+		if label := pcsg.Labels[apicommon.LabelPodCliqueSetRevision]; label != revision {
+			return fmt.Errorf("PodCliqueScalingGroup %s revision label %q, want %q", pcsg.Name, label, revision)
+		}
+	}
+	return nil
 }
 
 // WaitForGenerationHashChange waits until the PodCliqueSet's Status.CurrentGenerationHash differs from

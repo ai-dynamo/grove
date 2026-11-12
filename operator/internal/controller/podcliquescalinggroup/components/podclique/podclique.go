@@ -75,6 +75,8 @@ const (
 	errCodeSyncPCSGPodIndexOffsets                       grovecorev1beta1.ErrorCode = "ERR_SYNC_PCSG_POD_INDEX_OFFSETS"
 	errCodeCreatePCSGExpectationsStoreKey                grovecorev1beta1.ErrorCode = "ERR_CREATE_PODCLIQUESCALINGGROUP_EXPECTATIONS_STORE_KEY"
 	errCodeReconcileReplicaPlacement                     grovecorev1beta1.ErrorCode = "ERR_RECONCILE_PCSG_REPLICA_PLACEMENT"
+	errCodeResolveMemberRevision                         grovecorev1beta1.ErrorCode = "ERR_RESOLVE_MEMBER_REVISION"
+	errCodeRelabelPodClique                              grovecorev1beta1.ErrorCode = "ERR_RELABEL_PODCLIQUE"
 )
 
 var (
@@ -403,10 +405,10 @@ func getLabelsToDeletePCSGReplicaIndexPCLQs(pcsName, pcsgName, pcsgReplicaIndex 
 }
 
 // getPCSGTemplateNumPods calculates the total number of pods across all PodCliques in the PodCliqueScalingGroup template
-func (r _resource) getPCSGTemplateNumPods(pcs *grovecorev1beta1.PodCliqueSet, pcsg *grovecorev1beta1.PodCliqueScalingGroup) int {
+func (r _resource) getPCSGTemplateNumPods(template *grovecorev1beta1.PodCliqueSetTemplateSpec, pcsg *grovecorev1beta1.PodCliqueScalingGroup) int {
 	var pcsgTemplateNumPods int
-	pcMap := make(map[string]*grovecorev1beta1.PodCliqueTemplateSpec, len(pcs.Spec.Template.Cliques))
-	for _, pclqTemplateSpec := range pcs.Spec.Template.Cliques {
+	pcMap := make(map[string]*grovecorev1beta1.PodCliqueTemplateSpec, len(template.Cliques))
+	for _, pclqTemplateSpec := range template.Cliques {
 		pcMap[pclqTemplateSpec.Name] = pclqTemplateSpec
 	}
 	for _, pclqTemplateName := range pcsg.Spec.CliqueNames {
@@ -483,7 +485,9 @@ func (r _resource) buildResource(logger logr.Logger, ss *syncSnapshot, pcsgRepli
 			),
 		)
 	}
-	pclqTemplateSpec, ok := lo.Find(pcs.Spec.Template.Cliques, func(pclqTemplateSpec *grovecorev1beta1.PodCliqueTemplateSpec) bool {
+	preserveRevision := pclqExists && componentutils.ShouldPreservePCSReplicaRevision(pcs, pcsReplicaIndex)
+	target := ss.targetRevisionForMember(pclq, pclqExists, preserveRevision)
+	pclqTemplateSpec, ok := lo.Find(target.template.Cliques, func(pclqTemplateSpec *grovecorev1beta1.PodCliqueTemplateSpec) bool {
 		return strings.HasSuffix(pclq.Name, pclqTemplateSpec.Name)
 	})
 	if !ok {
@@ -515,8 +519,8 @@ func (r _resource) buildResource(logger logr.Logger, ss *syncSnapshot, pcsgRepli
 		)
 	}
 
-	preserveRevision := pclqExists && componentutils.ShouldPreservePCSReplicaRevision(pcs, pcsReplicaIndex)
 	runningPodTemplateHash := pclq.Labels[apicommon.LabelPodTemplateHash]
+	runningRevision := pclq.Labels[apicommon.LabelPodCliqueSetRevision]
 	resourceGenerationHash := pclq.Labels[apicommon.LabelPodCliqueSetGenerationHash]
 	if preserveRevision {
 		// Migrate an existing resource using only its previously reconciled generation.
@@ -524,11 +528,19 @@ func (r _resource) buildResource(logger logr.Logger, ss *syncSnapshot, pcsgRepli
 			resourceGenerationHash = *pclq.Status.CurrentPodCliqueSetGenerationHash
 		}
 	} else {
-		resourceGenerationHash = *pcs.Status.CurrentGenerationHash
+		resourceGenerationHash = target.generationHash
 	}
-	pclq.Labels = getLabels(pcs, pcsReplicaIndex, pcsg, pcsgReplicaIndex, pclqObjectKey, pclqTemplateSpec, podGangName)
-	if preserveRevision && runningPodTemplateHash != "" {
-		pclq.Labels[apicommon.LabelPodTemplateHash] = runningPodTemplateHash
+	pclq.Labels = getLabels(pcs, pcsReplicaIndex, pcsg, pcsgReplicaIndex, pclqObjectKey, pclqTemplateSpec, podGangName, target.podTemplateHash(pclqTemplateSpec))
+	revision := target.name
+	if preserveRevision {
+		// A preserved member keeps the Pods it runs.
+		if runningPodTemplateHash != "" {
+			pclq.Labels[apicommon.LabelPodTemplateHash] = runningPodTemplateHash
+		}
+		revision = runningRevision
+	}
+	if revision != "" {
+		pclq.Labels[apicommon.LabelPodCliqueSetRevision] = revision
 	}
 	componentutils.SetMaterializedPCSGenerationHash(&pclq.ObjectMeta, resourceGenerationHash)
 	pclq.Annotations = maps.Clone(pclqTemplateSpec.Annotations)
@@ -560,7 +572,7 @@ func (r _resource) buildResource(logger logr.Logger, ss *syncSnapshot, pcsgRepli
 	} else {
 		pclq.Spec = *pclqTemplateSpec.Spec.DeepCopy()
 	}
-	pcsgTemplateNumPods := r.getPCSGTemplateNumPods(pcs, pcsg)
+	pcsgTemplateNumPods := r.getPCSGTemplateNumPods(target.template, pcsg)
 	r.addEnvironmentVariablesToPodContainerSpecs(pclq, pcsgTemplateNumPods)
 
 	// Inject MNNVL resourceClaims: resolve group hierarchically (PCLQ → PCSG).
@@ -644,7 +656,7 @@ func getPodCliqueSelectorLabels(pcsgObjectMeta metav1.ObjectMeta) map[string]str
 }
 
 // getLabels constructs the complete set of labels for a PodClique including Grove-specific, component, and template labels
-func getLabels(pcs *grovecorev1beta1.PodCliqueSet, pcsReplicaIndex int, pcsg *grovecorev1beta1.PodCliqueScalingGroup, pcsgReplicaIndex int, pclqObjectKey client.ObjectKey, pclqTemplateSpec *grovecorev1beta1.PodCliqueTemplateSpec, podGangName string) map[string]string {
+func getLabels(pcs *grovecorev1beta1.PodCliqueSet, pcsReplicaIndex int, pcsg *grovecorev1beta1.PodCliqueScalingGroup, pcsgReplicaIndex int, pclqObjectKey client.ObjectKey, pclqTemplateSpec *grovecorev1beta1.PodCliqueTemplateSpec, podGangName, podTemplateHash string) map[string]string {
 	pclqComponentLabels := map[string]string{
 		apicommon.LabelAppNameKey:                        pclqObjectKey.Name,
 		apicommon.LabelComponentKey:                      apicommon.LabelComponentNamePodCliqueScalingGroupPodClique,
@@ -652,7 +664,7 @@ func getLabels(pcs *grovecorev1beta1.PodCliqueSet, pcsReplicaIndex int, pcsg *gr
 		apicommon.LabelPodGang:                           podGangName,
 		apicommon.LabelPodCliqueSetReplicaIndex:          strconv.Itoa(pcsReplicaIndex),
 		apicommon.LabelPodCliqueScalingGroupReplicaIndex: strconv.Itoa(pcsgReplicaIndex),
-		apicommon.LabelPodTemplateHash:                   componentutils.ComputePCLQPodTemplateHash(pclqTemplateSpec, pcs.Spec.Template.PriorityClassName),
+		apicommon.LabelPodTemplateHash:                   podTemplateHash,
 	}
 
 	return lo.Assign(

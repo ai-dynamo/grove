@@ -108,32 +108,28 @@ func GetPCSGsByPCSReplicaIndex(ctx context.Context, cl client.Client, pcsObjMeta
 	return GroupPCSGsByPCSReplicaIndex(pcsgs)
 }
 
-// GetPCLQTemplateHashes generates the Pod template hash for all PCLQs in a PCSG. Returns a map of [PCLQ Name : PodTemplateHas]
-func GetPCLQTemplateHashes(pcs *grovecorev1beta1.PodCliqueSet, pcsg *grovecorev1beta1.PodCliqueScalingGroup) map[string]string {
-	pclqTemplateSpecs := make([]*grovecorev1beta1.PodCliqueTemplateSpec, 0, len(pcsg.Spec.CliqueNames))
-	for _, cliqueName := range pcsg.Spec.CliqueNames {
-		pclqTemplateSpec := FindPodCliqueTemplateSpecByName(pcs, cliqueName)
-		if pclqTemplateSpec == nil {
-			continue
-		}
-		pclqTemplateSpecs = append(pclqTemplateSpecs, pclqTemplateSpec)
-	}
-	cliqueTemplateSpecHashes := make(map[string]string, len(pclqTemplateSpecs))
+// GetPCLQTemplateHashes maps the FQN of every expected member PodClique of the PCSG to the pod template hash of its
+// clique. hashByClique is keyed by clique name, see ResolvePCSGPodTemplateHashes.
+func GetPCLQTemplateHashes(pcsg *grovecorev1beta1.PodCliqueScalingGroup, hashByClique map[string]string) map[string]string {
+	cliqueTemplateSpecHashes := make(map[string]string, int(pcsg.Spec.Replicas)*len(hashByClique))
 	for pcsgReplicaIndex := range int(pcsg.Spec.Replicas) {
-		for _, pclqTemplateSpec := range pclqTemplateSpecs {
-			pclqFQN := apicommon.GeneratePodCliqueName(apicommon.ResourceNameReplica{Name: pcsg.Name, Replica: pcsgReplicaIndex}, pclqTemplateSpec.Name)
-			cliqueTemplateSpecHashes[pclqFQN] = ComputePCLQPodTemplateHash(pclqTemplateSpec, pcs.Spec.Template.PriorityClassName)
+		for _, cliqueName := range pcsg.Spec.CliqueNames {
+			podTemplateHash, ok := hashByClique[cliqueName]
+			if !ok {
+				continue
+			}
+			pclqFQN := apicommon.GeneratePodCliqueName(apicommon.ResourceNameReplica{Name: pcsg.Name, Replica: pcsgReplicaIndex}, cliqueName)
+			cliqueTemplateSpecHashes[pclqFQN] = podTemplateHash
 		}
 	}
 	return cliqueTemplateSpecHashes
 }
 
-// GetPCLQsInPCSGPendingUpdate collects the PodClique FQNs that are pending updates.
-// It identifies PCLQ pending update by comparing the current PodTemplateHash label on an existing PCLQ with that of
-// a computed PodTemplateHash from the latest PodCliqueSet resource.
-func GetPCLQsInPCSGPendingUpdate(pcs *grovecorev1beta1.PodCliqueSet, pcsg *grovecorev1beta1.PodCliqueScalingGroup, existingPCLQs []grovecorev1beta1.PodClique) []string {
+// GetPCLQsInPCSGPendingUpdate collects the PodClique FQNs that are pending updates. A PodClique is pending when its
+// pod template hash label differs from the hash of its clique in hashByClique.
+func GetPCLQsInPCSGPendingUpdate(pcsg *grovecorev1beta1.PodCliqueScalingGroup, hashByClique map[string]string, existingPCLQs []grovecorev1beta1.PodClique) []string {
 	pclqFQNsPendingUpdate := make([]string, 0, len(existingPCLQs))
-	expectedPCLQPodTemplateHashes := GetPCLQTemplateHashes(pcs, pcsg)
+	expectedPCLQPodTemplateHashes := GetPCLQTemplateHashes(pcsg, hashByClique)
 	for _, existingPCLQ := range existingPCLQs {
 		existingPodTemplateHash := existingPCLQ.Labels[apicommon.LabelPodTemplateHash]
 		expectedPodTemplateHash := expectedPCLQPodTemplateHashes[existingPCLQ.Name]

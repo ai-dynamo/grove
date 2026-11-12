@@ -11169,12 +11169,14 @@ spec:
                 type: array
               currentGenerationHash:
                 description: |-
-                  CurrentGenerationHash is a hash value generated out of a collection of fields in a PodCliqueSet.
-                  Since only a subset of fields is taken into account when generating the hash, not every change in the PodCliqueSetSpec will
-                  be accounted for when generating this hash value. A field in PodCliqueSetSpec is included if a change to it triggers
-                  a rolling recreate of PodCliques and/or PodCliqueScalingGroups.
-                  Only if this value is not nil and the newly computed hash value is different from the persisted CurrentGenerationHash value
-                  then an update needs to be triggered.
+                  CurrentGenerationHash identifies the generation that replicas are updated to.
+                  It changes only when an update starts. An update starts when UpdateRevision changes a pod template or the
+                  scheduling configuration.
+                type: string
+              currentRevision:
+                description: |-
+                  CurrentRevision is the name of the ControllerRevision that every replica runs.
+                  It moves to UpdateRevision once no update is in progress and every replica is updated.
                 type: string
               hpaPodSelector:
                 description: |-
@@ -11525,6 +11527,10 @@ spec:
                     format: int32
                     type: integer
                 type: object
+              updateRevision:
+                description: UpdateRevision is the name of the ControllerRevision
+                  that stores spec.template.
+                type: string
               updatedReplicas:
                 default: 0
                 description: UpdatedReplicas is the number of replicas that have been
@@ -22660,12 +22666,14 @@ spec:
                 type: array
               currentGenerationHash:
                 description: |-
-                  CurrentGenerationHash is a hash value generated out of a collection of fields in a PodCliqueSet.
-                  Since only a subset of fields is taken into account when generating the hash, not every change in the PodCliqueSetSpec will
-                  be accounted for when generating this hash value. A field in PodCliqueSetSpec is included if a change to it triggers
-                  a rolling recreate of PodCliques and/or PodCliqueScalingGroups.
-                  Only if this value is not nil and the newly computed hash value is different from the persisted CurrentGenerationHash value
-                  then an update needs to be triggered.
+                  CurrentGenerationHash identifies the generation that replicas are updated to.
+                  It changes only when an update starts. An update starts when UpdateRevision changes a pod template or the
+                  scheduling configuration.
+                type: string
+              currentRevision:
+                description: |-
+                  CurrentRevision is the name of the ControllerRevision that every replica runs.
+                  It moves to UpdateRevision once no update is in progress and every replica is updated.
                 type: string
               hpaPodSelector:
                 description: |-
@@ -22932,6 +22940,10 @@ spec:
                     format: int32
                     type: integer
                 type: object
+              updateRevision:
+                description: UpdateRevision is the name of the ControllerRevision
+                  that stores spec.template.
+                type: string
               updatedReplicas:
                 default: 0
                 description: UpdatedReplicas is the number of replicas that have been

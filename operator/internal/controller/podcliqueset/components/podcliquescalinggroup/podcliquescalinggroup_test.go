@@ -57,7 +57,7 @@ func TestBuildResourcePreservesUnreconciledPriorGeneration(t *testing.T) {
 	require.NoError(t, grovecorev1beta1.AddToScheme(scheme))
 	r := _resource{scheme: scheme}
 	build := func(c *grovecorev1beta1.PodCliqueScalingGroup, index int, exists bool) {
-		require.NoError(t, r.buildResource(c, pcs, index, cfg, exists))
+		require.NoError(t, r.buildResource(c, pcs, index, cfg, exists, nil))
 	}
 
 	build(child, 1, false)
@@ -156,7 +156,7 @@ func TestBuildResourceGenerationAndRevision(t *testing.T) {
 			scheme := runtime.NewScheme()
 			require.NoError(t, grovecorev1beta1.AddToScheme(scheme))
 			r := _resource{scheme: scheme}
-			require.NoError(t, r.buildResource(child, pcs, tc.index, cfg, tc.exists))
+			require.NoError(t, r.buildResource(child, pcs, tc.index, cfg, tc.exists, nil))
 			assert.Equal(t, tc.wantMarker, child.Labels[apicommon.LabelPodCliqueSetGenerationHash])
 			if tc.wantMarker == "" {
 				assert.NotContains(t, child.Labels, apicommon.LabelPodCliqueSetGenerationHash)
@@ -845,7 +845,7 @@ func TestBuildResourceSetsGenerationHashAnnotationForOnDelete(t *testing.T) {
 	require.NoError(t, grovecorev1beta1.AddToScheme(scheme))
 	r := &_resource{scheme: scheme}
 
-	err := r.buildResource(pcsg, pcs, 3, pcsgConfig, false)
+	err := r.buildResource(pcsg, pcs, 3, pcsgConfig, false, nil)
 
 	require.NoError(t, err)
 	assert.Equal(t, testPCSGenerationHash,
@@ -867,7 +867,7 @@ func TestBuildResourceOmitsGenerationHashAnnotationForAutomaticUpdate(t *testing
 	require.NoError(t, grovecorev1beta1.AddToScheme(scheme))
 	r := &_resource{scheme: scheme}
 
-	err := r.buildResource(pcsg, pcs, 3, pcsgConfig, false)
+	err := r.buildResource(pcsg, pcs, 3, pcsgConfig, false, nil)
 
 	require.NoError(t, err)
 	assert.NotContains(t, pcsg.Annotations, apicommonconstants.AnnotationOnDeletePodCliqueSetGenerationHash)
@@ -1092,6 +1092,7 @@ func TestBuildResourceReportsControllerReferenceError(t *testing.T) {
 
 	err := r.buildResource(
 		pcsg, pcs, 0, pcs.Spec.Template.PodCliqueScalingGroupConfigs[0], true,
+		nil,
 	)
 
 	var referenceError *groveerr.GroveError
@@ -1210,7 +1211,7 @@ func TestBuildResource(t *testing.T) {
 			}
 
 			tc.pcs.Status.CurrentGenerationHash = new(testPCSGenerationHash)
-			err := r.buildResource(pcsg, tc.pcs, tc.pcsReplica, *tc.pcsgCfg, false)
+			err := r.buildResource(pcsg, tc.pcs, tc.pcsReplica, *tc.pcsgCfg, false, nil)
 			assert.NoError(t, err)
 
 			if tc.validate != nil {
@@ -1326,7 +1327,7 @@ func TestBuildResource_MNNVLAnnotationPropagation(t *testing.T) {
 			}
 
 			pcs.Status.CurrentGenerationHash = new(testPCSGenerationHash)
-			err := r.buildResource(pcsg, pcs, 0, pcsgCfg, false)
+			err := r.buildResource(pcsg, pcs, 0, pcsgCfg, false, nil)
 			require.NoError(t, err)
 
 			if tc.expectedAnnotations != nil {

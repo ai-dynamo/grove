@@ -37,6 +37,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -56,6 +57,7 @@ func TestNew(t *testing.T) {
 	// Tests creating a new operator instance
 	scheme := runtime.NewScheme()
 	require.NoError(t, grovecorev1beta1.AddToScheme(scheme))
+	require.NoError(t, appsv1.AddToScheme(scheme))
 	require.NoError(t, corev1.AddToScheme(scheme))
 
 	client := fake.NewClientBuilder().WithScheme(scheme).Build()
@@ -116,6 +118,7 @@ func TestSyncPersistsScaleOutFromZeroAndPopulatesState(t *testing.T) {
 	initializePCSGenerationBaseline(pcs, schedulingHash, generationHash)
 	scheme := runtime.NewScheme()
 	require.NoError(t, grovecorev1beta1.AddToScheme(scheme))
+	require.NoError(t, appsv1.AddToScheme(scheme))
 	require.NoError(t, corev1.AddToScheme(scheme))
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(scheme).
@@ -125,6 +128,7 @@ func TestSyncPersistsScaleOutFromZeroAndPopulatesState(t *testing.T) {
 	r := &_resource{clk: clocktesting.NewFakeClock(time.Unix(1000, 0).UTC()),
 		client:                        fakeClient,
 		eventRecorder:                 &record.FakeRecorder{},
+		generationHashExpectations:    &pcsexpectations.GenerationHashes{},
 		scalingProgressExpectations:   &pcsexpectations.ScalingProgress{},
 		currentlyUpdatingExpectations: &pcsexpectations.CurrentlyUpdating{},
 	}
@@ -162,6 +166,7 @@ func TestSyncGathersEachReplicaResourceTypeOnceForCoherentUpdate(t *testing.T) {
 	pcs.Status.UpdateProgress.TargetSchedulingConfigurationHash = new(schedulingHash)
 	scheme := runtime.NewScheme()
 	require.NoError(t, grovecorev1beta1.AddToScheme(scheme))
+	require.NoError(t, appsv1.AddToScheme(scheme))
 	require.NoError(t, corev1.AddToScheme(scheme))
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(scheme).
@@ -175,6 +180,7 @@ func TestSyncGathersEachReplicaResourceTypeOnceForCoherentUpdate(t *testing.T) {
 	r := &_resource{clk: clocktesting.NewFakeClock(time.Unix(1000, 0).UTC()),
 		client:                        countingClient,
 		eventRecorder:                 &record.FakeRecorder{},
+		generationHashExpectations:    &pcsexpectations.GenerationHashes{},
 		scalingProgressExpectations:   &pcsexpectations.ScalingProgress{},
 		currentlyUpdatingExpectations: &pcsexpectations.CurrentlyUpdating{},
 	}
@@ -185,6 +191,8 @@ func TestSyncGathersEachReplicaResourceTypeOnceForCoherentUpdate(t *testing.T) {
 
 	assert.Equal(t, pcssync.Result{RequeueAfter: new(constants.InformerCacheSyncRetryInterval), StopAndRequeue: true}, result)
 	assert.Equal(t, map[string]int{
+		// Adopting the PodCliqueSet records its first ControllerRevision.
+		"ControllerRevisionList":    1,
 		"PodCliqueList":             1,
 		"PodCliqueScalingGroupList": 1,
 		"ServiceList":               1,
@@ -248,6 +256,7 @@ func TestSync(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			scheme := runtime.NewScheme()
 			require.NoError(t, grovecorev1beta1.AddToScheme(scheme))
+			require.NoError(t, appsv1.AddToScheme(scheme))
 			require.NoError(t, corev1.AddToScheme(scheme))
 
 			existingObjs := append(slices.Clone(tc.existingObjs), tc.pcs)
@@ -299,8 +308,8 @@ func TestSyncGenerationBaselineStopsBeforeResourceDiscovery(t *testing.T) {
 	assert.Equal(t, new("legacy-target"), storedPCS.Status.CurrentGenerationHash)
 	assert.NotNil(t, storedPCS.Status.AppliedSchedulingConfigurationHash)
 	assert.Nil(t, storedPCS.Status.UpdateProgress)
-	assert.False(t, generationExpectations.ClearIfSatisfied(pcs.ObjectMeta, new("legacy-target"), nil))
-	assert.True(t, generationExpectations.ClearIfSatisfied(storedPCS.ObjectMeta, storedPCS.Status.CurrentGenerationHash, storedPCS.Status.AppliedSchedulingConfigurationHash))
+	assert.False(t, generationExpectations.ClearIfSatisfied(pcs.ObjectMeta, new("legacy-target"), nil, ""))
+	assert.True(t, generationExpectations.ClearIfSatisfied(storedPCS.ObjectMeta, storedPCS.Status.CurrentGenerationHash, storedPCS.Status.AppliedSchedulingConfigurationHash, storedPCS.Status.UpdateRevision))
 }
 
 // TestSyncGenerationFailureIsolationAndRetry verifies that a failed supersession status update stops
@@ -377,7 +386,7 @@ func TestSyncGenerationFailureIsolationAndRetry(t *testing.T) {
 			require.ErrorAs(t, failedErr, &groveError)
 			assert.ErrorIs(t, groveError.Cause, conflict)
 			assert.Equal(t, before, pcs, "a failed generation patch must leave the original PCS unchanged")
-			assert.True(t, reconciler.generationHashExpectations.ClearIfSatisfied(pcs.ObjectMeta, nil, nil), "a failed status write must not record a generation expectation")
+			assert.True(t, reconciler.generationHashExpectations.ClearIfSatisfied(pcs.ObjectMeta, nil, nil, ""), "a failed status write must not record a generation expectation")
 			assert.True(t, currentlyUpdatingExpectations.ClearIfSatisfied(pcs.ObjectMeta, nil), "a failed status write must not record an update-selection expectation")
 
 			require.NoError(t, errorRecorder.RecordErrors(t.Context(), pcs, &failedResult))
@@ -411,8 +420,8 @@ func TestSyncGenerationFailureIsolationAndRetry(t *testing.T) {
 			assert.Equal(t, tc.wantRetiredSourcePCSReplicaIndices, updatedProgress.Replacement.RetiredSourceReplicaIndices)
 			assert.Nil(t, updatedProgress.Replacement.SourceCleanupCompletedAt)
 			assert.Nil(t, updatedProgress.UpdateEndedAt)
-			assert.False(t, reconciler.generationHashExpectations.ClearIfSatisfied(pcs.ObjectMeta, before.Status.CurrentGenerationHash, before.Status.AppliedSchedulingConfigurationHash))
-			assert.True(t, reconciler.generationHashExpectations.ClearIfSatisfied(updatedPCS.ObjectMeta, updatedPCS.Status.CurrentGenerationHash, updatedPCS.Status.AppliedSchedulingConfigurationHash))
+			assert.False(t, reconciler.generationHashExpectations.ClearIfSatisfied(pcs.ObjectMeta, before.Status.CurrentGenerationHash, before.Status.AppliedSchedulingConfigurationHash, before.Status.UpdateRevision))
+			assert.True(t, reconciler.generationHashExpectations.ClearIfSatisfied(updatedPCS.ObjectMeta, updatedPCS.Status.CurrentGenerationHash, updatedPCS.Status.AppliedSchedulingConfigurationHash, updatedPCS.Status.UpdateRevision))
 			assert.False(t, currentlyUpdatingExpectations.ClearIfSatisfied(updatedPCS.ObjectMeta, before.Status.UpdateProgress.CurrentlyUpdating))
 			assert.True(t, currentlyUpdatingExpectations.ClearIfSatisfied(updatedPCS.ObjectMeta, updatedPCS.Status.UpdateProgress.CurrentlyUpdating))
 		})
@@ -457,7 +466,7 @@ func TestSyncCombinesGenerationScalingAndUpdateSelection(t *testing.T) {
 						SubResourcePatch: func(ctx context.Context, cl client.Client, name string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
 							patches++
 							assert.Equal(t, before, pcs, "planning must not mutate the original")
-							assert.True(t, r.generationHashExpectations.ClearIfSatisfied(pcs.ObjectMeta, nil, nil), "expectations must follow persistence")
+							assert.True(t, r.generationHashExpectations.ClearIfSatisfied(pcs.ObjectMeta, nil, nil, ""), "expectations must follow persistence")
 							assert.True(t, r.scalingProgressExpectations.ClearIfSatisfied(pcs.ObjectMeta, nil))
 							assert.True(t, r.currentlyUpdatingExpectations.ClearIfSatisfied(pcs.ObjectMeta, nil))
 							return cl.SubResource(name).Patch(ctx, obj, patch, opts...)
@@ -495,7 +504,7 @@ func TestSyncCombinesGenerationScalingAndUpdateSelection(t *testing.T) {
 					assert.Equal(t, stored.Status, pcs.Status)
 					assert.False(t, r.scalingProgressExpectations.ClearIfSatisfied(pcs.ObjectMeta, before.Status.ScalingProgress))
 					assert.True(t, r.scalingProgressExpectations.ClearIfSatisfied(pcs.ObjectMeta, stored.Status.ScalingProgress))
-					assert.True(t, r.generationHashExpectations.ClearIfSatisfied(pcs.ObjectMeta, stored.Status.CurrentGenerationHash, stored.Status.AppliedSchedulingConfigurationHash))
+					assert.True(t, r.generationHashExpectations.ClearIfSatisfied(pcs.ObjectMeta, stored.Status.CurrentGenerationHash, stored.Status.AppliedSchedulingConfigurationHash, stored.Status.UpdateRevision))
 					assert.True(t, r.currentlyUpdatingExpectations.ClearIfSatisfied(pcs.ObjectMeta, stored.Status.UpdateProgress.CurrentlyUpdating))
 					for _, child := range children[1:] {
 						require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(child), &grovecorev1beta1.PodClique{}), "planning must not delete a child")
@@ -559,7 +568,7 @@ func TestSyncGangTerminationFollowsProgressBarrier(t *testing.T) {
 				assertGroveErrorCode(t, err, errCodeUpdatePCSStatus)
 				assert.Equal(t, before, pcs)
 				assert.Empty(t, r.eventRecorder.(*record.FakeRecorder).Events)
-				assert.True(t, r.generationHashExpectations.ClearIfSatisfied(pcs.ObjectMeta, nil, nil))
+				assert.True(t, r.generationHashExpectations.ClearIfSatisfied(pcs.ObjectMeta, nil, nil, ""))
 				assert.True(t, r.scalingProgressExpectations.ClearIfSatisfied(pcs.ObjectMeta, nil))
 				assert.True(t, r.currentlyUpdatingExpectations.ClearIfSatisfied(pcs.ObjectMeta, nil))
 				return
@@ -569,7 +578,7 @@ func TestSyncGangTerminationFollowsProgressBarrier(t *testing.T) {
 			require.NotNil(t, pcs.Status.ScalingProgress)
 			require.Len(t, pcs.Status.ScalingProgress.ScaleInReplicaIndices, 1)
 			require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(pcs), pcs))
-			require.True(t, r.generationHashExpectations.ClearIfSatisfied(pcs.ObjectMeta, pcs.Status.CurrentGenerationHash, pcs.Status.AppliedSchedulingConfigurationHash))
+			require.True(t, r.generationHashExpectations.ClearIfSatisfied(pcs.ObjectMeta, pcs.Status.CurrentGenerationHash, pcs.Status.AppliedSchedulingConfigurationHash, pcs.Status.UpdateRevision))
 			require.True(t, r.scalingProgressExpectations.ClearIfSatisfied(pcs.ObjectMeta, pcs.Status.ScalingProgress))
 			require.True(t, r.currentlyUpdatingExpectations.ClearIfSatisfied(pcs.ObjectMeta, pcs.Status.UpdateProgress.CurrentlyUpdating))
 			persisted := pcs.DeepCopy()
@@ -633,7 +642,7 @@ func TestSyncPlanningFailureDiscardsPreparedProgress(t *testing.T) {
 			assert.Zero(t, writes)
 			assert.Equal(t, &pcssync.State{ExpectedReplicaIndices: []int{99}}, state)
 			assert.Empty(t, r.eventRecorder.(*record.FakeRecorder).Events)
-			assert.True(t, r.generationHashExpectations.ClearIfSatisfied(pcs.ObjectMeta, nil, nil))
+			assert.True(t, r.generationHashExpectations.ClearIfSatisfied(pcs.ObjectMeta, nil, nil, ""))
 			assert.True(t, r.scalingProgressExpectations.ClearIfSatisfied(pcs.ObjectMeta, nil))
 			assert.True(t, r.currentlyUpdatingExpectations.ClearIfSatisfied(pcs.ObjectMeta, nil))
 		})

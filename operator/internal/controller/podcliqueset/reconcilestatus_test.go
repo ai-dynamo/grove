@@ -1238,3 +1238,40 @@ func pcsgName(replicaIndex int) string {
 		return ""
 	}
 }
+
+func TestMutateCurrentRevision(t *testing.T) {
+	tests := []struct {
+		name            string
+		updateProgress  *grovecorev1beta1.PodCliqueSetUpdateProgress
+		updatedReplicas int32
+		want            string
+	}{
+		{name: "moves once every replica is updated", updatedReplicas: 2, want: "update"},
+		{name: "waits for every replica", updatedReplicas: 1, want: "current"},
+		{
+			name:            "waits for an active update",
+			updateProgress:  &grovecorev1beta1.PodCliqueSetUpdateProgress{UpdateStartedAt: metav1.Now()},
+			updatedReplicas: 2,
+			want:            "current",
+		},
+		{
+			name:            "moves after an ended update",
+			updateProgress:  &grovecorev1beta1.PodCliqueSetUpdateProgress{UpdateStartedAt: metav1.Now(), UpdateEndedAt: new(metav1.Now())},
+			updatedReplicas: 2,
+			want:            "update",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pcs := testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, "uid").WithReplicas(2).Build()
+			pcs.Status.CurrentRevision = "current"
+			pcs.Status.UpdateRevision = "update"
+			pcs.Status.UpdateProgress = tc.updateProgress
+			pcs.Status.UpdatedReplicas = tc.updatedReplicas
+
+			mutateCurrentRevision(pcs)
+
+			assert.Equal(t, tc.want, pcs.Status.CurrentRevision)
+		})
+	}
+}

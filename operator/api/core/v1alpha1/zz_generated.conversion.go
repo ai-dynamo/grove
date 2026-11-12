@@ -1208,6 +1208,8 @@ func autoConvert_v1alpha1_PodCliqueSetStatus_To_v1beta1_PodCliqueSetStatus(in *P
 	// WARNING: in.PodGangStatutes requires manual conversion: does not exist in peer-type
 	out.CurrentGenerationHash = (*string)(unsafe.Pointer(in.CurrentGenerationHash))
 	out.AppliedSchedulingConfigurationHash = (*string)(unsafe.Pointer(in.AppliedSchedulingConfigurationHash))
+	out.CurrentRevision = in.CurrentRevision
+	out.UpdateRevision = in.UpdateRevision
 	out.UpdateProgress = (*v1beta1.PodCliqueSetUpdateProgress)(unsafe.Pointer(in.UpdateProgress))
 	out.ScalingProgress = (*v1beta1.PodCliqueSetScalingProgress)(unsafe.Pointer(in.ScalingProgress))
 	return nil
@@ -1223,6 +1225,8 @@ func autoConvert_v1beta1_PodCliqueSetStatus_To_v1alpha1_PodCliqueSetStatus(in *v
 	out.Selector = (*string)(unsafe.Pointer(in.Selector))
 	out.CurrentGenerationHash = (*string)(unsafe.Pointer(in.CurrentGenerationHash))
 	out.AppliedSchedulingConfigurationHash = (*string)(unsafe.Pointer(in.AppliedSchedulingConfigurationHash))
+	out.CurrentRevision = in.CurrentRevision
+	out.UpdateRevision = in.UpdateRevision
 	out.UpdateProgress = (*PodCliqueSetUpdateProgress)(unsafe.Pointer(in.UpdateProgress))
 	out.ScalingProgress = (*PodCliqueSetScalingProgress)(unsafe.Pointer(in.ScalingProgress))
 	return nil

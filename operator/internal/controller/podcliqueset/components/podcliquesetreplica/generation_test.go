@@ -182,14 +182,18 @@ func TestPreparePCSGenerationChange(t *testing.T) {
 				tc.configure(pcs)
 			}
 			before := pcs.DeepCopy()
-			r := &_resource{}
+			r := &_resource{client: testutils.SetupFakeClient(pcs.DeepCopy())}
 
 			baselineInitialized, err := r.preparePCSGenerationChange(t.Context(), pcs, reconcileTime)
 
 			require.NoError(t, err)
 			assert.False(t, baselineInitialized, "a genuine update must not be mistaken for baseline initialization")
+			assert.NotEmpty(t, pcs.Status.UpdateRevision, "the update revision must be recorded")
 			if !tc.wantUpdate {
-				assert.Equal(t, before, pcs)
+				// Adopting a PodCliqueSet without an update revision only records the revisions.
+				adopted := pcs.DeepCopy()
+				adopted.Status.UpdateRevision, adopted.Status.CurrentRevision = "", ""
+				assert.Equal(t, before, adopted)
 				return
 			}
 			_, targetSchedulingHash, combinedHash := computePCSHashes(pcs)
@@ -218,7 +222,7 @@ func TestBaselineDoesNotSwallowNewWorkloadEdit(t *testing.T) {
 	legacyHash, _, _ := computePCSHashes(pcs)
 	pcs.Status.CurrentGenerationHash = new(legacyHash)
 	pcs.Spec.Template.Cliques[0].Annotations = map[string]string{"revision": "new"}
-	r := &_resource{}
+	r := &_resource{client: testutils.SetupFakeClient(pcs.DeepCopy())}
 	reconcileTime := metav1.NewTime(time.Unix(200, 0).UTC())
 
 	initialized, err := r.preparePCSGenerationChange(t.Context(), pcs, reconcileTime)

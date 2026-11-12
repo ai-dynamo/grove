@@ -53,3 +53,18 @@ func TestComputeHash(t *testing.T) {
 	assert.Equal(t, ComputeHash(podSpec1, podSpec2), ComputeHash(podSpec1, podSpec2))
 	assert.NotEqual(t, ComputeHash(struct{ Value string }{Value: "one"}), ComputeHash(struct{ Value string }{Value: "two"}))
 }
+
+// TestComputeHashWithSalt tests that a hash salt changes every hash and keeps it deterministic.
+func TestComputeHashWithSalt(t *testing.T) {
+	podSpec := &corev1.PodTemplateSpec{
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "container-1", Image: "image:v1"}}},
+	}
+	unsalted := ComputeHash(podSpec)
+
+	hashSalt = "e2e"
+	t.Cleanup(func() { hashSalt = "" })
+
+	salted := ComputeHash(podSpec)
+	assert.NotEqual(t, unsalted, salted)
+	assert.Equal(t, salted, ComputeHash(podSpec))
+}

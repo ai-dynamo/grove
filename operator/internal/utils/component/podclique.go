@@ -237,10 +237,10 @@ func IsPCLQUpdateComplete(pcs *grovecorev1beta1.PodCliqueSet, pclq *grovecorev1b
 	// A PodCliqueSet without a current generation hash has no target for its children to converge to, so
 	// no PodClique can be complete. computePCLQsStatus reaches here for a freshly created PodCliqueSet
 	// before its first generation hash is recorded.
-	if pcs.Status.CurrentGenerationHash == nil {
+	if !HasPCLQMaterializedCurrentGeneration(pcs, pclq) {
 		return false
 	}
-	expectedPodTemplateHash, err := GetExpectedPCLQPodTemplateHash(pcs, pclq.ObjectMeta)
+	expectedPodTemplateHash, err := GetPCLQTargetPodTemplateHash(pcs, pclq)
 	if err != nil || expectedPodTemplateHash == "" {
 		return false
 	}
@@ -258,8 +258,40 @@ func IsPCLQUpdateComplete(pcs *grovecorev1beta1.PodCliqueSet, pclq *grovecorev1b
 		!IsPCLQRollingUpdateInProgress(pclq)
 }
 
-// GetExpectedPCLQPodTemplateHash finds the matching PodCliqueTemplateSpec from the PodCliqueSet and computes the pod template hash for the PCLQ pod spec.
+// HasPCLQMaterializedCurrentGeneration reports whether the owner has written the PodClique for the current
+// PodCliqueSet generation. The owner writes the generation and pod template hash labels together. A PodClique
+// without a generation label was written by an older operator and counts as current.
+func HasPCLQMaterializedCurrentGeneration(pcs *grovecorev1beta1.PodCliqueSet, pclq *grovecorev1beta1.PodClique) bool {
+	if pcs.Status.CurrentGenerationHash == nil {
+		return false
+	}
+	materialized := pclq.Labels[apicommon.LabelPodCliqueSetGenerationHash]
+	return materialized == "" || materialized == *pcs.Status.CurrentGenerationHash
+}
+
+// GetPCLQTargetPodTemplateHash returns the pod template hash of the current PodCliqueSet generation for the PodClique.
+// It is the label hash once the owner has written the current generation. A PodClique without a generation label
+// gets the hash of its clique in the PodCliqueSet template, since its label can predate the generation.
+func GetPCLQTargetPodTemplateHash(pcs *grovecorev1beta1.PodCliqueSet, pclq *grovecorev1beta1.PodClique) (string, error) {
+	if pclq.Labels[apicommon.LabelPodCliqueSetGenerationHash] != "" {
+		return GetExpectedPCLQPodTemplateHash(pcs, pclq.ObjectMeta)
+	}
+	return computePCLQPodTemplateHashFromPCS(pcs, pclq.ObjectMeta)
+}
+
+// GetExpectedPCLQPodTemplateHash returns the pod template hash that the Pods of the PodClique must run. It is the
+// grove.io/pod-template-hash label that the owner writes together with the spec. The owner changes it only when
+// the clique's pod template changes, so it is never recomputed here. A PodClique without the label gets the hash of
+// its clique in the PodCliqueSet template.
 func GetExpectedPCLQPodTemplateHash(pcs *grovecorev1beta1.PodCliqueSet, pclqObjectMeta metav1.ObjectMeta) (string, error) {
+	if podTemplateHash := pclqObjectMeta.Labels[apicommon.LabelPodTemplateHash]; podTemplateHash != "" {
+		return podTemplateHash, nil
+	}
+	return computePCLQPodTemplateHashFromPCS(pcs, pclqObjectMeta)
+}
+
+// computePCLQPodTemplateHashFromPCS computes the pod template hash of the PodClique's clique in the PodCliqueSet template.
+func computePCLQPodTemplateHashFromPCS(pcs *grovecorev1beta1.PodCliqueSet, pclqObjectMeta metav1.ObjectMeta) (string, error) {
 	cliqueName, err := GetPodCliqueNameFromPodCliqueFQN(pclqObjectMeta)
 	if err != nil {
 		return "", err

@@ -83,7 +83,7 @@ func TestMutateCurrentGenerationRequiresGroupMaterialization(t *testing.T) {
 				pcs.Status.CurrentGenerationHash = nil
 			}
 			before := pcsg.DeepCopy()
-			mutateCurrentPodCliqueSetGenerationHash(logr.Discard(), pcs, pcsg, members)
+			mutateCurrentPodCliqueSetGenerationHash(logr.Discard(), pcs, pcsg, specHashByClique(pcs, pcsg), members)
 			if tc.wantAdvance {
 				assert.Equal(t, new("S1"), pcsg.Status.CurrentPodCliqueSetGenerationHash)
 			} else {
@@ -784,7 +784,7 @@ func TestPCSGMutateReplicasWritesUpdateProgressCounts(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			mutateReplicas(logr.Discard(), pcs, tt.pcsg, tt.pclqsPerReplica(t, tt.pcsg))
+			mutateReplicas(logr.Discard(), pcs, tt.pcsg, specHashByClique(pcs, tt.pcsg), tt.pclqsPerReplica(t, tt.pcsg))
 
 			if !tt.wantWritten {
 				require.Nil(t, tt.pcsg.Status.UpdateProgress, "UpdateProgress must remain nil")
@@ -807,7 +807,7 @@ func TestCountPCSGReplicaUpdatedPCLQs(t *testing.T) {
 	pcsg := testutils.NewPodCliqueScalingGroupBuilder("test-pcsg", "test-ns", "test-pcs", 0).
 		WithReplicas(1).
 		WithCliqueNames([]string{"frontend"}).Build()
-	expectedHashes := componentutils.GetPCLQTemplateHashes(pcs, pcsg)
+	expectedHashes := componentutils.GetPCLQTemplateHashes(pcsg, specHashByClique(pcs, pcsg))
 	mk := func(currHash *string, terminating bool) grovecorev1beta1.PodClique {
 		p := testutils.NewPCSGPodCliqueBuilder("test-pcsg-0-frontend", "test-ns", "test-pcs", "test-pcsg", 0, 0).Build()
 		if currHash != nil {
@@ -911,7 +911,7 @@ func TestHavePCSGPodCliquesConverged(t *testing.T) {
 			if tt.mutate != nil && len(pclqs) > 0 {
 				tt.mutate(&pclqs[0])
 			}
-			assert.Equal(t, tt.want, havePCSGPodCliquesConverged(pcs, pcsg, pclqs))
+			assert.Equal(t, tt.want, havePCSGPodCliquesConverged(pcs, pcsg, specHashByClique(pcs, pcsg), pclqs))
 		})
 	}
 }
@@ -1316,7 +1316,7 @@ func pcsgChildName(pcsgName string, replicaIndex int, cliqueName string) string 
 
 func markPCSGPCLQConverged(t testing.TB, pcs *grovecorev1beta1.PodCliqueSet, pcsg *grovecorev1beta1.PodCliqueScalingGroup, pclq *grovecorev1beta1.PodClique, generationHash string) *grovecorev1beta1.PodClique {
 	t.Helper()
-	expectedHashes := componentutils.GetPCLQTemplateHashes(pcs, pcsg)
+	expectedHashes := componentutils.GetPCLQTemplateHashes(pcsg, specHashByClique(pcs, pcsg))
 	expectedTemplateHash, ok := expectedHashes[pclq.Name]
 	require.True(t, ok, "expected template hash for %s", pclq.Name)
 	if pclq.Labels == nil {
@@ -1342,4 +1342,15 @@ func assertCondition(t *testing.T, pcsg *grovecorev1beta1.PodCliqueScalingGroup,
 	require.NotNil(t, condition, "MinAvailableBreached condition should exist")
 	isBreached := condition.Status == metav1.ConditionTrue
 	assert.Equal(t, expectBreached, isBreached, "condition breach status mismatch")
+}
+
+// specHashByClique returns the pod template hash of each member clique of the PCSG, computed from spec.template.
+func specHashByClique(pcs *grovecorev1beta1.PodCliqueSet, pcsg *grovecorev1beta1.PodCliqueScalingGroup) map[string]string {
+	hashes := make(map[string]string, len(pcsg.Spec.CliqueNames))
+	for _, cliqueName := range pcsg.Spec.CliqueNames {
+		if cliqueTemplate := componentutils.FindPodCliqueTemplateSpecByName(pcs, cliqueName); cliqueTemplate != nil {
+			hashes[cliqueName] = componentutils.ComputePCLQPodTemplateHash(cliqueTemplate, pcs.Spec.Template.PriorityClassName)
+		}
+	}
+	return hashes
 }

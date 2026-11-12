@@ -72,7 +72,13 @@ func (r *Reconciler) reconcileStatus(ctx context.Context, logger logr.Logger, pc
 	// Replica-index strays (idx >= Spec.Replicas) are also dropped for hygiene, though
 	// mutateReplicas already ignores them via its [0, Spec.Replicas) loop bounds.
 	pclqsPerPCSGReplica = pruneStrayPCSGPCLQs(pcsg, pclqsPerPCSGReplica)
-	mutateReplicas(logger, pcs, pcsg, pclqsPerPCSGReplica)
+	existingPCLQs := lo.Flatten(lo.Values(pclqsPerPCSGReplica))
+	hashByClique, err := componentutils.ResolvePCSGPodTemplateHashes(ctx, r.client, pcs, &pcs.Spec.Template, pcsg, existingPCLQs)
+	if err != nil {
+		logger.Error(err, "failed to resolve the pod template hashes of PodCliqueScalingGroup members")
+		return ctrlcommon.ReconcileWithErrors(fmt.Sprintf("failed to resolve the pod template hashes of members of PodCliqueScalingGroup: %q", client.ObjectKeyFromObject(pcsg)), err)
+	}
+	mutateReplicas(logger, pcs, pcsg, hashByClique, pclqsPerPCSGReplica)
 	mutateMinAvailableBreachedCondition(logger, pcsg, pclqsPerPCSGReplica)
 	progressDeadline, err := progressDeadlineForPCSG(pcs, pcsg)
 	if err != nil {
@@ -86,7 +92,7 @@ func (r *Reconciler) reconcileStatus(ctx context.Context, logger logr.Logger, pc
 		return ctrlcommon.ReconcileWithErrors("failed to update selector for PodCliqueScalingGroup", err)
 	}
 
-	mutateCurrentPodCliqueSetGenerationHash(logger, pcs, pcsg, lo.Flatten(lo.Values(pclqsPerPCSGReplica)))
+	mutateCurrentPodCliqueSetGenerationHash(logger, pcs, pcsg, hashByClique, existingPCLQs)
 
 	// Patch only when the mutators changed the status. The API server no-ops an identical write, but
 	// it still receives, decodes and validates the request. Skipping avoids that cost. equality.Semantic
@@ -107,13 +113,14 @@ func (r *Reconciler) reconcileStatus(ctx context.Context, logger logr.Logger, pc
 // mutateReplicas updates the PodCliqueScalingGroup status with replica counts based on constituent PodClique states.
 // It also derives child-PCLQ update progress counts when an update is in flight. The iteration is bounded to
 // expected replica indexes [0, Spec.Replicas) — the caller has already pruned stray children — so counters stay
-// consistent with the spec-derived totals during scale-down.
-func mutateReplicas(logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, pcsg *grovecorev1beta1.PodCliqueScalingGroup, pclqsPerPCSGReplica map[int][]grovecorev1beta1.PodClique) {
+// consistent with the spec-derived totals during scale-down. hashByClique holds the expected pod template hash of
+// each member clique.
+func mutateReplicas(logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, pcsg *grovecorev1beta1.PodCliqueScalingGroup, hashByClique map[string]string, pclqsPerPCSGReplica map[int][]grovecorev1beta1.PodClique) {
 	pcsg.Status.Replicas = pcsg.Spec.Replicas
 	var scheduledReplicas, availableReplicas, updatedReplicas, updatedPCLQs, totalPCLQs int32
 	cliqueNamesPerReplica := int32(len(pcsg.Spec.CliqueNames))
 	currentPCSGenerationHash := pcs.Status.CurrentGenerationHash
-	expectedPCLQPodTemplateHashes := componentutils.GetPCLQTemplateHashes(pcs, pcsg)
+	expectedPCLQPodTemplateHashes := componentutils.GetPCLQTemplateHashes(pcsg, hashByClique)
 	for replicaIndex := 0; replicaIndex < int(pcsg.Spec.Replicas); replicaIndex++ {
 		pclqs := pclqsPerPCSGReplica[replicaIndex]
 		isScheduled, isAvailable, isUpdated := computeReplicaStatus(logger, currentPCSGenerationHash, expectedPCLQPodTemplateHashes, replicaIndex, len(pcsg.Spec.CliqueNames), pclqs)
@@ -389,7 +396,7 @@ func mutateSelector(pcs *grovecorev1beta1.PodCliqueSet, pcsg *grovecorev1beta1.P
 }
 
 // mutateCurrentPodCliqueSetGenerationHash updates the current generation hash when all PodCliques are updated and no rolling update is in progress
-func mutateCurrentPodCliqueSetGenerationHash(logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, pcsg *grovecorev1beta1.PodCliqueScalingGroup, existingPCLQs []grovecorev1beta1.PodClique) {
+func mutateCurrentPodCliqueSetGenerationHash(logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, pcsg *grovecorev1beta1.PodCliqueScalingGroup, hashByClique map[string]string, existingPCLQs []grovecorev1beta1.PodClique) {
 	// Member convergence cannot advance a group whose own scheduling template is still frozen.
 	if componentutils.IsPCSReplicaRecreationInProgress(pcs) {
 		if pcs.Status.CurrentGenerationHash == nil ||
@@ -397,7 +404,7 @@ func mutateCurrentPodCliqueSetGenerationHash(logger logr.Logger, pcs *grovecorev
 			return
 		}
 	}
-	pclqFQNsPendingUpdate := componentutils.GetPCLQsInPCSGPendingUpdate(pcs, pcsg, existingPCLQs)
+	pclqFQNsPendingUpdate := componentutils.GetPCLQsInPCSGPendingUpdate(pcsg, hashByClique, existingPCLQs)
 	if len(pclqFQNsPendingUpdate) > 0 {
 		logger.V(1).Info("Found PodCliques associated to PodCliqueScalingGroup pending update", "pclqFQNsPendingUpdate", pclqFQNsPendingUpdate)
 		return
@@ -409,7 +416,7 @@ func mutateCurrentPodCliqueSetGenerationHash(logger logr.Logger, pcs *grovecorev
 	if pcs.Status.CurrentGenerationHash == nil {
 		return
 	}
-	if !havePCSGPodCliquesConverged(pcs, pcsg, existingPCLQs) {
+	if !havePCSGPodCliquesConverged(pcs, pcsg, hashByClique, existingPCLQs) {
 		return
 	}
 	pcsg.Status.CurrentPodCliqueSetGenerationHash = pcs.Status.CurrentGenerationHash
@@ -418,11 +425,11 @@ func mutateCurrentPodCliqueSetGenerationHash(logger logr.Logger, pcs *grovecorev
 // havePCSGPodCliquesConverged reports whether every expected PodClique in the
 // PodCliqueScalingGroup has reconciled its template and generation hashes to the
 // current PodCliqueSet spec.
-func havePCSGPodCliquesConverged(pcs *grovecorev1beta1.PodCliqueSet, pcsg *grovecorev1beta1.PodCliqueScalingGroup, existingPCLQs []grovecorev1beta1.PodClique) bool {
+func havePCSGPodCliquesConverged(pcs *grovecorev1beta1.PodCliqueSet, pcsg *grovecorev1beta1.PodCliqueScalingGroup, hashByClique map[string]string, existingPCLQs []grovecorev1beta1.PodClique) bool {
 	if pcs.Status.CurrentGenerationHash == nil {
 		return false
 	}
-	expectedPCLQPodTemplateHashes := componentutils.GetPCLQTemplateHashes(pcs, pcsg)
+	expectedPCLQPodTemplateHashes := componentutils.GetPCLQTemplateHashes(pcsg, hashByClique)
 	if len(expectedPCLQPodTemplateHashes) != int(pcsg.Spec.Replicas)*len(pcsg.Spec.CliqueNames) {
 		return false
 	}

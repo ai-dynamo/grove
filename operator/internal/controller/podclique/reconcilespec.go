@@ -79,6 +79,12 @@ func (r *Reconciler) processUpdate(ctx context.Context, logger logr.Logger, pclq
 		return ctrlcommon.ReconcileWithErrors(fmt.Sprintf("could not get owner PodCliqueSet for PodClique: %v", pclqObjectKey), err)
 	}
 
+	// The owner writes the generation and pod template hash labels together. Until it writes the current
+	// generation, the PodClique has no new update target, so starting one would converge to a stale hash.
+	if !componentutils.HasPCLQMaterializedCurrentGeneration(pcs, pclq) {
+		return ctrlcommon.ContinueReconcile()
+	}
+
 	// Handle OnDelete strategy first
 	if !componentutils.IsRollingUpdateStrategy(pcs) {
 		if shouldResetOrTriggerUpdate(pcs, pclq) {
@@ -190,7 +196,7 @@ func shouldResetOrTriggerUpdate(pcs *grovecorev1beta1.PodCliqueSet, pclq *grovec
 
 // initOrResetUpdate initializes or resets the update progress status for the PodClique
 func (r *Reconciler) initOrResetUpdate(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, pclq *grovecorev1beta1.PodClique) error {
-	podTemplateHash, err := componentutils.GetExpectedPCLQPodTemplateHash(pcs, pclq.ObjectMeta)
+	podTemplateHash, err := componentutils.GetPCLQTargetPodTemplateHash(pcs, pclq)
 	if err != nil {
 		return fmt.Errorf("could not update PodClique %s status with update progress: %w", client.ObjectKeyFromObject(pclq), err)
 	}

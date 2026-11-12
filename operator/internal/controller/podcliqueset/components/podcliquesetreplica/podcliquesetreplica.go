@@ -131,11 +131,12 @@ func (r *_resource) Sync(ctx context.Context, logger logr.Logger, pcs *grovecore
 	}
 
 	previousScalingIndices := replicaScalingIndicesFromProgress(pcs.Status.ScalingProgress)
+	statusBeforePatch := pcs.Status.DeepCopy()
 	changed, err := r.patchPCSScalingAndUpdateProgress(ctx, pcs, workingPCS)
 	if err != nil {
 		return pcssync.Result{}, err
 	}
-	if changed {
+	if changed && !isRevisionOnlyStatusChange(statusBeforePatch, &pcs.Status) {
 		r.recordNewScalingSelectionEvents(logger, pcs, previousScalingIndices, replicaScalingIndicesFromProgress(pcs.Status.ScalingProgress))
 		if pcsUpdateCompleted {
 			logger.Info("Rolling update has completed")

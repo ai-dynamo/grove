@@ -345,7 +345,7 @@ func TestGetPCSGTemplateNumPods(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			r := &_resource{}
-			result := r.getPCSGTemplateNumPods(tc.pcs, tc.pcsg)
+			result := r.getPCSGTemplateNumPods(&tc.pcs.Spec.Template, tc.pcsg)
 			assert.Equal(t, tc.expected, result)
 		})
 	}

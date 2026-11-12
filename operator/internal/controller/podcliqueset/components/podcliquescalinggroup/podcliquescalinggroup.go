@@ -50,6 +50,7 @@ const (
 	errCodeSetControllerReference             grovecorev1beta1.ErrorCode = "ERR_SET_CONTROLLER_REFERENCE"
 	errCodeGetPCSReplicaIndex                 grovecorev1beta1.ErrorCode = "ERR_GET_PCS_REPLICA_INDEX"
 	errCodeGroupPCSGsByPCSReplicaIndex        grovecorev1beta1.ErrorCode = "ERR_GROUP_PCSGS_BY_PCS_REPLICA_INDEX"
+	errCodeResolvePCSReplicaRevision          grovecorev1beta1.ErrorCode = "ERR_RESOLVE_PCS_REPLICA_REVISION"
 )
 
 var (
@@ -212,8 +213,28 @@ func (r _resource) createOrUpdatePCSGs(ctx context.Context, logger logr.Logger, 
 		}
 	}
 
+	// A missing PodCliqueScalingGroup of a preserved replica is rebuilt from the revision the replica runs.
+	replicaIndicesWithMissingPCSGs := make([]int, 0, len(expectedReplicaIndices))
+	for _, replicaIndex := range expectedReplicaIndices {
+		for _, pcsgConfig := range pcs.Spec.Template.PodCliqueScalingGroupConfigs {
+			if !existingPCSGFQNs.Has(apicommon.GeneratePodCliqueScalingGroupName(apicommon.ResourceNameReplica{Name: pcs.Name, Replica: replicaIndex}, pcsgConfig.Name)) {
+				replicaIndicesWithMissingPCSGs = append(replicaIndicesWithMissingPCSGs, replicaIndex)
+				break
+			}
+		}
+	}
+	replicaRevisions, err := componentutils.ResolvePCSReplicaRevisions(ctx, r.client, pcs, replicaIndicesWithMissingPCSGs)
+	if err != nil {
+		return groveerr.WrapError(err, errCodeResolvePCSReplicaRevision, component.OperationSync,
+			fmt.Sprintf("Error resolving the revisions of PodCliqueSet %v replicas", client.ObjectKeyFromObject(pcs)))
+	}
+
 	var tasks []utils.Task
 	for _, replicaIndex := range expectedReplicaIndices {
+		var replicaRevision *componentutils.PCSReplicaRevision
+		if revision, ok := replicaRevisions[replicaIndex]; ok {
+			replicaRevision = &revision
+		}
 		for _, pcsgConfig := range pcs.Spec.Template.PodCliqueScalingGroupConfigs {
 			pcsgFQN := apicommon.GeneratePodCliqueScalingGroupName(apicommon.ResourceNameReplica{Name: pcs.Name, Replica: replicaIndex}, pcsgConfig.Name)
 			pcsgObjectKey := client.ObjectKey{Name: pcsgFQN, Namespace: pcs.Namespace}
@@ -221,7 +242,7 @@ func (r _resource) createOrUpdatePCSGs(ctx context.Context, logger logr.Logger, 
 			tasks = append(tasks, utils.Task{
 				Name: fmt.Sprintf("CreateOrUpdatePodCliqueScalingGroup-%s", pcsgObjectKey),
 				Fn: func(ctx context.Context) error {
-					return r.doCreateOrUpdate(ctx, logger, pcs, replicaIndex, pcsgObjectKey, pcsgConfig, pcsgExists)
+					return r.doCreateOrUpdate(ctx, logger, pcs, replicaIndex, pcsgObjectKey, pcsgConfig, pcsgExists, replicaRevision)
 				},
 			})
 		}
@@ -260,12 +281,13 @@ func (r _resource) doCreateOrUpdate(
 	pcsgObjectKey client.ObjectKey,
 	pcsgConfig grovecorev1beta1.PodCliqueScalingGroupConfig,
 	pcsgExists bool,
+	replicaRevision *componentutils.PCSReplicaRevision,
 ) error {
 	logger.V(1).Info("CreateOrUpdate PodCliqueScalingGroup", "objectKey", pcsgObjectKey)
 	pcsg := emptyPodCliqueScalingGroup(pcsgObjectKey)
 
 	_, err := k8sutils.CreateOrPatchSpec(ctx, r.client, pcsg, func() error {
-		return r.buildResource(pcsg, pcs, pcsReplica, pcsgConfig, pcsgExists)
+		return r.buildResource(pcsg, pcs, pcsReplica, pcsgConfig, pcsgExists, replicaRevision)
 	})
 	if err != nil {
 		r.eventRecorder.Eventf(pcs, corev1.EventTypeWarning, constants.ReasonPodCliqueScalingGroupCreateOrUpdateFailed, "Error creating or updating PodCliqueScalingGroup %v: %v", pcsgObjectKey, err)
@@ -299,8 +321,23 @@ func (r _resource) doDelete(ctx context.Context, logger logr.Logger, pcs *grovec
 	return nil
 }
 
-// buildResource configures a PCSG with the desired state from the template.
-func (r _resource) buildResource(pcsg *grovecorev1beta1.PodCliqueScalingGroup, pcs *grovecorev1beta1.PodCliqueSet, pcsReplica int, pcsgConfig grovecorev1beta1.PodCliqueScalingGroupConfig, pcsgExists bool) error {
+// buildResource configures a PCSG with the desired state from the template. A preserved PCSG keeps its spec and
+// revision. A missing PCSG of a preserved replica is rebuilt from replicaRevision, the revision its siblings run, so
+// its members are built from that revision too. Every other PCSG is built from spec.template.
+func (r _resource) buildResource(pcsg *grovecorev1beta1.PodCliqueScalingGroup, pcs *grovecorev1beta1.PodCliqueSet, pcsReplica int, pcsgConfig grovecorev1beta1.PodCliqueScalingGroupConfig, pcsgExists bool, replicaRevision *componentutils.PCSReplicaRevision) error {
+	revision := pcs.Status.UpdateRevision
+	generationHash := *pcs.Status.CurrentGenerationHash
+	if !pcsgExists && replicaRevision != nil {
+		if revisionConfig, ok := lo.Find(replicaRevision.Template.PodCliqueScalingGroupConfigs, func(config grovecorev1beta1.PodCliqueScalingGroupConfig) bool {
+			return config.Name == pcsgConfig.Name
+		}); ok {
+			pcsgConfig = revisionConfig
+			revision = replicaRevision.Name
+			if replicaRevision.GenerationHash != "" {
+				generationHash = replicaRevision.GenerationHash
+			}
+		}
+	}
 	if err := controllerutil.SetControllerReference(pcs, pcsg, r.scheme); err != nil {
 		return groveerr.WrapError(err,
 			errCodeSetControllerReference,
@@ -322,12 +359,16 @@ func (r _resource) buildResource(pcsg *grovecorev1beta1.PodCliqueScalingGroup, p
 		if resourceGenerationHash == "" && pcsg.Status.CurrentPodCliqueSetGenerationHash != nil {
 			resourceGenerationHash = *pcsg.Status.CurrentPodCliqueSetGenerationHash
 		}
+		revision = pcsg.Labels[apicommon.LabelPodCliqueSetRevision]
 	} else {
-		resourceGenerationHash = *pcs.Status.CurrentGenerationHash
+		resourceGenerationHash = generationHash
 		pcsg.Spec.MinAvailable = pcsgConfig.MinAvailable
 		pcsg.Spec.CliqueNames = pcsgConfig.CliqueNames
 	}
 	pcsg.Labels = getLabels(pcs, pcsReplica, client.ObjectKeyFromObject(pcsg))
+	if revision != "" {
+		pcsg.Labels[apicommon.LabelPodCliqueSetRevision] = revision
+	}
 	componentutils.SetMaterializedPCSGenerationHash(&pcsg.ObjectMeta, resourceGenerationHash)
 	pcsg.Annotations = getAnnotations(pcsgConfig)
 	pcsg.Annotations = propagateMNNVLAnnotations(pcsg.Annotations, pcs.Annotations)

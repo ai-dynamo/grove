@@ -20,6 +20,7 @@ import (
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
+	"github.com/ai-dynamo/grove/operator/internal/utils/controllerrevision"
 
 	"k8s.io/apimachinery/pkg/util/sets"
 )
@@ -36,12 +37,22 @@ type updateScope struct {
 // is already in flight, the previous scope's still-pending components are merged in so a half-rolled
 // component is finished rather than frozen. It reads the current generation hash from status, so it must
 // run before that hash is overwritten with the new one.
-func (r *_resource) computeCoherentUpdateScope(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet) (updateScope, error) {
-	deployedHashByClique, err := r.deployedPodTemplateHashByClique(ctx, pcs)
-	if err != nil {
-		return updateScope{}, err
+//
+// previousTemplate is the template of the previous update revision. When it is nil, the pod template hash labels
+// of the PodCliques are compared with newly computed hashes instead.
+func (r *_resource) computeCoherentUpdateScope(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, previousTemplate *grovecorev1beta1.PodCliqueSetTemplateSpec) (updateScope, error) {
+	var newInScope updateScope
+	if previousTemplate != nil {
+		newInScope = changedInScope(pcs, func(cliqueTemplate *grovecorev1beta1.PodCliqueTemplateSpec) bool {
+			return !controllerrevision.CliqueTemplatesEqual(previousTemplate, &pcs.Spec.Template, cliqueTemplate.Name)
+		})
+	} else {
+		deployedHashByClique, err := r.deployedPodTemplateHashByClique(ctx, pcs)
+		if err != nil {
+			return updateScope{}, err
+		}
+		newInScope = newlyChangedInScope(pcs, deployedHashByClique)
 	}
-	newInScope := newlyChangedInScope(pcs, deployedHashByClique)
 	if !componentutils.IsCoherentUpdateInProgress(pcs) {
 		return newInScope, nil
 	}
@@ -78,11 +89,20 @@ func (r *_resource) deployedPodTemplateHashByClique(ctx context.Context, pcs *gr
 // constituent cliques changed. Standalone changes go straight to the scope, so only changed
 // PodCliqueScalingGroup cliques are collected to resolve group membership in a second pass.
 func newlyChangedInScope(pcs *grovecorev1beta1.PodCliqueSet, deployedHashByClique map[string]string) updateScope {
+	return changedInScope(pcs, func(cliqueTemplate *grovecorev1beta1.PodCliqueTemplateSpec) bool {
+		newHash := componentutils.ComputePCLQPodTemplateHash(cliqueTemplate, pcs.Spec.Template.PriorityClassName)
+		return deployedHashByClique[cliqueTemplate.Name] != newHash
+	})
+}
+
+// changedInScope returns the components with a clique for which changed reports true. A changed clique that is
+// not part of any PodCliqueScalingGroup is a standalone entry, and a PodCliqueScalingGroup is in scope when any
+// of its constituent cliques changed.
+func changedInScope(pcs *grovecorev1beta1.PodCliqueSet, changed func(*grovecorev1beta1.PodCliqueTemplateSpec) bool) updateScope {
 	scope := updateScope{standalonePCLQs: sets.New[string](), podCliqueScalingGroups: sets.New[string]()}
 	changedPCSGPCLQs := sets.New[string]()
 	for _, cliqueTemplate := range pcs.Spec.Template.Cliques {
-		newHash := componentutils.ComputePCLQPodTemplateHash(cliqueTemplate, pcs.Spec.Template.PriorityClassName)
-		if deployedHashByClique[cliqueTemplate.Name] == newHash {
+		if !changed(cliqueTemplate) {
 			continue
 		}
 		if componentutils.IsStandalonePCLQTemplate(pcs, cliqueTemplate.Name) {

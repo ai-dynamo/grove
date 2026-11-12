@@ -68,8 +68,13 @@ func computePCSHashes(pcs *grovecorev1beta1.PodCliqueSet) (
 
 // buildPCSSchedulingConfig creates a stable, name-ordered representation of the scheduling configuration.
 func buildPCSSchedulingConfig(pcs *grovecorev1beta1.PodCliqueSet) pcsSchedulingConfig {
-	podCliques := make([]resourceSchedulingInfo, 0, len(pcs.Spec.Template.Cliques))
-	for _, clique := range pcs.Spec.Template.Cliques {
+	return buildSchedulingConfig(&pcs.Spec.Template)
+}
+
+// buildSchedulingConfig creates a stable, name-ordered representation of the scheduling configuration of a template.
+func buildSchedulingConfig(template *grovecorev1beta1.PodCliqueSetTemplateSpec) pcsSchedulingConfig {
+	podCliques := make([]resourceSchedulingInfo, 0, len(template.Cliques))
+	for _, clique := range template.Cliques {
 		podCliques = append(podCliques, resourceSchedulingInfo{
 			name:         clique.Name,
 			minAvailable: ptr.Deref(clique.Spec.MinAvailable, clique.Spec.Replicas),
@@ -79,8 +84,8 @@ func buildPCSSchedulingConfig(pcs *grovecorev1beta1.PodCliqueSet) pcsSchedulingC
 		return podCliques[i].less(podCliques[j])
 	})
 
-	podCliqueScalingGroups := make([]resourceSchedulingInfo, 0, len(pcs.Spec.Template.PodCliqueScalingGroupConfigs))
-	for _, scalingGroup := range pcs.Spec.Template.PodCliqueScalingGroupConfigs {
+	podCliqueScalingGroups := make([]resourceSchedulingInfo, 0, len(template.PodCliqueScalingGroupConfigs))
+	for _, scalingGroup := range template.PodCliqueScalingGroupConfigs {
 		podCliqueScalingGroups = append(podCliqueScalingGroups, resourceSchedulingInfo{
 			name:         scalingGroup.Name,
 			minAvailable: ptr.Deref(scalingGroup.MinAvailable, int32(1)),

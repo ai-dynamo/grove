@@ -1423,8 +1423,8 @@ func TestSchedulingChangeAtZeroReplicasAcknowledgesCombinedProgressBeforeScaleOu
 			require.True(t, ptr.Deref(initializedPCS.Status.UpdateProgress.RequiresReplicaRecreation, false))
 			require.Equal(t, targetSchedulingHash, ptr.Deref(initializedPCS.Status.UpdateProgress.TargetSchedulingConfigurationHash, ""))
 			require.NotNil(t, initializedPCS.Status.UpdateProgress.UpdateEndedAt, "generation and zero-replica completion must share one transaction")
-			require.False(t, reconciler.pcsGenerationStatusExpectations.ClearIfSatisfied(pcs.ObjectMeta, new(targetGenerationHash), new(appliedSchedulingHash)), "partial progress must not satisfy the combined expectation")
-			require.False(t, reconciler.pcsGenerationStatusExpectations.ClearIfSatisfied(stalePCS.ObjectMeta, stalePCS.Status.CurrentGenerationHash, stalePCS.Status.AppliedSchedulingConfigurationHash), "initialization must expect the new generation hash")
+			require.False(t, reconciler.pcsGenerationStatusExpectations.ClearIfSatisfied(pcs.ObjectMeta, new(targetGenerationHash), new(appliedSchedulingHash), ""), "partial progress must not satisfy the combined expectation")
+			require.False(t, reconciler.pcsGenerationStatusExpectations.ClearIfSatisfied(stalePCS.ObjectMeta, stalePCS.Status.CurrentGenerationHash, stalePCS.Status.AppliedSchedulingConfigurationHash, stalePCS.Status.UpdateRevision), "initialization must expect the new generation hash")
 
 			if tc.scaleOutBeforeAcknowledgment {
 				base := initializedPCS.DeepCopy()
@@ -1436,7 +1436,7 @@ func TestSchedulingChangeAtZeroReplicasAcknowledgesCombinedProgressBeforeScaleOu
 			require.Empty(t, staleResult.GetErrors())
 			require.True(t, staleResult.NeedsRequeue())
 			require.Contains(t, staleResult.GetDescription(), "generation status is not up-to-date")
-			require.False(t, reconciler.pcsGenerationStatusExpectations.ClearIfSatisfied(pcs.ObjectMeta, new(previousGenerationHash), new(appliedSchedulingHash)), "a stale cache read must not consume the initialization expectation")
+			require.False(t, reconciler.pcsGenerationStatusExpectations.ClearIfSatisfied(pcs.ObjectMeta, new(previousGenerationHash), new(appliedSchedulingHash), ""), "a stale cache read must not consume the initialization expectation")
 			var beforeAcknowledgment grovecorev1beta1.PodCliqueList
 			require.NoError(t, fakeClient.List(t.Context(), &beforeAcknowledgment))
 			require.Empty(t, beforeAcknowledgment.Items, "no child synchronization may run before initialization is acknowledged")
@@ -1446,7 +1446,7 @@ func TestSchedulingChangeAtZeroReplicasAcknowledgesCombinedProgressBeforeScaleOu
 			require.False(t, ctrlcommon.ShortCircuitReconcileFlow(reconciler.ensureGenerationStatusExpectationSatisfied(acknowledgedPCS)))
 			completionResult := reconciler.reconcileSpec(t.Context(), logr.Discard(), acknowledgedPCS, &pcssync.State{})
 			require.Empty(t, completionResult.GetErrors())
-			require.True(t, reconciler.pcsGenerationStatusExpectations.ClearIfSatisfied(pcs.ObjectMeta, nil, nil), "the combined progress expectation must be consumed before child execution")
+			require.True(t, reconciler.pcsGenerationStatusExpectations.ClearIfSatisfied(pcs.ObjectMeta, nil, nil, ""), "the combined progress expectation must be consumed before child execution")
 			completedPCS := &grovecorev1beta1.PodCliqueSet{}
 			require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(pcs), completedPCS))
 			require.Equal(t, targetSchedulingHash, *completedPCS.Status.AppliedSchedulingConfigurationHash)
@@ -1473,7 +1473,7 @@ func TestSchedulingChangeAtZeroReplicasAcknowledgesCombinedProgressBeforeScaleOu
 			require.NoError(t, fakeClient.Get(t.Context(), pclqKey, &pclq), "scale-out must materialize replica 0 without restarting the reconciler")
 			require.Equal(t, int32(2), *pclq.Spec.MinAvailable)
 			require.Equal(t, targetGenerationHash, pclq.Labels[apicommon.LabelPodCliqueSetGenerationHash])
-			require.True(t, reconciler.pcsGenerationStatusExpectations.ClearIfSatisfied(completedPCS.ObjectMeta, completedPCS.Status.CurrentGenerationHash, completedPCS.Status.AppliedSchedulingConfigurationHash))
+			require.True(t, reconciler.pcsGenerationStatusExpectations.ClearIfSatisfied(completedPCS.ObjectMeta, completedPCS.Status.CurrentGenerationHash, completedPCS.Status.AppliedSchedulingConfigurationHash, completedPCS.Status.UpdateRevision))
 		})
 	}
 }

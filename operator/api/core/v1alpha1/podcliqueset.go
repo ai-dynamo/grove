@@ -100,12 +100,9 @@ type PodCliqueSetStatus struct {
 	Selector *string `json:"hpaPodSelector,omitempty"`
 	// PodGangStatuses captures the status for all the PodGang's that are part of the PodCliqueSet.
 	PodGangStatutes []PodGangStatus `json:"podGangStatuses,omitempty"`
-	// CurrentGenerationHash is a hash value generated out of a collection of fields in a PodCliqueSet.
-	// Since only a subset of fields is taken into account when generating the hash, not every change in the PodCliqueSetSpec will
-	// be accounted for when generating this hash value. A field in PodCliqueSetSpec is included if a change to it triggers
-	// a rolling recreate of PodCliques and/or PodCliqueScalingGroups.
-	// Only if this value is not nil and the newly computed hash value is different from the persisted CurrentGenerationHash value
-	// then an update needs to be triggered.
+	// CurrentGenerationHash identifies the generation that replicas are updated to.
+	// It changes only when an update starts. An update starts when UpdateRevision changes a pod template or the
+	// scheduling configuration.
 	CurrentGenerationHash *string `json:"currentGenerationHash,omitempty"`
 	// AppliedSchedulingConfigurationHash identifies the scheduling configuration
 	// fully realized by all expected PodCliqueSet replicas. The scheduling
@@ -115,6 +112,13 @@ type PodCliqueSetStatus struct {
 	// hashing was introduced.
 	// +optional
 	AppliedSchedulingConfigurationHash *string `json:"appliedSchedulingConfigurationHash,omitempty"`
+	// CurrentRevision is the name of the ControllerRevision that every replica runs.
+	// It moves to UpdateRevision once no update is in progress and every replica is updated.
+	// +optional
+	CurrentRevision string `json:"currentRevision,omitempty"`
+	// UpdateRevision is the name of the ControllerRevision that stores spec.template.
+	// +optional
+	UpdateRevision string `json:"updateRevision,omitempty"`
 	// UpdateProgress represents the progress of an update.
 	UpdateProgress *PodCliqueSetUpdateProgress `json:"updateProgress,omitempty"`
 	// ScalingProgress records replica indices selected for scale-out or scale-in.

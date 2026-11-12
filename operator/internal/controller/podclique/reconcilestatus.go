@@ -126,7 +126,12 @@ func mutateCurrentHashes(logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet,
 		}
 	}
 	if pclq.Status.UpdateProgress == nil {
-		expectedPodTemplateHash, err := componentutils.GetExpectedPCLQPodTemplateHash(pcs, pclq.ObjectMeta)
+		// A PodClique that keeps an older generation, such as one of a preserved replica, has not converged to the
+		// current one, even when its pod template is unchanged.
+		if !componentutils.HasPCLQMaterializedCurrentGeneration(pcs, pclq) {
+			return nil
+		}
+		expectedPodTemplateHash, err := componentutils.GetPCLQTargetPodTemplateHash(pcs, pclq)
 		if err != nil {
 			return err
 		}

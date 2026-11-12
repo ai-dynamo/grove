@@ -188,7 +188,7 @@ func TestProcessUpdateAfterLegacyPCSReconciliation(t *testing.T) {
 			for pass := range 3 {
 				freshPCS := &grovecorev1beta1.PodCliqueSet{}
 				require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(pcs), freshPCS))
-				require.True(t, generationExpectations.ClearIfSatisfied(freshPCS.ObjectMeta, freshPCS.Status.CurrentGenerationHash, freshPCS.Status.AppliedSchedulingConfigurationHash))
+				require.True(t, generationExpectations.ClearIfSatisfied(freshPCS.ObjectMeta, freshPCS.Status.CurrentGenerationHash, freshPCS.Status.AppliedSchedulingConfigurationHash, freshPCS.Status.UpdateRevision))
 
 				syncResult, err := replicaOperator.Sync(t.Context(), logr.Discard(), freshPCS, &pcssync.State{})
 

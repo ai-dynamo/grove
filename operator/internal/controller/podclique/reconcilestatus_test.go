@@ -63,7 +63,7 @@ func TestMutateCurrentHashesDuringReplicaRecreation(t *testing.T) {
 		{name: "active target must still carry S1 marker", marker: "S0", active: true},
 		{name: "superseded marker cannot stamp current generation", marker: "older", initialHash: new("older")},
 		{name: "missing PCS generation waits", marker: "current-generation-hash", missingPCSHash: true},
-		{name: "S1 marker does not bypass template match", marker: "current-generation-hash", staleTemplate: true},
+		{name: "S1 marker records the hash its owner wrote", marker: "current-generation-hash", staleTemplate: true, wantAdvance: true},
 		{name: "S1 marker does not bypass pod completion", marker: "current-generation-hash", unfinishedPods: true},
 		{name: "S1 marker does not bypass in-flight update", marker: "current-generation-hash", inFlight: true},
 	}
@@ -95,7 +95,11 @@ func TestMutateCurrentHashesDuringReplicaRecreation(t *testing.T) {
 			require.NoError(t, mutateCurrentHashes(logr.Discard(), pcs, pclq))
 			if tc.wantAdvance {
 				assert.Equal(t, pcs.Status.CurrentGenerationHash, pclq.Status.CurrentPodCliqueSetGenerationHash)
-				assert.Equal(t, ptr.To(expectedTemplate), pclq.Status.CurrentPodTemplateHash)
+				wantTemplate := expectedTemplate
+				if tc.staleTemplate {
+					wantTemplate = "stale"
+				}
+				assert.Equal(t, ptr.To(wantTemplate), pclq.Status.CurrentPodTemplateHash)
 			} else {
 				assert.Equal(t, before.Status, pclq.Status)
 			}

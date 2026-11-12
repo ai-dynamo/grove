@@ -93,13 +93,14 @@ func (r *Reconciler) RegisterWithManager(mgr ctrl.Manager) error {
 		Complete(r)
 }
 
-// podCliqueTemplateHashChangedPredicate admits owner updates that change only the selected pod template.
+// podCliqueTemplateHashChangedPredicate admits owner updates that change only the pod template hash or the
+// generation labels. A new generation with the same pod template replaces no Pod, but must still be recorded.
 func podCliqueTemplateHashChangedPredicate() predicate.Predicate {
 	return predicate.Funcs{
 		UpdateFunc: func(updateEvent event.UpdateEvent) bool {
-			oldHash := updateEvent.ObjectOld.GetLabels()[apicommon.LabelPodTemplateHash]
-			newHash := updateEvent.ObjectNew.GetLabels()[apicommon.LabelPodTemplateHash]
-			return oldHash != newHash
+			oldLabels, newLabels := updateEvent.ObjectOld.GetLabels(), updateEvent.ObjectNew.GetLabels()
+			return oldLabels[apicommon.LabelPodTemplateHash] != newLabels[apicommon.LabelPodTemplateHash] ||
+				oldLabels[apicommon.LabelPodCliqueSetGenerationHash] != newLabels[apicommon.LabelPodCliqueSetGenerationHash]
 		},
 	}
 }

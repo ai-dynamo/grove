@@ -153,7 +153,7 @@ func TestComputeCoherentUpdateScope(t *testing.T) {
 			pclqWithHash("frontend", "stale-hash"),
 			pclqWithHash("router", hashOf(pcs, "router")))}
 
-		scope, err := r.computeCoherentUpdateScope(context.Background(), pcs)
+		scope, err := r.computeCoherentUpdateScope(context.Background(), pcs, nil)
 
 		require.NoError(t, err)
 		assert.Equal(t, []string{"frontend"}, sets.List(scope.standalonePCLQs))
@@ -177,7 +177,7 @@ func TestComputeCoherentUpdateScope(t *testing.T) {
 			pclqWithHash("frontend", hashOf(pcs, "frontend")), // unchanged by this edit, carried via pending
 			pclqWithHash("router", "stale-hash"))}             // changed by this edit
 
-		scope, err := r.computeCoherentUpdateScope(context.Background(), pcs)
+		scope, err := r.computeCoherentUpdateScope(context.Background(), pcs, nil)
 
 		require.NoError(t, err)
 		assert.Equal(t, []string{"frontend", "router"}, sets.List(scope.standalonePCLQs))
