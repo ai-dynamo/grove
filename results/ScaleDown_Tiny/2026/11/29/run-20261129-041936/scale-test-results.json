@@ -1,0 +1,77 @@
+{
+  "testName": "ScaleDown_Tiny",
+  "runID": "run-20261129-041936",
+  "namespace": "default",
+  "pcsCount": 1,
+  "groveImage": "registry:5001/grove-operator:E2E_TESTS@sha256:61b678fd9f2e6bdf721e76849c4f6e8f68545921975a05d8441bd2b409c35f2f",
+  "phases": [
+    {
+      "name": "operator-baseline",
+      "startTime": "2026-11-29T04:19:36.370532686Z",
+      "endTime": "2026-11-29T04:19:36.372833425Z",
+      "durationFromTestStartSeconds": 0.000052108,
+      "milestones": []
+    },
+    {
+      "name": "deploy",
+      "startTime": "2026-11-29T04:19:36.372849626Z",
+      "endTime": "2026-11-29T04:19:37.035402099Z",
+      "durationFromTestStartSeconds": 0.002369058,
+      "milestones": [
+        {
+          "name": "initial-pods-created",
+          "timestamp": "2026-11-29T04:19:36.798739091Z",
+          "durationFromPhaseStartSeconds": 0.425889475
+        },
+        {
+          "name": "initial-pods-ready",
+          "timestamp": "2026-11-29T04:19:37.035293245Z",
+          "durationFromPhaseStartSeconds": 0.662443618
+        }
+      ]
+    },
+    {
+      "name": "scale-down",
+      "startTime": "2026-11-29T04:19:37.035434861Z",
+      "endTime": "2026-11-29T04:19:37.25254939Z",
+      "durationFromTestStartSeconds": 0.664954283,
+      "milestones": [
+        {
+          "name": "pods-at-target",
+          "timestamp": "2026-11-29T04:19:37.252501449Z",
+          "durationFromPhaseStartSeconds": 0.217066599
+        }
+      ]
+    },
+    {
+      "name": "final-check",
+      "startTime": "2026-11-29T04:19:37.25258162Z",
+      "endTime": "2026-11-29T04:19:39.274084763Z",
+      "durationFromTestStartSeconds": 0.882101053,
+      "milestones": []
+    },
+    {
+      "name": "delete",
+      "startTime": "2026-11-29T04:19:39.274117985Z",
+      "endTime": "2026-11-29T04:19:39.381099453Z",
+      "durationFromTestStartSeconds": 2.9036374179999997,
+      "milestones": [
+        {
+          "name": "pcs-deleted",
+          "timestamp": "2026-11-29T04:19:39.381056572Z",
+          "durationFromPhaseStartSeconds": 0.106938587
+        }
+      ]
+    }
+  ],
+  "testDurationSeconds": 3.010641157,
+  "k8sClient": {
+    "qps": 100,
+    "burst": 150
+  },
+  "controllerMaxReconcile": {
+    "podCliqueSet": 20,
+    "podCliqueScalingGroup": 20,
+    "podClique": 20
+  }
+}

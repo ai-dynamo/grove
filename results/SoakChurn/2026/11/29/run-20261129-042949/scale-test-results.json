@@ -1,0 +1,566 @@
+{
+  "testName": "SoakChurn",
+  "runID": "run-20261129-042949",
+  "namespace": "default",
+  "pcsCount": 1,
+  "groveImage": "registry:5001/grove-operator:E2E_TESTS@sha256:61b678fd9f2e6bdf721e76849c4f6e8f68545921975a05d8441bd2b409c35f2f",
+  "phases": [
+    {
+      "name": "operator-baseline",
+      "startTime": "2026-11-29T04:29:49.258962635Z",
+      "endTime": "2026-11-29T04:29:49.262106512Z",
+      "durationFromTestStartSeconds": 0.000094007,
+      "milestones": []
+    },
+    {
+      "name": "deploy",
+      "startTime": "2026-11-29T04:29:49.262132681Z",
+      "endTime": "2026-11-29T04:29:51.699346434Z",
+      "durationFromTestStartSeconds": 0.003264053,
+      "milestones": [
+        {
+          "name": "base-pods-ready",
+          "timestamp": "2026-11-29T04:29:51.69927543Z",
+          "durationFromPhaseStartSeconds": 2.43714275
+        }
+      ]
+    },
+    {
+      "name": "scale-up-c1",
+      "startTime": "2026-11-29T04:29:51.69938647Z",
+      "endTime": "2026-11-29T04:29:55.072239003Z",
+      "durationFromTestStartSeconds": 2.440517841,
+      "milestones": [
+        {
+          "name": "peak-pods-ready",
+          "timestamp": "2026-11-29T04:29:55.072184641Z",
+          "durationFromPhaseStartSeconds": 3.372798162
+        }
+      ]
+    },
+    {
+      "name": "hold-peak-c1",
+      "startTime": "2026-11-29T04:29:55.07226937Z",
+      "endTime": "2026-11-29T04:30:25.249316032Z",
+      "durationFromTestStartSeconds": 5.813400742,
+      "milestones": [
+        {
+          "name": "peak-hold-elapsed",
+          "timestamp": "2026-11-29T04:30:25.249245239Z",
+          "durationFromPhaseStartSeconds": 30.176975869
+        }
+      ]
+    },
+    {
+      "name": "scale-down-c1",
+      "startTime": "2026-11-29T04:30:25.249339035Z",
+      "endTime": "2026-11-29T04:33:56.994384629Z",
+      "durationFromTestStartSeconds": 35.990470408,
+      "milestones": [
+        {
+          "name": "base-pods-restored",
+          "timestamp": "2026-11-29T04:33:56.994309808Z",
+          "durationFromPhaseStartSeconds": 211.744970772
+        }
+      ]
+    },
+    {
+      "name": "hold-base-c1",
+      "startTime": "2026-11-29T04:33:56.994438891Z",
+      "endTime": "2026-11-29T04:34:27.180104755Z",
+      "durationFromTestStartSeconds": 247.735570263,
+      "milestones": [
+        {
+          "name": "base-hold-elapsed",
+          "timestamp": "2026-11-29T04:34:27.180046966Z",
+          "durationFromPhaseStartSeconds": 30.185608075
+        }
+      ]
+    },
+    {
+      "name": "scale-up-c2",
+      "startTime": "2026-11-29T04:34:27.18014428Z",
+      "endTime": "2026-11-29T04:34:29.764251063Z",
+      "durationFromTestStartSeconds": 277.921275651,
+      "milestones": [
+        {
+          "name": "peak-pods-ready",
+          "timestamp": "2026-11-29T04:34:29.764201099Z",
+          "durationFromPhaseStartSeconds": 2.58405685
+        }
+      ]
+    },
+    {
+      "name": "hold-peak-c2",
+      "startTime": "2026-11-29T04:34:29.764276962Z",
+      "endTime": "2026-11-29T04:34:59.950883294Z",
+      "durationFromTestStartSeconds": 280.505408324,
+      "milestones": [
+        {
+          "name": "peak-hold-elapsed",
+          "timestamp": "2026-11-29T04:34:59.95083873Z",
+          "durationFromPhaseStartSeconds": 30.186561778
+        }
+      ]
+    },
+    {
+      "name": "scale-down-c2",
+      "startTime": "2026-11-29T04:34:59.950921455Z",
+      "endTime": "2026-11-29T04:37:08.097398781Z",
+      "durationFromTestStartSeconds": 310.692052828,
+      "milestones": [
+        {
+          "name": "base-pods-restored",
+          "timestamp": "2026-11-29T04:37:08.097187734Z",
+          "durationFromPhaseStartSeconds": 128.146266278
+        }
+      ]
+    },
+    {
+      "name": "hold-base-c2",
+      "startTime": "2026-11-29T04:37:08.097432965Z",
+      "endTime": "2026-11-29T04:37:38.270691337Z",
+      "durationFromTestStartSeconds": 438.838564337,
+      "milestones": [
+        {
+          "name": "base-hold-elapsed",
+          "timestamp": "2026-11-29T04:37:38.270643367Z",
+          "durationFromPhaseStartSeconds": 30.173210402
+        }
+      ]
+    },
+    {
+      "name": "scale-up-c3",
+      "startTime": "2026-11-29T04:37:38.270726073Z",
+      "endTime": "2026-11-29T04:37:40.26509753Z",
+      "durationFromTestStartSeconds": 469.011857445,
+      "milestones": [
+        {
+          "name": "peak-pods-ready",
+          "timestamp": "2026-11-29T04:37:40.265041725Z",
+          "durationFromPhaseStartSeconds": 1.994315662
+        }
+      ]
+    },
+    {
+      "name": "hold-peak-c3",
+      "startTime": "2026-11-29T04:37:40.265133839Z",
+      "endTime": "2026-11-29T04:38:10.44249909Z",
+      "durationFromTestStartSeconds": 471.006265211,
+      "milestones": [
+        {
+          "name": "peak-hold-elapsed",
+          "timestamp": "2026-11-29T04:38:10.442460357Z",
+          "durationFromPhaseStartSeconds": 30.177326508
+        }
+      ]
+    },
+    {
+      "name": "scale-down-c3",
+      "startTime": "2026-11-29T04:38:10.442521903Z",
+      "endTime": "2026-11-29T04:38:13.579319416Z",
+      "durationFromTestStartSeconds": 501.183653275,
+      "milestones": [
+        {
+          "name": "base-pods-restored",
+          "timestamp": "2026-11-29T04:38:13.579264523Z",
+          "durationFromPhaseStartSeconds": 3.13674263
+        }
+      ]
+    },
+    {
+      "name": "hold-base-c3",
+      "startTime": "2026-11-29T04:38:13.579349653Z",
+      "endTime": "2026-11-29T04:38:43.749977257Z",
+      "durationFromTestStartSeconds": 504.320481015,
+      "milestones": [
+        {
+          "name": "base-hold-elapsed",
+          "timestamp": "2026-11-29T04:38:43.749938084Z",
+          "durationFromPhaseStartSeconds": 30.170588441
+        }
+      ]
+    },
+    {
+      "name": "scale-up-c4",
+      "startTime": "2026-11-29T04:38:43.750002074Z",
+      "endTime": "2026-11-29T04:38:45.79698247Z",
+      "durationFromTestStartSeconds": 534.491133446,
+      "milestones": [
+        {
+          "name": "peak-pods-ready",
+          "timestamp": "2026-11-29T04:38:45.796731Z",
+          "durationFromPhaseStartSeconds": 2.046728916
+        }
+      ]
+    },
+    {
+      "name": "hold-peak-c4",
+      "startTime": "2026-11-29T04:38:45.797063352Z",
+      "endTime": "2026-11-29T04:39:15.972002178Z",
+      "durationFromTestStartSeconds": 536.538194724,
+      "milestones": [
+        {
+          "name": "peak-hold-elapsed",
+          "timestamp": "2026-11-29T04:39:15.971956812Z",
+          "durationFromPhaseStartSeconds": 30.17489346
+        }
+      ]
+    },
+    {
+      "name": "scale-down-c4",
+      "startTime": "2026-11-29T04:39:15.972026644Z",
+      "endTime": "2026-11-29T04:39:19.101404843Z",
+      "durationFromTestStartSeconds": 566.713158016,
+      "milestones": [
+        {
+          "name": "base-pods-restored",
+          "timestamp": "2026-11-29T04:39:19.101319772Z",
+          "durationFromPhaseStartSeconds": 3.129293129
+        }
+      ]
+    },
+    {
+      "name": "hold-base-c4",
+      "startTime": "2026-11-29T04:39:19.101448955Z",
+      "endTime": "2026-11-29T04:39:49.274661888Z",
+      "durationFromTestStartSeconds": 569.842580328,
+      "milestones": [
+        {
+          "name": "base-hold-elapsed",
+          "timestamp": "2026-11-29T04:39:49.274617114Z",
+          "durationFromPhaseStartSeconds": 30.173168148
+        }
+      ]
+    },
+    {
+      "name": "scale-up-c5",
+      "startTime": "2026-11-29T04:39:49.274701292Z",
+      "endTime": "2026-11-29T04:39:51.186535768Z",
+      "durationFromTestStartSeconds": 600.015832665,
+      "milestones": [
+        {
+          "name": "peak-pods-ready",
+          "timestamp": "2026-11-29T04:39:51.186490363Z",
+          "durationFromPhaseStartSeconds": 1.91178906
+        }
+      ]
+    },
+    {
+      "name": "hold-peak-c5",
+      "startTime": "2026-11-29T04:39:51.186570874Z",
+      "endTime": "2026-11-29T04:40:21.360623274Z",
+      "durationFromTestStartSeconds": 601.927702246,
+      "milestones": [
+        {
+          "name": "peak-hold-elapsed",
+          "timestamp": "2026-11-29T04:40:21.360584681Z",
+          "durationFromPhaseStartSeconds": 30.174013808
+        }
+      ]
+    },
+    {
+      "name": "scale-down-c5",
+      "startTime": "2026-11-29T04:40:21.36064731Z",
+      "endTime": "2026-11-29T04:40:24.440777699Z",
+      "durationFromTestStartSeconds": 632.101778681,
+      "milestones": [
+        {
+          "name": "base-pods-restored",
+          "timestamp": "2026-11-29T04:40:24.440731161Z",
+          "durationFromPhaseStartSeconds": 3.080083862
+        }
+      ]
+    },
+    {
+      "name": "hold-base-c5",
+      "startTime": "2026-11-29T04:40:24.440805812Z",
+      "endTime": "2026-11-29T04:40:54.614244902Z",
+      "durationFromTestStartSeconds": 635.181937184,
+      "milestones": [
+        {
+          "name": "base-hold-elapsed",
+          "timestamp": "2026-11-29T04:40:54.614191621Z",
+          "durationFromPhaseStartSeconds": 30.173385799
+        }
+      ]
+    },
+    {
+      "name": "scale-up-c6",
+      "startTime": "2026-11-29T04:40:54.614269318Z",
+      "endTime": "2026-11-29T04:40:56.617219914Z",
+      "durationFromTestStartSeconds": 665.35540069,
+      "milestones": [
+        {
+          "name": "peak-pods-ready",
+          "timestamp": "2026-11-29T04:40:56.617169008Z",
+          "durationFromPhaseStartSeconds": 2.00289972
+        }
+      ]
+    },
+    {
+      "name": "hold-peak-c6",
+      "startTime": "2026-11-29T04:40:56.617260109Z",
+      "endTime": "2026-11-29T04:41:26.793384148Z",
+      "durationFromTestStartSeconds": 667.358391482,
+      "milestones": [
+        {
+          "name": "peak-hold-elapsed",
+          "timestamp": "2026-11-29T04:41:26.793341117Z",
+          "durationFromPhaseStartSeconds": 30.176081007
+        }
+      ]
+    },
+    {
+      "name": "scale-down-c6",
+      "startTime": "2026-11-29T04:41:26.793407582Z",
+      "endTime": "2026-11-29T04:41:29.981315165Z",
+      "durationFromTestStartSeconds": 697.534538954,
+      "milestones": [
+        {
+          "name": "base-pods-restored",
+          "timestamp": "2026-11-29T04:41:29.981270301Z",
+          "durationFromPhaseStartSeconds": 3.187862729
+        }
+      ]
+    },
+    {
+      "name": "hold-base-c6",
+      "startTime": "2026-11-29T04:41:29.981350532Z",
+      "endTime": "2026-11-29T04:42:00.157405265Z",
+      "durationFromTestStartSeconds": 700.722481904,
+      "milestones": [
+        {
+          "name": "base-hold-elapsed",
+          "timestamp": "2026-11-29T04:42:00.157346043Z",
+          "durationFromPhaseStartSeconds": 30.175995511
+        }
+      ]
+    },
+    {
+      "name": "scale-up-c7",
+      "startTime": "2026-11-29T04:42:00.157437826Z",
+      "endTime": "2026-11-29T04:42:02.235668981Z",
+      "durationFromTestStartSeconds": 730.898569188,
+      "milestones": [
+        {
+          "name": "peak-pods-ready",
+          "timestamp": "2026-11-29T04:42:02.235609619Z",
+          "durationFromPhaseStartSeconds": 2.078171823
+        }
+      ]
+    },
+    {
+      "name": "hold-peak-c7",
+      "startTime": "2026-11-29T04:42:02.235702093Z",
+      "endTime": "2026-11-29T04:42:32.414500265Z",
+      "durationFromTestStartSeconds": 732.976833465,
+      "milestones": [
+        {
+          "name": "peak-hold-elapsed",
+          "timestamp": "2026-11-29T04:42:32.414451023Z",
+          "durationFromPhaseStartSeconds": 30.17874892
+        }
+      ]
+    },
+    {
+      "name": "scale-down-c7",
+      "startTime": "2026-11-29T04:42:32.414524711Z",
+      "endTime": "2026-11-29T04:42:35.518204625Z",
+      "durationFromTestStartSeconds": 763.155656084,
+      "milestones": [
+        {
+          "name": "base-pods-restored",
+          "timestamp": "2026-11-29T04:42:35.518154561Z",
+          "durationFromPhaseStartSeconds": 3.103629849
+        }
+      ]
+    },
+    {
+      "name": "hold-base-c7",
+      "startTime": "2026-11-29T04:42:35.518234702Z",
+      "endTime": "2026-11-29T04:43:05.691489232Z",
+      "durationFromTestStartSeconds": 766.259366064,
+      "milestones": [
+        {
+          "name": "base-hold-elapsed",
+          "timestamp": "2026-11-29T04:43:05.691441382Z",
+          "durationFromPhaseStartSeconds": 30.17320669
+        }
+      ]
+    },
+    {
+      "name": "scale-up-c8",
+      "startTime": "2026-11-29T04:43:05.69152002Z",
+      "endTime": "2026-11-29T04:43:07.698545439Z",
+      "durationFromTestStartSeconds": 796.432651382,
+      "milestones": [
+        {
+          "name": "peak-pods-ready",
+          "timestamp": "2026-11-29T04:43:07.698491187Z",
+          "durationFromPhaseStartSeconds": 2.006971197
+        }
+      ]
+    },
+    {
+      "name": "hold-peak-c8",
+      "startTime": "2026-11-29T04:43:07.698575676Z",
+      "endTime": "2026-11-29T04:43:37.874376356Z",
+      "durationFromTestStartSeconds": 798.439707048,
+      "milestones": [
+        {
+          "name": "peak-hold-elapsed",
+          "timestamp": "2026-11-29T04:43:37.874335599Z",
+          "durationFromPhaseStartSeconds": 30.175759923
+        }
+      ]
+    },
+    {
+      "name": "scale-down-c8",
+      "startTime": "2026-11-29T04:43:37.874398437Z",
+      "endTime": "2026-11-29T04:43:41.031850901Z",
+      "durationFromTestStartSeconds": 828.615529809,
+      "milestones": [
+        {
+          "name": "base-pods-restored",
+          "timestamp": "2026-11-29T04:43:41.031809243Z",
+          "durationFromPhaseStartSeconds": 3.157410806
+        }
+      ]
+    },
+    {
+      "name": "hold-base-c8",
+      "startTime": "2026-11-29T04:43:41.031872402Z",
+      "endTime": "2026-11-29T04:44:11.205888211Z",
+      "durationFromTestStartSeconds": 831.773003774,
+      "milestones": [
+        {
+          "name": "base-hold-elapsed",
+          "timestamp": "2026-11-29T04:44:11.205831835Z",
+          "durationFromPhaseStartSeconds": 30.173959433
+        }
+      ]
+    },
+    {
+      "name": "scale-up-c9",
+      "startTime": "2026-11-29T04:44:11.205943886Z",
+      "endTime": "2026-11-29T04:44:13.309278147Z",
+      "durationFromTestStartSeconds": 861.947075258,
+      "milestones": [
+        {
+          "name": "peak-pods-ready",
+          "timestamp": "2026-11-29T04:44:13.309230227Z",
+          "durationFromPhaseStartSeconds": 2.103286341
+        }
+      ]
+    },
+    {
+      "name": "hold-peak-c9",
+      "startTime": "2026-11-29T04:44:13.309309757Z",
+      "endTime": "2026-11-29T04:44:43.487180016Z",
+      "durationFromTestStartSeconds": 864.050441129,
+      "milestones": [
+        {
+          "name": "peak-hold-elapsed",
+          "timestamp": "2026-11-29T04:44:43.487134951Z",
+          "durationFromPhaseStartSeconds": 30.177825194
+        }
+      ]
+    },
+    {
+      "name": "scale-down-c9",
+      "startTime": "2026-11-29T04:44:43.48720336Z",
+      "endTime": "2026-11-29T04:44:46.585177232Z",
+      "durationFromTestStartSeconds": 894.228334732,
+      "milestones": [
+        {
+          "name": "base-pods-restored",
+          "timestamp": "2026-11-29T04:44:46.585124993Z",
+          "durationFromPhaseStartSeconds": 3.097921633
+        }
+      ]
+    },
+    {
+      "name": "hold-base-c9",
+      "startTime": "2026-11-29T04:44:46.585207789Z",
+      "endTime": "2026-11-29T04:45:16.758555277Z",
+      "durationFromTestStartSeconds": 897.326339191,
+      "milestones": [
+        {
+          "name": "base-hold-elapsed",
+          "timestamp": "2026-11-29T04:45:16.758510923Z",
+          "durationFromPhaseStartSeconds": 30.173303094
+        }
+      ]
+    },
+    {
+      "name": "scale-up-c10",
+      "startTime": "2026-11-29T04:45:16.758585213Z",
+      "endTime": "2026-11-29T04:45:19.025972302Z",
+      "durationFromTestStartSeconds": 927.499716585,
+      "milestones": [
+        {
+          "name": "peak-pods-ready",
+          "timestamp": "2026-11-29T04:45:19.025889105Z",
+          "durationFromPhaseStartSeconds": 2.267303892
+        }
+      ]
+    },
+    {
+      "name": "hold-peak-c10",
+      "startTime": "2026-11-29T04:45:19.026115249Z",
+      "endTime": "2026-11-29T04:45:49.201510132Z",
+      "durationFromTestStartSeconds": 929.767246621,
+      "milestones": [
+        {
+          "name": "peak-hold-elapsed",
+          "timestamp": "2026-11-29T04:45:49.201458535Z",
+          "durationFromPhaseStartSeconds": 30.175343276
+        }
+      ]
+    },
+    {
+      "name": "scale-down-c10",
+      "startTime": "2026-11-29T04:45:49.201543926Z",
+      "endTime": "2026-11-29T04:45:52.336512115Z",
+      "durationFromTestStartSeconds": 959.942675308,
+      "milestones": [
+        {
+          "name": "base-pods-restored",
+          "timestamp": "2026-11-29T04:45:52.336469686Z",
+          "durationFromPhaseStartSeconds": 3.134925749
+        }
+      ]
+    },
+    {
+      "name": "hold-base-c10",
+      "startTime": "2026-11-29T04:45:52.336538786Z",
+      "endTime": "2026-11-29T04:46:22.512072968Z",
+      "durationFromTestStartSeconds": 963.077670158,
+      "milestones": [
+        {
+          "name": "base-hold-elapsed",
+          "timestamp": "2026-11-29T04:46:22.512028515Z",
+          "durationFromPhaseStartSeconds": 30.175489728
+        }
+      ]
+    },
+    {
+      "name": "final-check",
+      "startTime": "2026-11-29T04:46:22.512097634Z",
+      "endTime": "2026-11-29T04:46:22.547006655Z",
+      "durationFromTestStartSeconds": 993.253229007,
+      "milestones": []
+    }
+  ],
+  "testDurationSeconds": 993.288157564,
+  "k8sClient": {
+    "qps": 100,
+    "burst": 150
+  },
+  "controllerMaxReconcile": {
+    "podCliqueSet": 20,
+    "podCliqueScalingGroup": 20,
+    "podClique": 20
+  }
+}

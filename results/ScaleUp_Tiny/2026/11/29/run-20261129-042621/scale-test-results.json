@@ -1,0 +1,71 @@
+{
+  "testName": "ScaleUp_Tiny",
+  "runID": "run-20261129-042621",
+  "namespace": "default",
+  "pcsCount": 1,
+  "groveImage": "registry:5001/grove-operator:E2E_TESTS@sha256:61b678fd9f2e6bdf721e76849c4f6e8f68545921975a05d8441bd2b409c35f2f",
+  "phases": [
+    {
+      "name": "operator-baseline",
+      "startTime": "2026-11-29T04:26:21.572345731Z",
+      "endTime": "2026-11-29T04:26:21.575309427Z",
+      "durationFromTestStartSeconds": 0.000037831,
+      "milestones": []
+    },
+    {
+      "name": "deploy",
+      "startTime": "2026-11-29T04:26:21.575327691Z",
+      "endTime": "2026-11-29T04:26:21.582867578Z",
+      "durationFromTestStartSeconds": 0.003019791,
+      "milestones": []
+    },
+    {
+      "name": "scale-up",
+      "startTime": "2026-11-29T04:26:21.582892925Z",
+      "endTime": "2026-11-29T04:26:22.190822031Z",
+      "durationFromTestStartSeconds": 0.010585015,
+      "milestones": [
+        {
+          "name": "all-pods-created",
+          "timestamp": "2026-11-29T04:26:21.853095367Z",
+          "durationFromPhaseStartSeconds": 0.270202452
+        },
+        {
+          "name": "all-pods-ready",
+          "timestamp": "2026-11-29T04:26:22.19075267Z",
+          "durationFromPhaseStartSeconds": 0.607859755
+        }
+      ]
+    },
+    {
+      "name": "final-check",
+      "startTime": "2026-11-29T04:26:22.190850194Z",
+      "endTime": "2026-11-29T04:26:28.216811204Z",
+      "durationFromTestStartSeconds": 0.618542294,
+      "milestones": []
+    },
+    {
+      "name": "delete",
+      "startTime": "2026-11-29T04:26:28.21683021Z",
+      "endTime": "2026-11-29T04:26:28.322730502Z",
+      "durationFromTestStartSeconds": 6.64452231,
+      "milestones": [
+        {
+          "name": "pcs-deleted",
+          "timestamp": "2026-11-29T04:26:28.322695035Z",
+          "durationFromPhaseStartSeconds": 0.105864825
+        }
+      ]
+    }
+  ],
+  "testDurationSeconds": 6.750435216,
+  "k8sClient": {
+    "qps": 100,
+    "burst": 150
+  },
+  "controllerMaxReconcile": {
+    "podCliqueSet": 20,
+    "podCliqueScalingGroup": 20,
+    "podClique": 20
+  }
+}
