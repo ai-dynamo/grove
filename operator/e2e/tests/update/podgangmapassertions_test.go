@@ -20,7 +20,7 @@ import (
 	"testing"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
-	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	grovev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/e2e/testctx"
 
 	"github.com/stretchr/testify/assert"
@@ -30,7 +30,7 @@ import (
 // getPCSGenerationHash returns the PodCliqueSet's current generation hash from its status.
 func getPCSGenerationHash(t *testing.T, tc *testctx.TestContext) string {
 	t.Helper()
-	var pcs grovev1alpha1.PodCliqueSet
+	var pcs grovev1beta1.PodCliqueSet
 	if err := tc.Client.Get(tc.Ctx, types.NamespacedName{Namespace: tc.Namespace, Name: tc.Workload.Name}, &pcs); err != nil {
 		t.Fatalf("Failed to get PodCliqueSet %s: %v", tc.Workload.Name, err)
 	}
@@ -41,20 +41,32 @@ func getPCSGenerationHash(t *testing.T, tc *testctx.TestContext) string {
 }
 
 // getPodGangMapEntries returns the entries of the given PCS replica's PodGangMap.
-func getPodGangMapEntries(t *testing.T, tc *testctx.TestContext, pcsReplicaIndex int) []grovev1alpha1.PodGangEntry {
+func getPodGangMapEntries(t *testing.T, tc *testctx.TestContext, pcsReplicaIndex int) []grovev1beta1.PodGangEntry {
 	t.Helper()
 	pgmName := apicommon.GeneratePodGangMapName(apicommon.ResourceNameReplica{Name: tc.Workload.Name, Replica: pcsReplicaIndex})
-	var pgm grovev1alpha1.PodGangMap
+	var pgm grovev1beta1.PodGangMap
 	if err := tc.Client.Get(tc.Ctx, types.NamespacedName{Namespace: tc.Namespace, Name: pgmName}, &pgm); err != nil {
 		t.Fatalf("Failed to get PodGangMap %s: %v", pgmName, err)
 	}
 	return pgm.Spec.Entries
 }
 
-// entryByRole returns the single entry with the given role, failing if there is not exactly one.
-func entryByRole(t *testing.T, entries []grovev1alpha1.PodGangEntry, role grovev1alpha1.PodGangEntryRole) grovev1alpha1.PodGangEntry {
+// assertPodGangMapSingleGeneration fails the test unless every entry of the PCS replica 0 PodGangMap is at
+// the PodCliqueSet's current generation hash, proving the coherent update reconverged the map and left no
+// stale intermediate entry behind.
+func assertPodGangMapSingleGeneration(t *testing.T, tc *testctx.TestContext) {
 	t.Helper()
-	var found []grovev1alpha1.PodGangEntry
+	currentHash := getPCSGenerationHash(t, tc)
+	for _, entry := range getPodGangMapEntries(t, tc, 0) {
+		assert.Equalf(t, currentHash, entry.PodCliqueSetGenerationHash,
+			"PodGang entry (role %s, epoch %s) is at a stale generation hash", entry.Role, entry.Epoch)
+	}
+}
+
+// requireSingleEntryByRole returns the single entry with the given role, failing if there is not exactly one.
+func requireSingleEntryByRole(t *testing.T, entries []grovev1beta1.PodGangEntry, role grovev1beta1.PodGangEntryRole) grovev1beta1.PodGangEntry {
+	t.Helper()
+	var found []grovev1beta1.PodGangEntry
 	for i := range entries {
 		if entries[i].Role == role {
 			found = append(found, entries[i])
@@ -67,9 +79,9 @@ func entryByRole(t *testing.T, entries []grovev1alpha1.PodGangEntry, role grovev
 }
 
 // assertEntryRoles fails unless entries carry exactly the given roles, one entry per role.
-func assertEntryRoles(t *testing.T, entries []grovev1alpha1.PodGangEntry, roles ...grovev1alpha1.PodGangEntryRole) {
+func assertEntryRoles(t *testing.T, entries []grovev1beta1.PodGangEntry, roles ...grovev1beta1.PodGangEntryRole) {
 	t.Helper()
-	actual := make([]grovev1alpha1.PodGangEntryRole, 0, len(entries))
+	actual := make([]grovev1beta1.PodGangEntryRole, 0, len(entries))
 	for i := range entries {
 		actual = append(actual, entries[i].Role)
 	}
@@ -77,7 +89,7 @@ func assertEntryRoles(t *testing.T, entries []grovev1alpha1.PodGangEntry, roles 
 }
 
 // assertStandalonePCLQPodCounts fails unless the entry's PodCliques equal expected. A nil expected means empty.
-func assertStandalonePCLQPodCounts(t *testing.T, entry grovev1alpha1.PodGangEntry, expected map[string]int32) {
+func assertStandalonePCLQPodCounts(t *testing.T, entry grovev1beta1.PodGangEntry, expected map[string]int32) {
 	t.Helper()
 	if len(expected) == 0 {
 		assert.Empty(t, entry.PodCliques)
@@ -88,7 +100,7 @@ func assertStandalonePCLQPodCounts(t *testing.T, entry grovev1alpha1.PodGangEntr
 
 // assertPodGangEntryPCSGIndices fails unless the entry's replica indices for pcsgName equal expected. A nil
 // expected means the entry carries no indices for pcsgName.
-func assertPodGangEntryPCSGIndices(t *testing.T, entry grovev1alpha1.PodGangEntry, pcsgName string, expected []int32) {
+func assertPodGangEntryPCSGIndices(t *testing.T, entry grovev1beta1.PodGangEntry, pcsgName string, expected []int32) {
 	t.Helper()
 	if len(expected) == 0 {
 		assert.Empty(t, entry.PCSGReplicaIndices[pcsgName])
@@ -98,7 +110,7 @@ func assertPodGangEntryPCSGIndices(t *testing.T, entry grovev1alpha1.PodGangEntr
 }
 
 // assertPodGangEntryDependsOn fails unless the entry's DependsOn equals expected. A nil expected means empty.
-func assertPodGangEntryDependsOn(t *testing.T, entry grovev1alpha1.PodGangEntry, expected []string) {
+func assertPodGangEntryDependsOn(t *testing.T, entry grovev1beta1.PodGangEntry, expected []string) {
 	t.Helper()
 	if len(expected) == 0 {
 		assert.Empty(t, entry.DependsOn)
@@ -112,12 +124,12 @@ func assertPodGangEntryDependsOn(t *testing.T, entry grovev1alpha1.PodGangEntry,
 // the same entries as before, matched by epoch, with the same role, anchor index, pod counts, PCSG
 // indices, and DependsOn, and only the generation hash changed, to newHash on every entry. It does not
 // hold for Coherent updates, which create new-generation entries and drain old-generation ones.
-func assertEntriesUnchangedExceptHashForNonCoherentUpdate(t *testing.T, before, after []grovev1alpha1.PodGangEntry, newHash string) {
+func assertEntriesUnchangedExceptHashForNonCoherentUpdate(t *testing.T, before, after []grovev1beta1.PodGangEntry, newHash string) {
 	t.Helper()
 	if len(before) != len(after) {
 		t.Fatalf("entry count changed across the update: before %d, after %d", len(before), len(after))
 	}
-	afterByEpoch := make(map[string]grovev1alpha1.PodGangEntry, len(after))
+	afterByEpoch := make(map[string]grovev1beta1.PodGangEntry, len(after))
 	for i := range after {
 		afterByEpoch[after[i].Epoch] = after[i]
 	}
@@ -151,29 +163,53 @@ type expectedReplicaPodGangMap struct {
 // assertReplicaPodGangMap asserts a replica's PodGangMap entries match want. It verifies the anchor entry,
 // the tail entry when want.tailIndices is set, and the scale-out entry, checking each entry's PCSG indices
 // and that the tail and scale-out entries depend on the anchor epoch.
-func assertReplicaPodGangMap(t *testing.T, entries []grovev1alpha1.PodGangEntry, want expectedReplicaPodGangMap) {
+func assertReplicaPodGangMap(t *testing.T, entries []grovev1beta1.PodGangEntry, want expectedReplicaPodGangMap) {
 	t.Helper()
-	wantRoles := []grovev1alpha1.PodGangEntryRole{
-		grovev1alpha1.PodGangEntryRoleAnchor,
-		grovev1alpha1.PodGangEntryRoleScaleOut,
+	wantRoles := []grovev1beta1.PodGangEntryRole{
+		grovev1beta1.PodGangEntryRoleAnchor,
+		grovev1beta1.PodGangEntryRoleScaleOut,
 	}
 	if want.tailIndices != nil {
-		wantRoles = append(wantRoles, grovev1alpha1.PodGangEntryRoleTail)
+		wantRoles = append(wantRoles, grovev1beta1.PodGangEntryRoleTail)
 	}
 	assertEntryRoles(t, entries, wantRoles...)
 
-	anchor := entryByRole(t, entries, grovev1alpha1.PodGangEntryRoleAnchor)
+	anchor := requireSingleEntryByRole(t, entries, grovev1beta1.PodGangEntryRoleAnchor)
 	assertStandalonePCLQPodCounts(t, anchor, want.standalonePodCounts)
 	assertPodGangEntryPCSGIndices(t, anchor, want.pcsgName, want.anchorIndices)
 	assertPodGangEntryDependsOn(t, anchor, nil)
 
 	if want.tailIndices != nil {
-		tail := entryByRole(t, entries, grovev1alpha1.PodGangEntryRoleTail)
+		tail := requireSingleEntryByRole(t, entries, grovev1beta1.PodGangEntryRoleTail)
 		assertPodGangEntryPCSGIndices(t, tail, want.pcsgName, want.tailIndices)
 		assertPodGangEntryDependsOn(t, tail, []string{anchor.Epoch})
 	}
 
-	scaleOut := entryByRole(t, entries, grovev1alpha1.PodGangEntryRoleScaleOut)
+	scaleOut := requireSingleEntryByRole(t, entries, grovev1beta1.PodGangEntryRoleScaleOut)
 	assertPodGangEntryPCSGIndices(t, scaleOut, want.pcsgName, want.scaleOutIndices)
 	assertPodGangEntryDependsOn(t, scaleOut, []string{anchor.Epoch})
+}
+
+// assertEachPodGangSingleRevision fails the test if any PodGang carries pods of more than one pod template
+// hash for the given clique on the given replica. A coherent update must never place a new-revision pod on
+// an old-version PodGang, so every PodGang holds a single revision.
+func assertEachPodGangSingleRevision(t *testing.T, tc *testctx.TestContext, cliqueName string, pcsReplicaIndex int) {
+	t.Helper()
+	livePods, err := livePodsForCliqueOnReplica(tc, cliqueName, pcsReplicaIndex)
+	if err != nil {
+		t.Fatalf("failed to list %s pods on replica %d: %v", cliqueName, pcsReplicaIndex, err)
+	}
+	revisionByPodGang := make(map[string]string)
+	for i := range livePods {
+		podGang := livePods[i].Labels[apicommon.LabelPodGang]
+		if podGang == "" {
+			continue
+		}
+		revision := livePods[i].Labels[apicommon.LabelPodTemplateHash]
+		if existing, ok := revisionByPodGang[podGang]; ok {
+			assert.Equalf(t, existing, revision, "PodGang %s carries pods of two revisions (%s and %s), coherence broken", podGang, existing, revision)
+			continue
+		}
+		revisionByPodGang[podGang] = revision
+	}
 }

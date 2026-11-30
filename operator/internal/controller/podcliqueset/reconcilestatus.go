@@ -19,13 +19,15 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	apicommonconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
-	grovecorev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/internal/clustertopology"
 	ctrlcommon "github.com/ai-dynamo/grove/operator/internal/controller/common"
-	componentutils "github.com/ai-dynamo/grove/operator/internal/controller/common/component/utils"
+	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/components/sync"
+	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
 	k8sutils "github.com/ai-dynamo/grove/operator/internal/utils/kubernetes"
 
 	"github.com/go-logr/logr"
@@ -34,20 +36,27 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // reconcileStatus updates the PodCliqueSet status with current replica counts and rolling update progress
-func (r *Reconciler) reconcileStatus(ctx context.Context, logger logr.Logger, pcs *grovecorev1alpha1.PodCliqueSet) ctrlcommon.ReconcileStepResult {
+func (r *Reconciler) reconcileStatus(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, state *pcssync.State) ctrlcommon.ReconcileStepResult {
 	// Snapshot status before mutations so we can skip the Update call when nothing changes.
 	originalStatus := pcs.Status.DeepCopy()
 
-	// Calculate available replicas using PCSG-inspired approach
-	err := r.mutateReplicas(ctx, logger, pcs)
+	// Calculate available replicas and update-progress stats in a single pass over the children.
+	standalonePCLQs, pcsgs, err := r.listExpectedPCSChildren(ctx, pcs, state.ExpectedReplicaIndices)
 	if err != nil {
-		return ctrlcommon.ReconcileWithErrors("failed to mutate replicas status", err)
+		return ctrlcommon.ReconcileWithErrors("failed to list PodCliqueSet children", err)
 	}
+	stats := r.computeAvailableAndUpdatedReplicas(logger, pcs, state.ExpectedReplicaIndices, standalonePCLQs, pcsgs)
+	mutateReplicas(pcs, stats)
+	mutateUpdateInProgressCondition(pcs, computeUpdateInProgressCounts(
+		flattenResourcesByReplicaIndex(standalonePCLQs),
+		flattenResourcesByReplicaIndex(pcsgs),
+	))
 
 	// Update TopologyLevelsUnavailable condition based on TAS config and ClusterTopologyBinding
 	if err = r.mutateTopologyLevelUnavailableConditions(ctx, logger, pcs); err != nil {
@@ -76,13 +85,8 @@ func (r *Reconciler) reconcileStatus(ctx context.Context, logger logr.Logger, pc
 }
 
 // mutateReplicas updates the PodCliqueSet status replica counts and update-progress counts.
-func (r *Reconciler) mutateReplicas(ctx context.Context, logger logr.Logger, pcs *grovecorev1alpha1.PodCliqueSet) error {
-	// Set basic replica count
+func mutateReplicas(pcs *grovecorev1beta1.PodCliqueSet, stats pcsReplicaStats) {
 	pcs.Status.Replicas = pcs.Spec.Replicas
-	stats, err := r.computeAvailableAndUpdatedReplicas(ctx, logger, pcs)
-	if err != nil {
-		return fmt.Errorf("could not compute available replicas: %w", err)
-	}
 	pcs.Status.AvailableReplicas = stats.availableReplicas
 	pcs.Status.UpdatedReplicas = stats.updatedReplicas
 	if pcs.Status.UpdateProgress != nil {
@@ -91,14 +95,13 @@ func (r *Reconciler) mutateReplicas(ctx context.Context, logger logr.Logger, pcs
 		pcs.Status.UpdateProgress.UpdatedPodCliqueScalingGroupsCount = stats.updatedPCSGs
 		pcs.Status.UpdateProgress.TotalPodCliqueScalingGroupsCount = stats.totalPCSGs
 	}
-	return nil
 }
 
 // mutateSelector publishes the label selector on the PodCliqueSet /scale subresource so HPAs can
 // target the whole PodCliqueSet. PCS is the top-level scope, so the default labels are already
 // the complete selector; no per-resource narrowing label like PodClique/PodCliqueScalingGroup is
 // needed.
-func mutateSelector(pcs *grovecorev1alpha1.PodCliqueSet) error {
+func mutateSelector(pcs *grovecorev1beta1.PodCliqueSet) error {
 	selector, err := metav1.LabelSelectorAsSelector(&metav1.LabelSelector{
 		MatchLabels: apicommon.GetDefaultLabelsForPodCliqueSetManagedResources(pcs.Name),
 	})
@@ -122,58 +125,55 @@ type pcsReplicaStats struct {
 	totalPCSGs   int32
 }
 
-// computeAvailableAndUpdatedReplicas walks the PCS's standalone PCLQs and PCSGs once and
-// returns aggregate availability and update counts. Replaces the prior O(N²) accumulator that
-// stored fully-qualified child names in status.
-func (r *Reconciler) computeAvailableAndUpdatedReplicas(ctx context.Context, logger logr.Logger, pcs *grovecorev1alpha1.PodCliqueSet) (pcsReplicaStats, error) {
-	var (
-		stats        pcsReplicaStats
-		pcsObjectKey = client.ObjectKeyFromObject(pcs)
-	)
+// updateInProgressCounts holds the number of rolling and stuck children of each kind, derived from
+// their UpdateInProgress conditions. rolling counts children whose condition is True or Unknown, and
+// stuck counts those whose condition is Unknown.
+type updateInProgressCounts struct {
+	rollingPCLQs int32
+	stuckPCLQs   int32
+	rollingPCSGs int32
+	stuckPCSGs   int32
+}
 
-	expectedPCSGFQNsPerPCSReplica := componentutils.GetExpectedPCSGFQNsPerPCSReplica(pcs)
-	expectedStandAlonePCLQFQNsPerPCSReplica := componentutils.GetExpectedStandAlonePCLQFQNsPerPCSReplica(pcs)
+// listExpectedPCSChildren fetches the PodCliqueSet's standalone PodCliques and PodCliqueScalingGroups,
+// groups them by PCS replica index, and drops resources that are not part of the current spec.
+func (r *Reconciler) listExpectedPCSChildren(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, expectedPCSReplicaIndices []int) (map[int][]grovecorev1beta1.PodClique, map[int][]grovecorev1beta1.PodCliqueScalingGroup, error) {
+	expectedPCSGNamesByReplica := componentutils.GetPCSGFQNsForPCSReplicaIndices(pcs, expectedPCSReplicaIndices)
+	expectedStandalonePCLQNamesByReplica := componentutils.GetStandalonePCLQFQNsForPCSReplicaIndices(pcs, expectedPCSReplicaIndices)
 
-	// Hoist the expected-name lookups out of the filter callbacks. Built once each (O(E) work and
-	// space); each filter pass is then O(M) with a single map lookup per element, where M is the
-	// number of live children fetched and E is the number of expected names. Replaces an earlier
-	// O(M*E) pattern that re-flattened the per-replica name map on every element.
-	expectedPCSGNameSet := flattenNamesToSet(expectedPCSGFQNsPerPCSReplica)
-	expectedStandalonePCLQNameSet := flattenNamesToSet(expectedStandAlonePCLQFQNsPerPCSReplica)
-
-	// Fetch all PCSGs for this PCS, then drop any stray PCSGs (not part of the spec) using O(1)
-	// set lookup. slices.DeleteFunc compacts in-place; safe here because the slice came from a
-	// fresh fetch and isn't aliased.
-	pcsgs, err := componentutils.GetPCSGsForPCS(ctx, r.client, pcsObjectKey)
+	pcsgsByReplica, err := componentutils.GetPCSGsByPCSReplicaIndex(ctx, r.client, pcs.ObjectMeta)
 	if err != nil {
-		return stats, err
+		return nil, nil, err
 	}
-	pcsgs = slices.DeleteFunc(pcsgs, func(pcsg grovecorev1alpha1.PodCliqueScalingGroup) bool {
-		_, expected := expectedPCSGNameSet[pcsg.Name]
-		return !expected
-	})
-
-	// Fetch all standalone PodCliques for this PCS and drop strays the same way.
-	standalonePCLQs, err := componentutils.GetPodCliquesWithParentPCS(ctx, r.client, pcsObjectKey)
-	if err != nil {
-		return stats, err
-	}
-	standalonePCLQs = slices.DeleteFunc(standalonePCLQs, func(pclq grovecorev1alpha1.PodClique) bool {
-		_, expected := expectedStandalonePCLQNameSet[pclq.Name]
-		return !expected
-	})
-
-	// Group both resources by PCS replica index
-	standalonePCLQsByReplica, err := componentutils.GroupPCLQsByPCSReplicaIndex(standalonePCLQs)
-	if err != nil {
-		return stats, err
-	}
-	pcsgsByReplica, err := componentutils.GroupPCSGsByPCSReplicaIndex(pcsgs)
-	if err != nil {
-		return stats, err
+	for replicaIndex, pcsgs := range pcsgsByReplica {
+		expectedNames := sets.New(expectedPCSGNamesByReplica[replicaIndex]...)
+		pcsgsByReplica[replicaIndex] = slices.DeleteFunc(pcsgs, func(pcsg grovecorev1beta1.PodCliqueScalingGroup) bool {
+			return !expectedNames.Has(pcsg.Name)
+		})
 	}
 
-	for replicaIndex := 0; replicaIndex < int(pcs.Spec.Replicas); replicaIndex++ {
+	standalonePCLQsByReplica, err := componentutils.GetStandalonePCLQsByPCSReplicaIndex(ctx, r.client, pcs.ObjectMeta)
+	if err != nil {
+		return nil, nil, err
+	}
+	for replicaIndex, pclqs := range standalonePCLQsByReplica {
+		expectedNames := sets.New(expectedStandalonePCLQNamesByReplica[replicaIndex]...)
+		standalonePCLQsByReplica[replicaIndex] = slices.DeleteFunc(pclqs, func(pclq grovecorev1beta1.PodClique) bool {
+			return !expectedNames.Has(pclq.Name)
+		})
+	}
+
+	return standalonePCLQsByReplica, pcsgsByReplica, nil
+}
+
+// computeAvailableAndUpdatedReplicas groups the PodCliqueSet's children by replica index and returns
+// aggregate availability and update counts.
+func (r *Reconciler) computeAvailableAndUpdatedReplicas(logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, expectedPCSReplicaIndices []int, standalonePCLQsByReplica map[int][]grovecorev1beta1.PodClique, pcsgsByReplica map[int][]grovecorev1beta1.PodCliqueScalingGroup) pcsReplicaStats {
+	var stats pcsReplicaStats
+	expectedPCSGFQNsPerPCSReplica := componentutils.GetPCSGFQNsForPCSReplicaIndices(pcs, expectedPCSReplicaIndices)
+	expectedStandAlonePCLQFQNsPerPCSReplica := componentutils.GetStandalonePCLQFQNsForPCSReplicaIndices(pcs, expectedPCSReplicaIndices)
+
+	for _, replicaIndex := range expectedPCSReplicaIndices {
 		replicaStandalonePCLQs := standalonePCLQsByReplica[replicaIndex]
 		replicaPCSGs := pcsgsByReplica[replicaIndex]
 		expectedPCSGCount := len(expectedPCSGFQNsPerPCSReplica[replicaIndex])
@@ -194,15 +194,38 @@ func (r *Reconciler) computeAvailableAndUpdatedReplicas(ctx context.Context, log
 		}
 	}
 
-	logger.Info(fmt.Sprintf("Calculated PCS replica and update progress stats for %s: available=%d updated=%d PCLQs=%d/%d PCSGs=%d/%d",
-		pcsObjectKey, stats.availableReplicas, stats.updatedReplicas,
+	logger.V(1).Info(fmt.Sprintf("Calculated PCS replica and update progress stats for %s: available=%d updated=%d PCLQs=%d/%d PCSGs=%d/%d",
+		client.ObjectKeyFromObject(pcs), stats.availableReplicas, stats.updatedReplicas,
 		stats.updatedPCLQs, stats.totalPCLQs,
 		stats.updatedPCSGs, stats.totalPCSGs))
-	return stats, nil
+	return stats
+}
+
+// computeUpdateInProgressCounts counts the rolling and stuck standalone PodCliques and
+// PodCliqueScalingGroups from their UpdateInProgress conditions.
+func computeUpdateInProgressCounts(standalonePCLQs []grovecorev1beta1.PodClique, pcsgs []grovecorev1beta1.PodCliqueScalingGroup) updateInProgressCounts {
+	var counts updateInProgressCounts
+	for i := range standalonePCLQs {
+		if rolling, stuck := updateInProgressState(standalonePCLQs[i].Status.Conditions); rolling {
+			counts.rollingPCLQs++
+			if stuck {
+				counts.stuckPCLQs++
+			}
+		}
+	}
+	for i := range pcsgs {
+		if rolling, stuck := updateInProgressState(pcsgs[i].Status.Conditions); rolling {
+			counts.rollingPCSGs++
+			if stuck {
+				counts.stuckPCSGs++
+			}
+		}
+	}
+	return counts
 }
 
 // countUpdatedPCLQs counts non-terminating standalone PCLQs that have fully converged to the PCS hash.
-func countUpdatedPCLQs(pcs *grovecorev1alpha1.PodCliqueSet, pclqs []grovecorev1alpha1.PodClique) int32 {
+func countUpdatedPCLQs(pcs *grovecorev1beta1.PodCliqueSet, pclqs []grovecorev1beta1.PodClique) int32 {
 	if pcs.Status.CurrentGenerationHash == nil {
 		return 0
 	}
@@ -212,7 +235,7 @@ func countUpdatedPCLQs(pcs *grovecorev1alpha1.PodCliqueSet, pclqs []grovecorev1a
 		if k8sutils.IsResourceTerminating(pclq.ObjectMeta) {
 			continue
 		}
-		if isStandalonePCLQUpdated(pcs, pclq) {
+		if componentutils.IsPCLQUpdateComplete(pcs, pclq) {
 			n++
 		}
 	}
@@ -220,7 +243,7 @@ func countUpdatedPCLQs(pcs *grovecorev1alpha1.PodCliqueSet, pclqs []grovecorev1a
 }
 
 // countUpdatedPCSGs counts non-terminating PCSGs whose update completed at the PCS hash.
-func countUpdatedPCSGs(pcsGenerationHash *string, pcsgs []grovecorev1alpha1.PodCliqueScalingGroup) int32 {
+func countUpdatedPCSGs(pcsGenerationHash *string, pcsgs []grovecorev1beta1.PodCliqueScalingGroup) int32 {
 	if pcsGenerationHash == nil {
 		return 0
 	}
@@ -238,67 +261,25 @@ func countUpdatedPCSGs(pcsGenerationHash *string, pcsgs []grovecorev1alpha1.PodC
 }
 
 // computeReplicaStatus determines if a replica is available and updated based on its components.
-func (r *Reconciler) computeReplicaStatus(pcs *grovecorev1alpha1.PodCliqueSet, replicaPCSGs []grovecorev1alpha1.PodCliqueScalingGroup, standalonePCLQs []grovecorev1alpha1.PodClique, expectedPCSGs int, expectedStandalonePCLQs int) (bool, bool) {
-	pclqsAvailable, pclqsUpdated := r.computePCLQsStatus(pcs, expectedStandalonePCLQs, standalonePCLQs)
-	pcsgsAvailable, pcsgsUpdated := r.computePCSGsStatus(pcs.Status.CurrentGenerationHash, expectedPCSGs, replicaPCSGs)
-	return pclqsAvailable && pcsgsAvailable, pclqsUpdated && pcsgsUpdated
-}
+func (r *Reconciler) computeReplicaStatus(pcs *grovecorev1beta1.PodCliqueSet, replicaPCSGs []grovecorev1beta1.PodCliqueScalingGroup, standalonePCLQs []grovecorev1beta1.PodClique, expectedPCSGs int, expectedStandalonePCLQs int) (isAvailable, isUpdated bool) {
+	isAvailable = componentutils.IsPCSReplicaAvailable(expectedStandalonePCLQs, expectedPCSGs, standalonePCLQs, replicaPCSGs)
+	if !isAvailable {
+		return
+	}
 
-// computePCLQsStatus checks if standalone PodCliques are available and updated.
-func (r *Reconciler) computePCLQsStatus(pcs *grovecorev1alpha1.PodCliqueSet, expectedStandalonePCLQs int, existingPCLQs []grovecorev1alpha1.PodClique) (isAvailable, isUpdated bool) {
-	nonTerminatedPCLQs := lo.Filter(existingPCLQs, func(pclq grovecorev1alpha1.PodClique, _ int) bool {
-		return !k8sutils.IsResourceTerminating(pclq.ObjectMeta)
+	pclqsUpdated := lo.EveryBy(standalonePCLQs, func(pclq grovecorev1beta1.PodClique) bool {
+		return !k8sutils.IsResourceTerminating(pclq.ObjectMeta) && componentutils.IsPCLQUpdateComplete(pcs, &pclq)
 	})
-
-	isAvailable = len(nonTerminatedPCLQs) == expectedStandalonePCLQs &&
-		lo.EveryBy(nonTerminatedPCLQs, func(pclq grovecorev1alpha1.PodClique) bool {
-			return pclq.Status.ReadyReplicas >= *pclq.Spec.MinAvailable
-		})
-
-	isUpdated = isAvailable && lo.EveryBy(nonTerminatedPCLQs, func(pclq grovecorev1alpha1.PodClique) bool {
-		return isStandalonePCLQUpdated(pcs, &pclq)
+	pcsgsUpdated := lo.EveryBy(replicaPCSGs, func(pcsg grovecorev1beta1.PodCliqueScalingGroup) bool {
+		return !k8sutils.IsResourceTerminating(pcsg.ObjectMeta) &&
+			pcs.Status.CurrentGenerationHash != nil &&
+			componentutils.IsPCSGUpdateComplete(&pcsg, *pcs.Status.CurrentGenerationHash)
 	})
-
+	isUpdated = pclqsUpdated && pcsgsUpdated
 	return
 }
 
-// isStandalonePCLQUpdated checks if a standalone PodClique is fully updated to the expected pod template and PodCliqueSet generation hashes.
-func isStandalonePCLQUpdated(pcs *grovecorev1alpha1.PodCliqueSet, pclq *grovecorev1alpha1.PodClique) bool {
-	if pcs.Status.CurrentGenerationHash == nil || pclq.Spec.MinAvailable == nil {
-		return false
-	}
-	expectedPodTemplateHash, err := componentutils.GetExpectedPCLQPodTemplateHash(pcs, pclq.ObjectMeta)
-	if err != nil || expectedPodTemplateHash == "" {
-		return false
-	}
-	return pclq.Labels[apicommon.LabelPodTemplateHash] == expectedPodTemplateHash &&
-		pclq.Status.CurrentPodTemplateHash != nil &&
-		*pclq.Status.CurrentPodTemplateHash == expectedPodTemplateHash &&
-		pclq.Status.CurrentPodCliqueSetGenerationHash != nil &&
-		*pclq.Status.CurrentPodCliqueSetGenerationHash == *pcs.Status.CurrentGenerationHash &&
-		pclq.Status.ReadyReplicas >= *pclq.Spec.MinAvailable &&
-		pclq.Status.UpdatedReplicas >= *pclq.Spec.MinAvailable
-}
-
-// computePCSGsStatus checks if PodCliqueScalingGroups are available and updated.
-func (r *Reconciler) computePCSGsStatus(pcsGenerationHash *string, expectedPCSGs int, pcsgs []grovecorev1alpha1.PodCliqueScalingGroup) (isAvailable, isUpdated bool) {
-	nonTerminatedPCSGs := lo.Filter(pcsgs, func(pcsg grovecorev1alpha1.PodCliqueScalingGroup, _ int) bool {
-		return !k8sutils.IsResourceTerminating(pcsg.ObjectMeta)
-	})
-
-	isAvailable = expectedPCSGs == len(nonTerminatedPCSGs) &&
-		lo.EveryBy(nonTerminatedPCSGs, func(pcsg grovecorev1alpha1.PodCliqueScalingGroup) bool {
-			return pcsg.Status.AvailableReplicas >= *pcsg.Spec.MinAvailable
-		})
-
-	isUpdated = isAvailable && lo.EveryBy(nonTerminatedPCSGs, func(pcsg grovecorev1alpha1.PodCliqueScalingGroup) bool {
-		return pcsGenerationHash != nil && componentutils.IsPCSGUpdateComplete(&pcsg, *pcsGenerationHash)
-	})
-
-	return
-}
-
-func (r *Reconciler) mutateTopologyLevelUnavailableConditions(ctx context.Context, logger logr.Logger, pcs *grovecorev1alpha1.PodCliqueSet) error {
+func (r *Reconciler) mutateTopologyLevelUnavailableConditions(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet) error {
 	if !r.tasConfig.Enabled {
 		// If TAS is disabled but PCS has topology constraints, surface a warning condition.
 		if len(componentutils.GetUniqueTopologyDomainsInPodCliqueSet(pcs)) > 0 {
@@ -344,7 +325,7 @@ func (r *Reconciler) mutateTopologyLevelUnavailableConditions(ctx context.Contex
 // If any topology domains used by the PodCliqueSet are not available in that ClusterTopologyBinding, it sets the condition to True.
 // If all referenced topology domains are available, it sets the condition to False.
 // If the ClusterTopologyBinding resource is not found, or an explicit topology constraint is incomplete, it sets the condition to Unknown.
-func (r *Reconciler) computeTopologyLevelsUnavailableCondition(ctx context.Context, pcs *grovecorev1alpha1.PodCliqueSet) (metav1.Condition, error) {
+func (r *Reconciler) computeTopologyLevelsUnavailableCondition(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet) (metav1.Condition, error) {
 	if !componentutils.HasAnyTopologyConstraint(pcs) {
 		return metav1.Condition{
 			Type:               apicommonconstants.ConditionTopologyLevelsUnavailable,
@@ -385,7 +366,7 @@ func (r *Reconciler) computeTopologyLevelsUnavailableCondition(ctx context.Conte
 		}
 		return metav1.Condition{}, fmt.Errorf("failed to get topology levels: %w", err)
 	}
-	availableTopologyDomains := lo.Map(topologyLevels, func(tl grovecorev1alpha1.TopologyLevel, _ int) grovecorev1alpha1.TopologyDomain { return tl.Domain })
+	availableTopologyDomains := lo.Map(topologyLevels, func(tl grovecorev1beta1.TopologyLevel, _ int) grovecorev1beta1.TopologyDomain { return tl.Domain })
 	pcsTopologyDomains := componentutils.GetUniqueTopologyDomainsInPodCliqueSet(pcs)
 	unavailableTopologyDomains, _ := lo.Difference(pcsTopologyDomains, availableTopologyDomains)
 	if len(unavailableTopologyDomains) > 0 {
@@ -408,18 +389,76 @@ func (r *Reconciler) computeTopologyLevelsUnavailableCondition(ctx context.Conte
 	}, nil
 }
 
-// flattenNamesToSet flattens a per-replica expected-name map into a set for O(1) membership tests.
-// Used to prune stray children that aren't part of the spec without paying O(M*E) per filter pass.
-func flattenNamesToSet(perReplica map[int][]string) map[string]struct{} {
-	total := 0
-	for _, names := range perReplica {
-		total += len(names)
+// flattenResourcesByReplicaIndex returns all resources from a replica-indexed map.
+func flattenResourcesByReplicaIndex[T any](resourcesByReplica map[int][]T) []T {
+	var resources []T
+	for _, replicaResources := range resourcesByReplica {
+		resources = append(resources, replicaResources...)
 	}
-	set := make(map[string]struct{}, total)
-	for _, names := range perReplica {
-		for _, n := range names {
-			set[n] = struct{}{}
+	return resources
+}
+
+// updateInProgressState reports whether a child's UpdateInProgress condition marks it as rolling
+// (True or Unknown) and, of those, stuck (Unknown).
+func updateInProgressState(conditions []metav1.Condition) (rolling, stuck bool) {
+	cond := meta.FindStatusCondition(conditions, apicommonconstants.ConditionTypeUpdateInProgress)
+	if cond == nil {
+		return false, false
+	}
+	switch cond.Status {
+	case metav1.ConditionTrue:
+		return true, false
+	case metav1.ConditionUnknown:
+		return true, true
+	default:
+		return false, false
+	}
+}
+
+// mutateUpdateInProgressCondition sets the aggregate UpdateInProgress condition on the PodCliqueSet
+// from the rolling and stuck child counts.
+func mutateUpdateInProgressCondition(pcs *grovecorev1beta1.PodCliqueSet, counts updateInProgressCounts) {
+	newCondition := computeUpdateInProgressCondition(counts)
+	if k8sutils.HasConditionChanged(pcs.Status.Conditions, newCondition) {
+		meta.SetStatusCondition(&pcs.Status.Conditions, newCondition)
+	}
+}
+
+// computeUpdateInProgressCondition aggregates the child UpdateInProgress conditions. Any stuck child
+// makes the PodCliqueSet Unknown (ProgressDeadlineExceeded) with a per-kind stuck-over-rolling
+// message, any rolling child makes it True (Progressing), and otherwise it is False (NoActiveUpdate).
+func computeUpdateInProgressCondition(counts updateInProgressCounts) metav1.Condition {
+	now := metav1.Now()
+	if counts.stuckPCLQs > 0 || counts.stuckPCSGs > 0 {
+		var parts []string
+		if counts.rollingPCLQs > 0 {
+			parts = append(parts, fmt.Sprintf("%d/%d PodCliques stuck", counts.stuckPCLQs, counts.rollingPCLQs))
+		}
+		if counts.rollingPCSGs > 0 {
+			parts = append(parts, fmt.Sprintf("%d/%d PodCliqueScalingGroups stuck", counts.stuckPCSGs, counts.rollingPCSGs))
+		}
+		return metav1.Condition{
+			Type:               apicommonconstants.ConditionTypeUpdateInProgress,
+			Status:             metav1.ConditionUnknown,
+			Reason:             apicommonconstants.ConditionReasonProgressDeadlineExceeded,
+			Message:            strings.Join(parts, ", "),
+			LastTransitionTime: now,
 		}
 	}
-	return set
+	if counts.rollingPCLQs > 0 || counts.rollingPCSGs > 0 {
+		return metav1.Condition{
+			Type:               apicommonconstants.ConditionTypeUpdateInProgress,
+			Status:             metav1.ConditionTrue,
+			Reason:             apicommonconstants.ConditionReasonProgressing,
+			Message:            "Rolling update is in progress",
+			LastTransitionTime: now,
+		}
+	}
+	return metav1.Condition{
+		Type:               apicommonconstants.ConditionTypeUpdateInProgress,
+		Status:             metav1.ConditionFalse,
+		Reason:             apicommonconstants.ConditionReasonNoActiveUpdate,
+		Message:            "No rolling update is in progress",
+		LastTransitionTime: now,
+	}
 }

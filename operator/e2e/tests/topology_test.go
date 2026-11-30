@@ -26,8 +26,9 @@ import (
 
 	nameutils "github.com/ai-dynamo/grove/operator/api/common"
 	apicommonconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
-	configv1alpha1 "github.com/ai-dynamo/grove/operator/api/config/v1alpha1"
+	configv1beta1 "github.com/ai-dynamo/grove/operator/api/config/v1beta1"
 	corev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	corev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/e2e/grove/podgroup"
 	"github.com/ai-dynamo/grove/operator/e2e/grove/topology"
 	"github.com/ai-dynamo/grove/operator/e2e/setup"
@@ -35,6 +36,7 @@ import (
 	"github.com/ai-dynamo/grove/operator/e2e/waiter"
 	testutils "github.com/ai-dynamo/grove/operator/test/utils"
 	groveschedulerv1alpha1 "github.com/ai-dynamo/grove/scheduler/api/core/v1alpha1"
+	kaitopologyv1alpha1 "github.com/kai-scheduler/KAI-scheduler/pkg/apis/kai/v1alpha1"
 	kaischedulingv2alpha2 "github.com/kai-scheduler/KAI-scheduler/pkg/apis/scheduling/v2alpha2"
 	"github.com/samber/lo"
 	v1 "k8s.io/api/core/v1"
@@ -45,11 +47,11 @@ import (
 
 // groveTopologyLevels is the standard 4-level topology used by TAS1-TAS16.
 // These levels match the node labels applied by the e2e cluster setup.
-var groveTopologyLevels = []corev1alpha1.TopologyLevel{
-	{Domain: corev1alpha1.TopologyDomainZone, Key: setup.TopologyLabelZone},
-	{Domain: corev1alpha1.TopologyDomainBlock, Key: setup.TopologyLabelBlock},
-	{Domain: corev1alpha1.TopologyDomainRack, Key: setup.TopologyLabelRack},
-	{Domain: corev1alpha1.TopologyDomainHost, Key: setup.TopologyLabelHostname},
+var groveTopologyLevels = []corev1beta1.TopologyLevel{
+	{Domain: corev1beta1.TopologyDomainZone, Key: setup.TopologyLabelZone},
+	{Domain: corev1beta1.TopologyDomainBlock, Key: setup.TopologyLabelBlock},
+	{Domain: corev1beta1.TopologyDomainRack, Key: setup.TopologyLabelRack},
+	{Domain: corev1beta1.TopologyDomainHost, Key: setup.TopologyLabelHostname},
 }
 
 // ensureGroveTopology creates the shared "grove-topology" ClusterTopologyBinding if it does not already
@@ -82,9 +84,9 @@ func DeployWorkloadAndGetPods(tc *testctx.TestContext, expectedPods int) ([]v1.P
 	return podList.Items, nil
 }
 
-// GetPodGroupOrFail retrieves a PodGroup for the specified PCS replica or fails the test.
+// GetPodGroupOrFail retrieves the replica PodGroup for the specified PCS replica or fails the test.
 func GetPodGroupOrFail(t *testing.T, tc *testctx.TestContext, podGroupVerifier *podgroup.PodGroupVerifier, pcsReplica int) *kaischedulingv2alpha2.PodGroup {
-	podGroup, err := podGroupVerifier.GetPodGroupForAnchorPodGang(
+	podGroup, err := podGroupVerifier.GetReplicaPodGroupForPCSReplica(
 		tc.Ctx, tc.Namespace, tc.Workload.Name,
 		pcsReplica, tc.Timeout, tc.Interval,
 	)
@@ -92,6 +94,46 @@ func GetPodGroupOrFail(t *testing.T, tc *testctx.TestContext, podGroupVerifier *
 		t.Fatalf("Failed to get PodGroup for replica %d: %v", pcsReplica, err)
 	}
 	return podGroup
+}
+
+// verifyPodsInSameBlock verifies that all pods are in the same block. The e2e cluster reuses block label
+// values across zones, so a block is identified by its zone and block labels together.
+func verifyPodsInSameBlock(ctx context.Context, tv *topology.TopologyVerifier, pods []v1.Pod) error {
+	for _, topologyKey := range []string{setup.TopologyLabelZone, setup.TopologyLabelBlock} {
+		if err := tv.VerifyPodsInSameTopologyDomain(ctx, pods, topologyKey); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// verifyScaledWorkersPodGroup verifies the replica PodGroup of a workload with a PCS block constraint and one
+// "workers" PCSG of host-constrained "worker" PCLQs: the first minAvailable PCSG replicas form the base
+// branch and each remaining replica forms a scaled PodGang branch.
+func verifyScaledWorkersPodGroup(t *testing.T, tc *testctx.TestContext, podGroupVerifier *podgroup.PodGroupVerifier, minAvailable, replicas int) {
+	t.Helper()
+	podGroup := GetPodGroupOrFail(t, tc, podGroupVerifier, 0)
+
+	expectedSubGroups := make([]podgroup.ExpectedSubGroup, 0, minAvailable)
+	for pcsgReplica := 0; pcsgReplica < minAvailable; pcsgReplica++ {
+		expectedSubGroups = append(expectedSubGroups, podgroup.CreateExpectedPCLQInPCSGSubGroupNoParent(
+			tc.Workload.Name, 0, "workers", pcsgReplica, "worker", 2, setup.TopologyLabelHostname))
+	}
+	scaledPCSGs := make([]podgroup.ScaledPCSGConfig, 0, replicas-minAvailable)
+	for pcsgReplica := minAvailable; pcsgReplica < replicas; pcsgReplica++ {
+		scaledPCSGs = append(scaledPCSGs, podgroup.ScaledPCSGConfig{
+			PCSGName:    "workers",
+			PCSGReplica: pcsgReplica,
+			CliqueConfigs: []podgroup.PCSGCliqueConfig{
+				{Name: "worker", PodCount: 2, Constraint: setup.TopologyLabelHostname},
+			},
+		})
+	}
+	if err := podGroupVerifier.VerifyReplicaPodGroupTopology(
+		podGroup, tc.Workload.Name, 0, setup.TopologyLabelBlock, "", expectedSubGroups, scaledPCSGs,
+	); err != nil {
+		t.Fatalf("Failed to verify replica KAI PodGroup topology: %v", err)
+	}
 }
 
 // getAnchorPodGangOrFail lists PodGangs for the workload and returns the anchor PodGang of the given
@@ -107,7 +149,7 @@ func getAnchorPodGangOrFail(ctx context.Context, t *testing.T, tc *testctx.TestC
 	}
 	for i := range podGangList.Items {
 		labels := podGangList.Items[i].Labels
-		if labels[nameutils.LabelPodGangRole] == string(corev1alpha1.PodGangEntryRoleAnchor) &&
+		if labels[nameutils.LabelPodGangRole] == string(corev1beta1.PodGangEntryRoleAnchor) &&
 			labels[nameutils.LabelPodCliqueSetReplicaIndex] == strconv.Itoa(pcsReplica) {
 			return &podGangList.Items[i]
 		}
@@ -181,8 +223,8 @@ func Test_TAS1_TopologyInfrastructure(t *testing.T) {
 
 // Test_TAS2_MultipleCliquesWithDifferentConstraints tests PCS with multiple cliques having different topology constraints
 // 1. Deploy workload with PCS (no constraint) containing 2 cliques:
-//   - worker-rack: packDomain=rack (3 pods)
-//   - worker-block: packDomain=block (4 pods)
+//   - worker-rack: pack.required=rack (3 pods)
+//   - worker-block: pack.required=block (4 pods)
 //
 // 2. Verify all 7 pods are scheduled successfully
 // 3. Verify worker-rack pods (3) are in the same rack
@@ -231,7 +273,7 @@ func Test_TAS2_MultipleCliquesWithDifferentConstraints(t *testing.T) {
 		podgroup.CreateExpectedStandalonePCLQSubGroup(tc.Workload.Name, 0, "worker-rack", 3, setup.TopologyLabelRack),
 		podgroup.CreateExpectedStandalonePCLQSubGroup(tc.Workload.Name, 0, "worker-block", 4, setup.TopologyLabelBlock),
 	}
-	if err := podGroupVerifier.VerifyPodGroupTopology(podGroup, "", "", expectedSubGroups); err != nil {
+	if err := podGroupVerifier.VerifyReplicaPodGroupTopology(podGroup, tc.Workload.Name, 0, "", "", expectedSubGroups, nil); err != nil {
 		t.Fatalf("Failed to verify KAI PodGroup topology: %v", err)
 	}
 
@@ -289,7 +331,7 @@ func Test_TAS3_PCSOnlyConstraint(t *testing.T) {
 		// Router (standalone)
 		podgroup.CreateExpectedStandalonePCLQSubGroup(tc.Workload.Name, 0, "router", 2, ""),
 	}
-	if err := podGroupVerifier.VerifyPodGroupTopology(podGroup, setup.TopologyLabelRack, "", expectedSubGroups); err != nil {
+	if err := podGroupVerifier.VerifyReplicaPodGroupTopology(podGroup, tc.Workload.Name, 0, setup.TopologyLabelRack, "", expectedSubGroups, nil); err != nil {
 		t.Fatalf("Failed to verify KAI PodGroup topology: %v", err)
 	}
 
@@ -345,7 +387,7 @@ func Test_TAS4_PCSGOnlyConstraint(t *testing.T) {
 		// Router (standalone, no constraint)
 		podgroup.CreateExpectedStandalonePCLQSubGroup(tc.Workload.Name, 0, "router", 2, ""),
 	}
-	if err := podGroupVerifier.VerifyPodGroupTopology(podGroup, "", "", expectedSubGroups); err != nil {
+	if err := podGroupVerifier.VerifyReplicaPodGroupTopology(podGroup, tc.Workload.Name, 0, "", "", expectedSubGroups, nil); err != nil {
 		t.Fatalf("Failed to verify KAI PodGroup topology: %v", err)
 	}
 
@@ -411,7 +453,7 @@ func Test_TAS5_HostLevelConstraint(t *testing.T) {
 	expectedSubGroups := []podgroup.ExpectedSubGroup{
 		podgroup.CreateExpectedStandalonePCLQSubGroup(tc.Workload.Name, 0, "worker", 2, setup.TopologyLabelHostname),
 	}
-	if err := podGroupVerifier.VerifyPodGroupTopology(podGroup, "", "", expectedSubGroups); err != nil {
+	if err := podGroupVerifier.VerifyReplicaPodGroupTopology(podGroup, tc.Workload.Name, 0, "", "", expectedSubGroups, nil); err != nil {
 		t.Fatalf("Failed to verify KAI PodGroup topology: %v", err)
 	}
 
@@ -465,7 +507,7 @@ func Test_TAS6_StandalonePCLQOnlyPCSZoneConstraint(t *testing.T) {
 	expectedSubGroups := []podgroup.ExpectedSubGroup{
 		podgroup.CreateExpectedStandalonePCLQSubGroup(tc.Workload.Name, 0, "worker", 4, ""),
 	}
-	if err := podGroupVerifier.VerifyPodGroupTopology(podGroup, setup.TopologyLabelZone, "", expectedSubGroups); err != nil {
+	if err := podGroupVerifier.VerifyReplicaPodGroupTopology(podGroup, tc.Workload.Name, 0, setup.TopologyLabelZone, "", expectedSubGroups, nil); err != nil {
 		t.Fatalf("Failed to verify KAI PodGroup topology: %v", err)
 	}
 
@@ -514,7 +556,7 @@ func Test_TAS7_NoTopologyConstraint(t *testing.T) {
 		podgroup.CreateExpectedStandalonePCLQSubGroup(tc.Workload.Name, 0, "workers-0-worker", 2, ""),
 		podgroup.CreateExpectedStandalonePCLQSubGroup(tc.Workload.Name, 0, "workers-1-worker", 2, ""),
 	}
-	if err = podGroupVerifier.VerifyPodGroupTopology(podGroup, "", "", expectedSubGroups); err != nil {
+	if err = podGroupVerifier.VerifyReplicaPodGroupTopology(podGroup, tc.Workload.Name, 0, "", "", expectedSubGroups, nil); err != nil {
 		t.Fatalf("Failed to verify KAI PodGroup topology: %v", err)
 	}
 
@@ -593,7 +635,7 @@ func Test_TAS8_FullHierarchyWithCascadingConstraints(t *testing.T) {
 		podgroup.CreateExpectedPCLQInPCSGSubGroup(tc.Workload.Name, 0, "inference-group", 1, "prefill", 2, setup.TopologyLabelHostname),
 		podgroup.CreateExpectedPCLQInPCSGSubGroup(tc.Workload.Name, 0, "inference-group", 1, "decode", 2, setup.TopologyLabelHostname),
 	}
-	if err := podGroupVerifier.VerifyPodGroupTopology(podGroup, setup.TopologyLabelBlock, "", expectedSubGroups); err != nil {
+	if err := podGroupVerifier.VerifyReplicaPodGroupTopology(podGroup, tc.Workload.Name, 0, setup.TopologyLabelBlock, "", expectedSubGroups, nil); err != nil {
 		t.Fatalf("Failed to verify KAI PodGroup topology: %v", err)
 	}
 
@@ -641,7 +683,7 @@ func Test_TAS9_PCSPlusPCLQConstraint(t *testing.T) {
 	expectedSubGroups := []podgroup.ExpectedSubGroup{
 		podgroup.CreateExpectedStandalonePCLQSubGroup(tc.Workload.Name, 0, "worker", 2, setup.TopologyLabelHostname),
 	}
-	if err := podGroupVerifier.VerifyPodGroupTopology(podGroup, setup.TopologyLabelBlock, "", expectedSubGroups); err != nil {
+	if err := podGroupVerifier.VerifyReplicaPodGroupTopology(podGroup, tc.Workload.Name, 0, setup.TopologyLabelBlock, "", expectedSubGroups, nil); err != nil {
 		t.Fatalf("Failed to verify KAI PodGroup topology: %v", err)
 	}
 
@@ -653,8 +695,7 @@ func Test_TAS9_PCSPlusPCLQConstraint(t *testing.T) {
 // 2. 6 pods total (2 per PCSG replica)
 // 3. Verify each PCSG replica's pods in same rack
 // 4. Verify all pods respect PCS-level rack constraint (all in same rack)
-// 5. Verify base PodGang KAI PodGroup topology constraints
-// 6. Verify scaled PodGangs' KAI PodGroups (replicas 1-2)
+// 5. Verify the replica KAI PodGroup contains the base and scaled PodGang branches
 func Test_TAS10_PCSGScalingWithTopologyConstraints(t *testing.T) {
 	ctx := context.Background()
 
@@ -693,7 +734,7 @@ func Test_TAS10_PCSGScalingWithTopologyConstraints(t *testing.T) {
 		t.Fatalf("Failed to verify all pods in same block: %v", err)
 	}
 
-	Logger.Info("5. Verify KAI PodGroup has correct SubGroups with topology constraints")
+	Logger.Info("5. Verify replica KAI PodGroup has correct base and scaled SubGroups")
 	podGroup := GetPodGroupOrFail(t, tc, podGroupVerifier, 0)
 
 	// Verify top-level TopologyConstraint (PCS level: block)
@@ -704,26 +745,22 @@ func Test_TAS10_PCSGScalingWithTopologyConstraints(t *testing.T) {
 		podgroup.CreateExpectedPCSGParentSubGroup(tc.Workload.Name, 0, "inference-group", 0, setup.TopologyLabelRack),
 		podgroup.CreateExpectedPCLQInPCSGSubGroup(tc.Workload.Name, 0, "inference-group", 0, "worker", 2, ""),
 	}
-	if err := podGroupVerifier.VerifyPodGroupTopology(podGroup, setup.TopologyLabelBlock, "", expectedSubGroups); err != nil {
-		t.Fatalf("Failed to verify KAI PodGroup topology: %v", err)
+	scaledPCSGs := make([]podgroup.ScaledPCSGConfig, 0, 2)
+	for _, pcsgReplica := range []int{1, 2} {
+		scaledPCSGs = append(scaledPCSGs, podgroup.ScaledPCSGConfig{
+			PCSGName:    "inference-group",
+			PCSGReplica: pcsgReplica,
+			CliqueConfigs: []podgroup.PCSGCliqueConfig{
+				{Name: "worker", PodCount: 2},
+			},
+			Constraint: setup.TopologyLabelRack,
+		})
 	}
-
-	Logger.Info("6. Verify scaled PodGangs' KAI PodGroups (replicas 1-2)")
-
-	// Verify PCSG replicas 1-2 (minAvailable=1, totalReplicas=3)
-	lo.ForEach([]int{1, 2}, func(pcsgReplica int, _ int) {
-		if err := podGroupVerifier.VerifyScaledPCSGReplicaTopology(tc.Ctx, tc.Namespace, tc.Workload.Name, 0,
-			podgroup.ScaledPCSGConfig{
-				PCSGName:     "inference-group",
-				PCSGReplica:  pcsgReplica,
-				CliqueConfigs: []podgroup.PCSGCliqueConfig{
-					{Name: "worker", PodCount: 2, Constraint: ""},
-				},
-				Constraint: setup.TopologyLabelRack,
-			}, setup.TopologyLabelBlock); err != nil {
-			t.Fatalf("Failed to verify scaled PCSG replica %d topology: %v", pcsgReplica, err)
-		}
-	})
+	if err := podGroupVerifier.VerifyReplicaPodGroupTopology(
+		podGroup, tc.Workload.Name, 0, setup.TopologyLabelBlock, "", expectedSubGroups, scaledPCSGs,
+	); err != nil {
+		t.Fatalf("Failed to verify replica KAI PodGroup topology: %v", err)
+	}
 
 	Logger.Info("TAS10: PCSG Scaling with Topology Constraints test completed successfully!")
 }
@@ -778,25 +815,37 @@ func Test_TAS11_PCSGPlusPCLQNoParentConstraint(t *testing.T) {
 		podgroup.CreateExpectedPCLQInPCSGSubGroup(tc.Workload.Name, 0, "workers", 0, "worker", 2, setup.TopologyLabelHostname),
 		podgroup.CreateExpectedPCLQInPCSGSubGroup(tc.Workload.Name, 0, "workers", 1, "worker", 2, setup.TopologyLabelHostname),
 	}
-	if err := podGroupVerifier.VerifyPodGroupTopology(podGroup, "", "", expectedSubGroups); err != nil {
+	if err := podGroupVerifier.VerifyReplicaPodGroupTopology(podGroup, tc.Workload.Name, 0, "", "", expectedSubGroups, nil); err != nil {
 		t.Fatalf("Failed to verify KAI PodGroup topology: %v", err)
 	}
 
 	Logger.Info("TAS11: PCSG+PCLQ Constraint test completed successfully!")
 }
 
-// Test_TAS12_LargeScalingRatio tests large PCSG scaling ratio with minAvailable
-// 1. Deploy workload with replicas=10, minAvailable=3, PCSG host constraint, PCS block constraint
-// 2. 20 pods expected (only minAvailable=3 replicas × 2 pods from base PodGang + 7 scaled PodGangs × 2 pods)
-// 3. Verify each PCSG replica's pods on same host
-// 4. Verify all pods in same block (PCS constraint)
-// 5. Verify base PodGang KAI PodGroup contains minAvailable=3 replicas
-// 6. Verify 7 scaled PodGangs' KAI PodGroups (replicas 3-9)
+// Test_TAS12_LargeScalingRatio tests that the PCS block constraint covers scaled PodGangs when the replica
+// outgrows its block
+// 1. Deploy workload with replicas=10, minAvailable=3, PCLQ host constraint, PCS block constraint
+// 2. 20 pods expected (base PodGang: 3 PCSG replicas × 2 pods + 7 scaled PodGangs × 2 pods)
+// 3. Verify 16 pods run and the 4 pods of two scaled PodGangs stay unschedulable
+// 4. Verify the base PodGang runs and every pending pod belongs to a scaled PodGang
+// 5. Verify each running PCSG replica's pods on same host
+// 6. Verify all running pods in same block (PCS constraint), although other blocks have free hosts
+// 7. Verify the replica KAI PodGroup contains the required base branch and 7 optional scaled branches
 func Test_TAS12_LargeScalingRatio(t *testing.T) {
 	ctx := context.Background()
 
 	Logger.Info("1. Initialize a 28-node Grove cluster for topology testing")
-	expectedPods := 20 // Base PodGang: 3 PCSG replicas × 2 pods (6) + Scaled: 7 PCSG replicas × 2 pods (14)
+	const (
+		pcsgMinAvailable  = 3
+		pcsgTotalReplicas = 10
+		podsPerReplica    = 2
+		// A host fits one PCSG replica. The base PodGang needs 3 hosts, so it lands in the 8-host block
+		// (the 2-host block is too small), which leaves hosts for 5 of the 7 scaled PodGangs.
+		runningReplicas = 8
+	)
+	expectedPods := pcsgTotalReplicas * podsPerReplica
+	runningPodCount := runningReplicas * podsPerReplica
+	pendingPodCount := expectedPods - runningPodCount
 	tc, cleanup := testctx.PrepareTest(ctx, t, 28,
 		testctx.WithWorkload(&testctx.WorkloadConfig{
 			Name:         "tas-large-scale",
@@ -811,56 +860,65 @@ func Test_TAS12_LargeScalingRatio(t *testing.T) {
 
 	ensureGroveTopology(ctx, t, topologyVerifier)
 	Logger.Info("2. Deploy workload (TAS12: Large scaling ratio, replicas=10/minAvailable=3)")
-	allPods, err := DeployWorkloadAndGetPods(tc, expectedPods)
+	if _, err := tc.DeployAndVerifyWorkload(); err != nil {
+		t.Fatalf("Failed to deploy workload: %v", err)
+	}
+
+	Logger.Info("3. Verify 16 pods run and 4 pods stay unschedulable")
+	if err := tc.WaitForPodCountAndPhases(expectedPods, runningPodCount, pendingPodCount); err != nil {
+		t.Fatalf("Failed to wait for %d running and %d pending pods: %v", runningPodCount, pendingPodCount, err)
+	}
+	if err := tc.VerifyPodsArePendingWithUnschedulableEvents(false, pendingPodCount); err != nil {
+		t.Fatalf("Failed to verify pending pods have unschedulable events: %v", err)
+	}
+	podList, err := tc.ListPods()
 	if err != nil {
-		t.Fatalf("Setup failed: %v", err)
+		t.Fatalf("Failed to list pods: %v", err)
+	}
+	runningPods := lo.Filter(podList.Items, func(pod v1.Pod, _ int) bool { return pod.Status.Phase == v1.PodRunning })
+	pendingPods := lo.Filter(podList.Items, func(pod v1.Pod, _ int) bool { return pod.Status.Phase == v1.PodPending })
+	if len(runningPods) != runningPodCount || len(pendingPods) != pendingPodCount {
+		t.Fatalf("Expected %d running and %d pending pods, got %d and %d",
+			runningPodCount, pendingPodCount, len(runningPods), len(pendingPods))
 	}
 
-	Logger.Info("3. Verify each PCSG replica's pods on same host")
-	if err := topologyVerifier.VerifyPCSGReplicasInTopologyDomain(tc.Ctx, allPods,
-		"tas-large-scale-0-workers", 10, 2, setup.TopologyLabelHostname); err != nil {
-		t.Fatalf("Failed to verify PCSG replicas: %v", err)
-	}
-
-	Logger.Info("4. Verify all 20 pods in same block (PCS block constraint)")
-	if err := topologyVerifier.VerifyPodsInSameTopologyDomain(tc.Ctx, allPods, setup.TopologyLabelBlock); err != nil {
-		t.Fatalf("Failed to verify all pods in same block: %v", err)
-	}
-
-	Logger.Info("5. Verify base PodGang's KAI PodGroup (replicas 0-2)")
-	podGroup := GetPodGroupOrFail(t, tc, podGroupVerifier, 0)
-
-	// Verify top-level TopologyConstraint (PCS level: block)
-	// SubGroups (3 worker PCLQs with host constraint, no PCSG parent since no rack constraint)
-	expectedSubGroups := []podgroup.ExpectedSubGroup{
-		podgroup.CreateExpectedPCLQInPCSGSubGroupNoParent(tc.Workload.Name, 0, "workers", 0, "worker", 2, setup.TopologyLabelHostname),
-		podgroup.CreateExpectedPCLQInPCSGSubGroupNoParent(tc.Workload.Name, 0, "workers", 1, "worker", 2, setup.TopologyLabelHostname),
-		podgroup.CreateExpectedPCLQInPCSGSubGroupNoParent(tc.Workload.Name, 0, "workers", 2, "worker", 2, setup.TopologyLabelHostname),
-	}
-	if err := podGroupVerifier.VerifyPodGroupTopology(podGroup, setup.TopologyLabelBlock, "", expectedSubGroups); err != nil {
-		t.Fatalf("Failed to verify KAI PodGroup topology: %v", err)
-	}
-
-	Logger.Info("6. Verify scaled PodGangs' KAI PodGroups (replicas 3-9)")
-
-	// PCSG config: replicas=10, minAvailable=3
-	// The anchor PodGang contains replicas 0-2, scaled PodGangs contain replicas 3-9.
-	pcsgMinAvailable := 3
-	pcsgTotalReplicas := 10
-
-	for pcsgReplicaIndex := pcsgMinAvailable; pcsgReplicaIndex < pcsgTotalReplicas; pcsgReplicaIndex++ {
-		// Each scaled PodGang contains 1 PCSG replica with 1 PCLQ SubGroup (host constraint).
-		if err := podGroupVerifier.VerifyScaledPCSGReplicaTopology(tc.Ctx, tc.Namespace, tc.Workload.Name, 0,
-			podgroup.ScaledPCSGConfig{
-				PCSGName:    "workers",
-				PCSGReplica: pcsgReplicaIndex,
-				CliqueConfigs: []podgroup.PCSGCliqueConfig{
-					{Name: "worker", PodCount: 2, Constraint: setup.TopologyLabelHostname},
-				},
-			}, setup.TopologyLabelBlock); err != nil {
-			t.Fatalf("Failed to verify scaled PodGroup (PCSG replica %d) topology: %v", pcsgReplicaIndex, err)
+	Logger.Info("4. Verify the base PodGang runs and every pending pod belongs to a scaled PodGang")
+	for _, pod := range pendingPods {
+		replicaIndex, err := strconv.Atoi(pod.Labels[nameutils.LabelPodCliqueScalingGroupReplicaIndex])
+		if err != nil {
+			t.Fatalf("Pod %s has no valid PCSG replica index: %v", pod.Name, err)
+		}
+		if replicaIndex < pcsgMinAvailable {
+			t.Fatalf("Pod %s of base PCSG replica %d is pending", pod.Name, replicaIndex)
+		}
+		if pod.Spec.NodeName != "" {
+			t.Fatalf("Expected pending pod %s to have no node assignment, but assigned to %s", pod.Name, pod.Spec.NodeName)
 		}
 	}
+
+	Logger.Info("5. Verify each running PCSG replica's pods on same host")
+	runningByReplica := lo.GroupBy(runningPods, func(pod v1.Pod) string {
+		return pod.Labels[nameutils.LabelPodCliqueScalingGroupReplicaIndex]
+	})
+	if len(runningByReplica) != runningReplicas {
+		t.Fatalf("Expected %d running PCSG replicas, got %d", runningReplicas, len(runningByReplica))
+	}
+	for replicaIndex, replicaPods := range runningByReplica {
+		if len(replicaPods) != podsPerReplica {
+			t.Fatalf("Expected %d running pods for PCSG replica %s, got %d", podsPerReplica, replicaIndex, len(replicaPods))
+		}
+		if err := topologyVerifier.VerifyPodsInSameTopologyDomain(tc.Ctx, replicaPods, setup.TopologyLabelHostname); err != nil {
+			t.Fatalf("Failed to verify PCSG replica %s pods on same host: %v", replicaIndex, err)
+		}
+	}
+
+	Logger.Info("6. Verify all 16 running pods in same block (PCS block constraint)")
+	if err := verifyPodsInSameBlock(tc.Ctx, topologyVerifier, runningPods); err != nil {
+		t.Fatalf("Failed to verify running pods in same block: %v", err)
+	}
+
+	Logger.Info("7. Verify the replica KAI PodGroup (base replicas 0-2, scaled replicas 3-9)")
+	verifyScaledWorkersPodGroup(t, tc, podGroupVerifier, pcsgMinAvailable, pcsgTotalReplicas)
 
 	Logger.Info("TAS12: Large Scaling Ratio test completed successfully!")
 }
@@ -918,7 +976,7 @@ func Test_TAS13_InsufficientNodesForConstraint(t *testing.T) {
 	expectedSubGroups := []podgroup.ExpectedSubGroup{
 		podgroup.CreateExpectedStandalonePCLQSubGroup(tc.Workload.Name, 0, "worker", 10, ""),
 	}
-	if err := podGroupVerifier.VerifyPodGroupTopology(podGroup, setup.TopologyLabelRack, "", expectedSubGroups); err != nil {
+	if err := podGroupVerifier.VerifyReplicaPodGroupTopology(podGroup, tc.Workload.Name, 0, setup.TopologyLabelRack, "", expectedSubGroups, nil); err != nil {
 		t.Fatalf("Failed to verify KAI PodGroup topology: %v", err)
 	}
 
@@ -972,7 +1030,7 @@ func Test_TAS14_MultiReplicaWithRackConstraint(t *testing.T) {
 		expectedSubGroups := []podgroup.ExpectedSubGroup{
 			podgroup.CreateExpectedStandalonePCLQSubGroup(tc.Workload.Name, pcsReplica, "worker", 2, ""),
 		}
-		if err := podGroupVerifier.VerifyPodGroupTopology(podGroup, setup.TopologyLabelRack, "", expectedSubGroups); err != nil {
+		if err := podGroupVerifier.VerifyReplicaPodGroupTopology(podGroup, tc.Workload.Name, pcsReplica, setup.TopologyLabelRack, "", expectedSubGroups, nil); err != nil {
 			t.Fatalf("Failed to verify PodGroup-%d topology: %v", pcsReplica, err)
 		}
 	}
@@ -986,8 +1044,8 @@ func Test_TAS14_MultiReplicaWithRackConstraint(t *testing.T) {
 // 3. PCS: block constraint
 // 4. 10 pods total: decoder (2×2) + prefill (2×2) + router (2)
 // 5. Verify all in same block, each PCSG replica in same rack
-// 6. Verify base PodGang KAI PodGroup topology for complex multi-PCSG workload
-// 7. Verify scaled PodGangs' KAI PodGroups (decoder replica 1, prefill replica 1)
+// 6. Verify the replica KAI PodGroup base branch for the complex multi-PCSG workload
+// 7. Verify the same replica PodGroup contains the scaled decoder and prefill PodGang branches
 func Test_TAS15_DisaggregatedInferenceMultiplePCSGs(t *testing.T) {
 	ctx := context.Background()
 
@@ -1053,17 +1111,13 @@ func Test_TAS15_DisaggregatedInferenceMultiplePCSGs(t *testing.T) {
 		podgroup.CreateExpectedPCLQInPCSGSubGroup(tc.Workload.Name, 0, "prefill", 0, "pleader", 1, ""),
 		podgroup.CreateExpectedStandalonePCLQSubGroup(tc.Workload.Name, 0, "router", 2, ""),
 	}
-	if err := podGroupVerifier.VerifyPodGroupTopology(podGroup, setup.TopologyLabelBlock, "", expectedSubGroups); err != nil {
-		t.Fatalf("Failed to verify KAI PodGroup topology: %v", err)
-	}
-
-	Logger.Info("7. Verify scaled PodGangs' KAI PodGroups (decoder replica 1, prefill replica 1)")
+	Logger.Info("7. Verify scaled PodGang branches in the replica KAI PodGroup (decoder replica 1, prefill replica 1)")
 
 	// Define PCSG configurations (minAvailable=1, totalReplicas=2 for each)
 	pcsgConfigs := []podgroup.ScaledPCSGConfig{
 		{
-			PCSGName:     "decoder",
-			PCSGReplica:  1,
+			PCSGName:    "decoder",
+			PCSGReplica: 1,
 			CliqueConfigs: []podgroup.PCSGCliqueConfig{
 				{Name: "dworker", PodCount: 1, Constraint: ""},
 				{Name: "dleader", PodCount: 1, Constraint: ""},
@@ -1071,8 +1125,8 @@ func Test_TAS15_DisaggregatedInferenceMultiplePCSGs(t *testing.T) {
 			Constraint: setup.TopologyLabelRack,
 		},
 		{
-			PCSGName:     "prefill",
-			PCSGReplica:  1,
+			PCSGName:    "prefill",
+			PCSGReplica: 1,
 			CliqueConfigs: []podgroup.PCSGCliqueConfig{
 				{Name: "pworker", PodCount: 1, Constraint: ""},
 				{Name: "pleader", PodCount: 1, Constraint: ""},
@@ -1080,21 +1134,18 @@ func Test_TAS15_DisaggregatedInferenceMultiplePCSGs(t *testing.T) {
 			Constraint: setup.TopologyLabelRack,
 		},
 	}
-
-	// Verify each PCSG's scaled replica
-	lo.ForEach(pcsgConfigs, func(pcsgConfig podgroup.ScaledPCSGConfig, _ int) {
-		if err := podGroupVerifier.VerifyScaledPCSGReplicaTopology(tc.Ctx, tc.Namespace, tc.Workload.Name, 0,
-			pcsgConfig, setup.TopologyLabelBlock); err != nil {
-			t.Fatalf("Failed to verify scaled PCSG %s topology: %v", pcsgConfig.PCSGName, err)
-		}
-	})
+	if err := podGroupVerifier.VerifyReplicaPodGroupTopology(
+		podGroup, tc.Workload.Name, 0, setup.TopologyLabelBlock, "", expectedSubGroups, pcsgConfigs,
+	); err != nil {
+		t.Fatalf("Failed to verify replica KAI PodGroup topology: %v", err)
+	}
 
 	Logger.Info("TAS15: Disaggregated Inference with Multiple PCSGs test completed successfully!")
 }
 
 // Test_TAS16_MultiReplicaPCSWithThreeLevelHierarchy tests multi-replica PCS with full 3-level topology hierarchy
 // 1. Deploy workload with 2 PCS replicas, each with full 3-level hierarchy
-// 2. 20 pods (10 per PCS replica): decoder (2×2) + prefill (2×2) + router (2)
+// 2. 22 pods (11 per PCS replica): decoder (2×2) + prefill (2×2) + router (3)
 // 3. PCS: block constraint, PCSG: rack constraint, PCLQ (pworker): host constraint
 // 4. Verify block constraint at PCS level, rack at PCSG, for both PCS replicas
 // 5. Similar to TAS15 but scaled across 2 PCS replicas
@@ -1102,7 +1153,7 @@ func Test_TAS16_MultiReplicaPCSWithThreeLevelHierarchy(t *testing.T) {
 	ctx := context.Background()
 
 	Logger.Info("1. Initialize a 28-node Grove cluster for multi-replica PCS testing")
-	expectedPods := 20 // PCS replica 0: 10 pods + PCS replica 1: 10 pods
+	expectedPods := 22 // PCS replica 0: 11 pods + PCS replica 1: 11 pods
 	tc, cleanup := testctx.PrepareTest(ctx, t, 28,
 		testctx.WithWorkload(&testctx.WorkloadConfig{
 			Name:         "tas-pcs-multi-pcsg",
@@ -1126,12 +1177,12 @@ func Test_TAS16_MultiReplicaPCSWithThreeLevelHierarchy(t *testing.T) {
 	for pcsReplica := 0; pcsReplica < 2; pcsReplica++ {
 		replicaLabel := fmt.Sprintf("%d", pcsReplica)
 		replicaPods := topology.FilterPodsByLabel(allPods, nameutils.LabelPodCliqueSetReplicaIndex, replicaLabel)
-		if len(replicaPods) != 10 {
-			t.Fatalf("Expected 10 pods for PCS replica %d, got %d", pcsReplica, len(replicaPods))
+		if len(replicaPods) != 11 {
+			t.Fatalf("Expected 11 pods for PCS replica %d, got %d", pcsReplica, len(replicaPods))
 		}
 
 		Logger.Infof("3.%d. Verify PCS replica %d pods in same block (PCS block constraint)", pcsReplica+1, pcsReplica)
-		if err := topologyVerifier.VerifyPodsInSameTopologyDomain(tc.Ctx, replicaPods, setup.TopologyLabelBlock); err != nil {
+		if err := verifyPodsInSameBlock(tc.Ctx, topologyVerifier, replicaPods); err != nil {
 			t.Fatalf("Failed to verify PCS replica %d pods in same block: %v", pcsReplica, err)
 		}
 
@@ -1161,11 +1212,11 @@ func Test_TAS16_MultiReplicaPCSWithThreeLevelHierarchy(t *testing.T) {
 			t.Fatalf("Failed to verify PCSG replicas for PCS replica %d: %v", pcsReplica, err)
 		}
 
-		// Verify router pods (2 standalone)
-		Logger.Infof("4.%d. Verify router pods (2 standalone)", pcsReplica+1)
+		// Verify router pods (3 standalone)
+		Logger.Infof("4.%d. Verify router pods (3 standalone)", pcsReplica+1)
 		routerPods := topology.FilterPodsByLabel(replicaPods, nameutils.LabelPodClique, routerPCLQ)
-		if len(routerPods) != 2 {
-			t.Fatalf("Expected 2 router pods for PCS replica %d, got %d", pcsReplica, len(routerPods))
+		if len(routerPods) != 3 {
+			t.Fatalf("Expected 3 router pods for PCS replica %d, got %d", pcsReplica, len(routerPods))
 		}
 	}
 
@@ -1181,9 +1232,31 @@ func Test_TAS16_MultiReplicaPCSWithThreeLevelHierarchy(t *testing.T) {
 			podgroup.CreateExpectedPCLQInPCSGSubGroup(tc.Workload.Name, pcsReplica, "decoder", 0, "dleader", 1, ""),
 			podgroup.CreateExpectedPCLQInPCSGSubGroup(tc.Workload.Name, pcsReplica, "prefill", 0, "pworker", 1, setup.TopologyLabelHostname),
 			podgroup.CreateExpectedPCLQInPCSGSubGroup(tc.Workload.Name, pcsReplica, "prefill", 0, "pleader", 1, ""),
-			podgroup.CreateExpectedStandalonePCLQSubGroup(tc.Workload.Name, pcsReplica, "router", 2, ""),
+			podgroup.CreateExpectedStandalonePCLQSubGroup(tc.Workload.Name, pcsReplica, "router", 3, ""),
 		}
-		if err := podGroupVerifier.VerifyPodGroupTopology(podGroup, setup.TopologyLabelBlock, "", expectedSubGroups); err != nil {
+		scaledPCSGs := []podgroup.ScaledPCSGConfig{
+			{
+				PCSGName:    "decoder",
+				PCSGReplica: 1,
+				CliqueConfigs: []podgroup.PCSGCliqueConfig{
+					{Name: "dworker", PodCount: 1},
+					{Name: "dleader", PodCount: 1},
+				},
+				Constraint: setup.TopologyLabelRack,
+			},
+			{
+				PCSGName:    "prefill",
+				PCSGReplica: 1,
+				CliqueConfigs: []podgroup.PCSGCliqueConfig{
+					{Name: "pworker", PodCount: 1, Constraint: setup.TopologyLabelHostname},
+					{Name: "pleader", PodCount: 1},
+				},
+				Constraint: setup.TopologyLabelRack,
+			},
+		}
+		if err := podGroupVerifier.VerifyReplicaPodGroupTopology(
+			podGroup, tc.Workload.Name, pcsReplica, setup.TopologyLabelBlock, "", expectedSubGroups, scaledPCSGs,
+		); err != nil {
 			t.Fatalf("Failed to verify KAI PodGroup-%d topology: %v", pcsReplica, err)
 		}
 	}
@@ -1238,9 +1311,9 @@ func Test_TAS17_HeterogeneousGPUCluster(t *testing.T) {
 	defer labelCleanup()
 
 	Logger.Info("4. Create h100-topology (block→kubernetes.io/rack, host→kubernetes.io/hostname)")
-	h100Levels := []corev1alpha1.TopologyLevel{
-		{Domain: corev1alpha1.TopologyDomainBlock, Key: setup.TopologyLabelRack},
-		{Domain: corev1alpha1.TopologyDomainHost, Key: setup.TopologyLabelHostname},
+	h100Levels := []corev1beta1.TopologyLevel{
+		{Domain: corev1beta1.TopologyDomainBlock, Key: setup.TopologyLabelRack},
+		{Domain: corev1beta1.TopologyDomainHost, Key: setup.TopologyLabelHostname},
 	}
 	if err := tv.CreateClusterTopology(ctx, "h100-topology", h100Levels); err != nil {
 		t.Fatalf("Failed to create h100-topology: %v", err)
@@ -1252,10 +1325,10 @@ func Test_TAS17_HeterogeneousGPUCluster(t *testing.T) {
 	}()
 
 	Logger.Info("5. Create gb200-topology (block→example.com/nvl-block, rack→example.com/nvlink-domain, host→kubernetes.io/hostname)")
-	gb200Levels := []corev1alpha1.TopologyLevel{
-		{Domain: corev1alpha1.TopologyDomainBlock, Key: "example.com/nvl-block"},
-		{Domain: corev1alpha1.TopologyDomainRack, Key: "example.com/nvlink-domain"},
-		{Domain: corev1alpha1.TopologyDomainHost, Key: setup.TopologyLabelHostname},
+	gb200Levels := []corev1beta1.TopologyLevel{
+		{Domain: corev1beta1.TopologyDomainBlock, Key: "example.com/nvl-block"},
+		{Domain: corev1beta1.TopologyDomainRack, Key: "example.com/nvlink-domain"},
+		{Domain: corev1beta1.TopologyDomainHost, Key: setup.TopologyLabelHostname},
 	}
 	if err := tv.CreateClusterTopology(ctx, "gb200-topology", gb200Levels); err != nil {
 		t.Fatalf("Failed to create gb200-topology: %v", err)
@@ -1386,12 +1459,12 @@ func Test_TAS18_ClusterTopologyDriftDetection(t *testing.T) {
 	tv := topology.NewTopologyVerifier(tc.Client, Logger)
 
 	Logger.Info("2. Create CT with schedulerTopologyReferences pointing to non-existent KAI Topology")
-	levels := []corev1alpha1.TopologyLevel{
-		{Domain: corev1alpha1.TopologyDomainZone, Key: setup.TopologyLabelZone},
-		{Domain: corev1alpha1.TopologyDomainRack, Key: setup.TopologyLabelRack},
-		{Domain: corev1alpha1.TopologyDomainHost, Key: setup.TopologyLabelHostname},
+	levels := []corev1beta1.TopologyLevel{
+		{Domain: corev1beta1.TopologyDomainZone, Key: setup.TopologyLabelZone},
+		{Domain: corev1beta1.TopologyDomainRack, Key: setup.TopologyLabelRack},
+		{Domain: corev1beta1.TopologyDomainHost, Key: setup.TopologyLabelHostname},
 	}
-	refs := []corev1alpha1.SchedulerTopologyBinding{
+	refs := []corev1beta1.SchedulerTopologyBinding{
 		{SchedulerName: "kai-scheduler", TopologyReference: kaiTopoRef},
 	}
 	if err := tv.CreateClusterTopologyWithSchedulerReferences(ctx, ctName, levels, refs); err != nil {
@@ -1445,9 +1518,9 @@ func Test_TAS19_AutoManagedCTLifecycle(t *testing.T) {
 	tv := topology.NewTopologyVerifier(tc.Client, Logger)
 
 	Logger.Info("2. Create CT with 2 levels (zone, host) — no schedulerTopologyReferences")
-	levels2 := []corev1alpha1.TopologyLevel{
-		{Domain: corev1alpha1.TopologyDomainZone, Key: setup.TopologyLabelZone},
-		{Domain: corev1alpha1.TopologyDomainHost, Key: setup.TopologyLabelHostname},
+	levels2 := []corev1beta1.TopologyLevel{
+		{Domain: corev1beta1.TopologyDomainZone, Key: setup.TopologyLabelZone},
+		{Domain: corev1beta1.TopologyDomainHost, Key: setup.TopologyLabelHostname},
 	}
 	if err := tv.CreateClusterTopology(ctx, ctName, levels2); err != nil {
 		t.Fatalf("Failed to create %s: %v", ctName, err)
@@ -1475,10 +1548,10 @@ func Test_TAS19_AutoManagedCTLifecycle(t *testing.T) {
 	}
 
 	Logger.Info("5. Update CT to 3 levels (add rack)")
-	levels3 := []corev1alpha1.TopologyLevel{
-		{Domain: corev1alpha1.TopologyDomainZone, Key: setup.TopologyLabelZone},
-		{Domain: corev1alpha1.TopologyDomainRack, Key: setup.TopologyLabelRack},
-		{Domain: corev1alpha1.TopologyDomainHost, Key: setup.TopologyLabelHostname},
+	levels3 := []corev1beta1.TopologyLevel{
+		{Domain: corev1beta1.TopologyDomainZone, Key: setup.TopologyLabelZone},
+		{Domain: corev1beta1.TopologyDomainRack, Key: setup.TopologyLabelRack},
+		{Domain: corev1beta1.TopologyDomainHost, Key: setup.TopologyLabelHostname},
 	}
 	if err := tv.UpdateClusterTopologyLevels(ctx, ctName, levels3); err != nil {
 		t.Fatalf("Failed to update %s to 3 levels: %v", ctName, err)
@@ -1531,10 +1604,10 @@ func Test_TAS20_PCSTopologyLevelsUnavailableCondition(t *testing.T) {
 	tv := topology.NewTopologyVerifier(tc.Client, Logger)
 	podGroupVerifier := podgroup.NewPodGroupVerifier(tc.Client, Logger)
 
-	levels := []corev1alpha1.TopologyLevel{
-		{Domain: corev1alpha1.TopologyDomainZone, Key: setup.TopologyLabelZone},
-		{Domain: corev1alpha1.TopologyDomainRack, Key: setup.TopologyLabelRack},
-		{Domain: corev1alpha1.TopologyDomainHost, Key: setup.TopologyLabelHostname},
+	levels := []corev1beta1.TopologyLevel{
+		{Domain: corev1beta1.TopologyDomainZone, Key: setup.TopologyLabelZone},
+		{Domain: corev1beta1.TopologyDomainRack, Key: setup.TopologyLabelRack},
+		{Domain: corev1beta1.TopologyDomainHost, Key: setup.TopologyLabelHostname},
 	}
 
 	Logger.Info("2. Create tas20-topology ClusterTopologyBinding")
@@ -1592,7 +1665,7 @@ func Test_TAS20_PCSTopologyLevelsUnavailableCondition(t *testing.T) {
 	}
 
 	workerPCLQName := nameutils.GeneratePodCliqueName(nameutils.ResourceNameReplica{Name: tc.Workload.Name, Replica: 0}, "worker")
-	workerPCLQ := &corev1alpha1.PodClique{}
+	workerPCLQ := &corev1beta1.PodClique{}
 	if err := tc.Client.Get(ctx, client.ObjectKey{Namespace: tc.Namespace, Name: workerPCLQName}, workerPCLQ); err != nil {
 		t.Fatalf("Failed to get PodClique after scaling PCS without topology: %v", err)
 	}
@@ -1605,7 +1678,7 @@ func Test_TAS20_PCSTopologyLevelsUnavailableCondition(t *testing.T) {
 	expectedSubGroups := []podgroup.ExpectedSubGroup{
 		podgroup.CreateExpectedStandalonePCLQSubGroup(tc.Workload.Name, 0, "worker", 2, ""),
 	}
-	if err := podGroupVerifier.VerifyPodGroupTopology(podGroup, "", "", expectedSubGroups); err != nil {
+	if err := podGroupVerifier.VerifyReplicaPodGroupTopology(podGroup, tc.Workload.Name, 0, "", "", expectedSubGroups, nil); err != nil {
 		t.Fatalf("Failed to verify topology constraints were removed from new PodGroup: %v", err)
 	}
 
@@ -1648,53 +1721,41 @@ func Test_TAS21_TopologyValidationWebhooks(t *testing.T) {
 	tests := []struct {
 		name        string
 		ctName      string
-		levels      []corev1alpha1.TopologyLevel
-		refs        []corev1alpha1.SchedulerTopologyBinding
+		levels      []corev1beta1.TopologyLevel
+		refs        []corev1beta1.SchedulerTopologyBinding
 		errContains []string
 	}{
 		{
 			name:   "duplicate topology domains",
 			ctName: "tas21-invalid-topology",
-			levels: []corev1alpha1.TopologyLevel{
-				{Domain: corev1alpha1.TopologyDomainZone, Key: setup.TopologyLabelZone},
-				{Domain: corev1alpha1.TopologyDomainZone, Key: setup.TopologyLabelRack},
+			levels: []corev1beta1.TopologyLevel{
+				{Domain: corev1beta1.TopologyDomainZone, Key: setup.TopologyLabelZone},
+				{Domain: corev1beta1.TopologyDomainZone, Key: setup.TopologyLabelRack},
 			},
 			errContains: []string{"spec.levels[1].domain", "Duplicate value"},
 		},
 		{
 			name:   "duplicate scheduler backend references",
 			ctName: "tas22-duplicate-backend",
-			levels: []corev1alpha1.TopologyLevel{
-				{Domain: corev1alpha1.TopologyDomainZone, Key: setup.TopologyLabelZone},
-				{Domain: corev1alpha1.TopologyDomainRack, Key: setup.TopologyLabelRack},
+			levels: []corev1beta1.TopologyLevel{
+				{Domain: corev1beta1.TopologyDomainZone, Key: setup.TopologyLabelZone},
+				{Domain: corev1beta1.TopologyDomainRack, Key: setup.TopologyLabelRack},
 			},
-			refs: []corev1alpha1.SchedulerTopologyBinding{
-				{SchedulerName: string(configv1alpha1.SchedulerNameKai), TopologyReference: "kai-topology-a"},
-				{SchedulerName: string(configv1alpha1.SchedulerNameKai), TopologyReference: "kai-topology-b"},
+			refs: []corev1beta1.SchedulerTopologyBinding{
+				{SchedulerName: string(configv1beta1.SchedulerNameKai), TopologyReference: "kai-topology-a"},
+				{SchedulerName: string(configv1beta1.SchedulerNameKai), TopologyReference: "kai-topology-b"},
 			},
 			errContains: []string{"spec.schedulerTopologyReferences[1].schedulerName", "Duplicate value"},
 		},
 		{
-			name:   "unknown scheduler backend reference",
-			ctName: "tas22-unknown-backend",
-			levels: []corev1alpha1.TopologyLevel{
-				{Domain: corev1alpha1.TopologyDomainZone, Key: setup.TopologyLabelZone},
-				{Domain: corev1alpha1.TopologyDomainRack, Key: setup.TopologyLabelRack},
-			},
-			refs: []corev1alpha1.SchedulerTopologyBinding{
-				{SchedulerName: "unknown-scheduler", TopologyReference: "topology"},
-			},
-			errContains: []string{"spec.schedulerTopologyReferences[0].schedulerName", "scheduler backend is not enabled in Grove"},
-		},
-		{
 			name:   "non topology aware scheduler backend reference",
 			ctName: "tas22-non-tas-backend",
-			levels: []corev1alpha1.TopologyLevel{
-				{Domain: corev1alpha1.TopologyDomainZone, Key: setup.TopologyLabelZone},
-				{Domain: corev1alpha1.TopologyDomainRack, Key: setup.TopologyLabelRack},
+			levels: []corev1beta1.TopologyLevel{
+				{Domain: corev1beta1.TopologyDomainZone, Key: setup.TopologyLabelZone},
+				{Domain: corev1beta1.TopologyDomainRack, Key: setup.TopologyLabelRack},
 			},
-			refs: []corev1alpha1.SchedulerTopologyBinding{
-				{SchedulerName: string(configv1alpha1.SchedulerNameKube), TopologyReference: "default-topology"},
+			refs: []corev1beta1.SchedulerTopologyBinding{
+				{SchedulerName: string(configv1beta1.SchedulerNameKube), TopologyReference: "default-topology"},
 			},
 			errContains: []string{"spec.schedulerTopologyReferences[0].schedulerName", "scheduler backend does not implement topology-aware scheduling"},
 		},
@@ -1702,9 +1763,9 @@ func Test_TAS21_TopologyValidationWebhooks(t *testing.T) {
 
 	for _, tcData := range tests {
 		t.Run(tcData.name, func(t *testing.T) {
-			invalidCT := &corev1alpha1.ClusterTopologyBinding{
+			invalidCT := &corev1beta1.ClusterTopologyBinding{
 				ObjectMeta: metav1.ObjectMeta{Name: tcData.ctName},
-				Spec: corev1alpha1.ClusterTopologyBindingSpec{
+				Spec: corev1beta1.ClusterTopologyBindingSpec{
 					Levels:                    tcData.levels,
 					SchedulerTopologyBindings: tcData.refs,
 				},
@@ -1722,6 +1783,30 @@ func Test_TAS21_TopologyValidationWebhooks(t *testing.T) {
 		})
 	}
 
+	// Rejecting this would deadlock enabling a backend: an operator started with it takes ownership of the
+	// backend's topology for every binding that does not reference it, so the reference has to be admitted by the
+	// operator that predates the backend. The running operator ignores it until the backend is enabled.
+	t.Run("reference to a scheduler backend that is not enabled is admitted", func(t *testing.T) {
+		ct := &corev1beta1.ClusterTopologyBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "tas22-unenabled-backend"},
+			Spec: corev1beta1.ClusterTopologyBindingSpec{
+				Levels: []corev1beta1.TopologyLevel{
+					{Domain: corev1beta1.TopologyDomainZone, Key: setup.TopologyLabelZone},
+					{Domain: corev1beta1.TopologyDomainRack, Key: setup.TopologyLabelRack},
+				},
+				SchedulerTopologyBindings: []corev1beta1.SchedulerTopologyBinding{
+					{SchedulerName: "not-enabled-scheduler", TopologyReference: "topology"},
+				},
+			},
+		}
+		if err := tc.Client.Create(ctx, ct); err != nil {
+			t.Fatalf("Expected a reference to a scheduler backend that is not enabled to be admitted, got: %v", err)
+		}
+		if err := tc.Client.Delete(ctx, ct); err != nil {
+			t.Fatalf("Failed to delete ClusterTopologyBinding %s: %v", ct.Name, err)
+		}
+	})
+
 	topologyVerifier := topology.NewTopologyVerifier(tc.Client, Logger)
 
 	Logger.Info("2. Ensure grove-topology ClusterTopologyBinding exists for PodCliqueSet validation")
@@ -1730,10 +1815,10 @@ func Test_TAS21_TopologyValidationWebhooks(t *testing.T) {
 	Logger.Info("3. Create PodCliqueSet with PCS topologyName and child inherited topology constraint")
 	pcs := testutils.NewPodCliqueSetBuilder("tas21-pcs-optional-topology-name", "default", uuid.NewUUID()).
 		WithReplicas(1).
-		WithTopologyConstraint(&corev1alpha1.TopologyConstraint{
+		WithTopologyConstraint(&corev1beta1.TopologyConstraint{
 			TopologyName: "grove-topology",
-			Pack: &corev1alpha1.TopologyPackConstraint{
-				RequiredDomain: corev1alpha1.TopologyDomainZone,
+			Pack: &corev1beta1.TopologyPackConstraint{
+				RequiredDomain: corev1beta1.TopologyDomainZone,
 			},
 		}).
 		WithPodCliqueTemplateSpec(
@@ -1741,9 +1826,9 @@ func Test_TAS21_TopologyValidationWebhooks(t *testing.T) {
 				WithReplicas(1).
 				WithRoleName("worker-role").
 				WithMinAvailable(1).
-				WithTopologyConstraint(&corev1alpha1.TopologyConstraint{
-					Pack: &corev1alpha1.TopologyPackConstraint{
-						RequiredDomain: corev1alpha1.TopologyDomainHost,
+				WithTopologyConstraint(&corev1beta1.TopologyConstraint{
+					Pack: &corev1beta1.TopologyPackConstraint{
+						RequiredDomain: corev1beta1.TopologyDomainHost,
 					},
 				}).
 				Build(),
@@ -1772,7 +1857,7 @@ func Test_TAS22_PodCliqueSetTopologyCELValidation(t *testing.T) {
 	Logger.Info("2. Ensure grove-topology ClusterTopologyBinding exists for PodCliqueSet CEL validation")
 	ensureGroveTopology(ctx, t, topologyVerifier)
 
-	newPCS := func(name string, topologyConstraint *corev1alpha1.TopologyConstraint) *corev1alpha1.PodCliqueSet {
+	newPCS := func(name string, topologyConstraint *corev1beta1.TopologyConstraint) *corev1beta1.PodCliqueSet {
 		pcs := testutils.NewPodCliqueSetBuilder(name, "default", uuid.NewUUID()).
 			WithReplicas(0).
 			WithTopologyConstraint(topologyConstraint).
@@ -1787,86 +1872,47 @@ func Test_TAS22_PodCliqueSetTopologyCELValidation(t *testing.T) {
 		return pcs
 	}
 
+	// legacyPCS returns the grove.io/v1alpha1 form of a PodCliqueSet, on which the deprecated packDomain is still
+	// served.
+	legacyPCS := func(pcs *corev1beta1.PodCliqueSet, setPackDomain func(*corev1alpha1.PodCliqueSet)) *corev1alpha1.PodCliqueSet {
+		out := &corev1alpha1.PodCliqueSet{}
+		if err := corev1alpha1.Convert_v1beta1_PodCliqueSet_To_v1alpha1_PodCliqueSet(pcs, out, nil); err != nil {
+			t.Fatalf("Failed to convert PodCliqueSet %s to v1alpha1: %v", pcs.Name, err)
+		}
+		setPackDomain(out)
+		return out
+	}
+	withScalingGroup := func(pcs *corev1beta1.PodCliqueSet) *corev1beta1.PodCliqueSet {
+		replicas := int32(1)
+		minAvailable := int32(1)
+		pcs.Spec.Template.PodCliqueScalingGroupConfigs = []corev1beta1.PodCliqueScalingGroupConfig{
+			{Name: "workers", CliqueNames: []string{"worker"}, Replicas: &replicas, MinAvailable: &minAvailable},
+		}
+		return pcs
+	}
+	rackConstraint := &corev1beta1.TopologyConstraint{
+		TopologyName: "grove-topology",
+		Pack:         &corev1beta1.TopologyPackConstraint{RequiredDomain: corev1beta1.TopologyDomainRack},
+	}
 	tests := []struct {
 		name        string
-		pcs         *corev1alpha1.PodCliqueSet
+		pcs         client.Object
 		errContains []string
 	}{
 		{
-			name: "deprecated packDomain on PCS create",
-			pcs: newPCS("tas22-legacy-pcs", &corev1alpha1.TopologyConstraint{
-				TopologyName: "grove-topology",
-				PackDomain:   corev1alpha1.TopologyDomainHost,
-			}),
-			errContains: []string{"packDomain is deprecated and cannot be used on new workloads; use pack.required"},
-		},
-		{
 			name: "topologyConstraint without pack",
-			pcs: newPCS("tas22-missing-pack", &corev1alpha1.TopologyConstraint{
+			pcs: newPCS("tas22-missing-pack", &corev1beta1.TopologyConstraint{
 				TopologyName: "grove-topology",
 			}),
-			errContains: []string{"topologyConstraint must specify pack or deprecated packDomain"},
+			errContains: []string{"topologyConstraint must specify pack"},
 		},
 		{
 			name: "empty pack",
-			pcs: newPCS("tas22-empty-pack", &corev1alpha1.TopologyConstraint{
+			pcs: newPCS("tas22-empty-pack", &corev1beta1.TopologyConstraint{
 				TopologyName: "grove-topology",
-				Pack:         &corev1alpha1.TopologyPackConstraint{},
+				Pack:         &corev1beta1.TopologyPackConstraint{},
 			}),
 			errContains: []string{"pack must specify at least one of required or preferred"},
-		},
-		{
-			name: "deprecated packDomain with pack.required",
-			pcs: newPCS("tas22-ambiguous-pack", &corev1alpha1.TopologyConstraint{
-				TopologyName: "grove-topology",
-				PackDomain:   corev1alpha1.TopologyDomainHost,
-				Pack: &corev1alpha1.TopologyPackConstraint{
-					RequiredDomain: corev1alpha1.TopologyDomainHost,
-				},
-			}),
-			errContains: []string{"must not set both pack.required and deprecated packDomain"},
-		},
-		{
-			name: "deprecated packDomain on PodClique create",
-			pcs: func() *corev1alpha1.PodCliqueSet {
-				pcs := newPCS("tas22-legacy-pclq", &corev1alpha1.TopologyConstraint{
-					TopologyName: "grove-topology",
-					Pack: &corev1alpha1.TopologyPackConstraint{
-						RequiredDomain: corev1alpha1.TopologyDomainRack,
-					},
-				})
-				pcs.Spec.Template.Cliques[0].TopologyConstraint = &corev1alpha1.TopologyConstraint{
-					PackDomain: corev1alpha1.TopologyDomainHost,
-				}
-				return pcs
-			}(),
-			errContains: []string{"packDomain is deprecated and cannot be used on new workloads; use pack.required"},
-		},
-		{
-			name: "deprecated packDomain on PodCliqueScalingGroup create",
-			pcs: func() *corev1alpha1.PodCliqueSet {
-				pcs := newPCS("tas22-legacy-pcsg", &corev1alpha1.TopologyConstraint{
-					TopologyName: "grove-topology",
-					Pack: &corev1alpha1.TopologyPackConstraint{
-						RequiredDomain: corev1alpha1.TopologyDomainRack,
-					},
-				})
-				replicas := int32(1)
-				minAvailable := int32(1)
-				pcs.Spec.Template.PodCliqueScalingGroupConfigs = []corev1alpha1.PodCliqueScalingGroupConfig{
-					{
-						Name:         "workers",
-						CliqueNames:  []string{"worker"},
-						Replicas:     &replicas,
-						MinAvailable: &minAvailable,
-						TopologyConstraint: &corev1alpha1.TopologyConstraint{
-							PackDomain: corev1alpha1.TopologyDomainHost,
-						},
-					},
-				}
-				return pcs
-			}(),
-			errContains: []string{"packDomain is deprecated and cannot be used on new workloads; use pack.required"},
 		},
 	}
 
@@ -1886,14 +1932,80 @@ func Test_TAS22_PodCliqueSetTopologyCELValidation(t *testing.T) {
 	}
 
 	Logger.Info("4. Verify preferred-only pack passes CEL validation")
-	validPreferredOnlyPCS := newPCS("tas22-valid-preferred-only", &corev1alpha1.TopologyConstraint{
+	validPreferredOnlyPCS := newPCS("tas22-valid-preferred-only", &corev1beta1.TopologyConstraint{
 		TopologyName: "grove-topology",
-		Pack: &corev1alpha1.TopologyPackConstraint{
-			PreferredDomain: corev1alpha1.TopologyDomainHost,
+		Pack: &corev1beta1.TopologyPackConstraint{
+			PreferredDomain: corev1beta1.TopologyDomainHost,
 		},
 	})
 	if err := tc.Client.Create(ctx, validPreferredOnlyPCS); err != nil {
 		t.Fatalf("Expected preferred-only pack PodCliqueSet create to pass CEL validation, got: %v", err)
+	}
+
+	Logger.Info("5. Verify the deprecated packDomain set through grove.io/v1alpha1 is stored as pack.required")
+	legacyTests := []struct {
+		name string
+		pcs  *corev1alpha1.PodCliqueSet
+		// packOf returns the topology constraint that carries the converted packDomain.
+		packOf       func(*corev1beta1.PodCliqueSet) *corev1beta1.TopologyConstraint
+		wantRequired corev1beta1.TopologyDomain
+	}{
+		{
+			name: "packDomain on the PodCliqueSet",
+			pcs: legacyPCS(newPCS("tas22-legacy-pcs", &corev1beta1.TopologyConstraint{TopologyName: "grove-topology"}),
+				func(pcs *corev1alpha1.PodCliqueSet) {
+					pcs.Spec.Template.TopologyConstraint.PackDomain = corev1alpha1.TopologyDomainHost
+				}),
+			packOf: func(pcs *corev1beta1.PodCliqueSet) *corev1beta1.TopologyConstraint {
+				return pcs.Spec.Template.TopologyConstraint
+			},
+			wantRequired: corev1beta1.TopologyDomainHost,
+		},
+		{
+			name: "packDomain together with pack.required keeps pack.required",
+			pcs: legacyPCS(newPCS("tas22-ambiguous-pack", rackConstraint.DeepCopy()), func(pcs *corev1alpha1.PodCliqueSet) {
+				pcs.Spec.Template.TopologyConstraint.PackDomain = corev1alpha1.TopologyDomainHost
+			}),
+			packOf: func(pcs *corev1beta1.PodCliqueSet) *corev1beta1.TopologyConstraint {
+				return pcs.Spec.Template.TopologyConstraint
+			},
+			wantRequired: corev1beta1.TopologyDomainRack,
+		},
+		{
+			name: "packDomain on a PodClique",
+			pcs: legacyPCS(newPCS("tas22-legacy-pclq", rackConstraint.DeepCopy()), func(pcs *corev1alpha1.PodCliqueSet) {
+				pcs.Spec.Template.Cliques[0].TopologyConstraint = &corev1alpha1.TopologyConstraint{PackDomain: corev1alpha1.TopologyDomainHost}
+			}),
+			packOf: func(pcs *corev1beta1.PodCliqueSet) *corev1beta1.TopologyConstraint {
+				return pcs.Spec.Template.Cliques[0].TopologyConstraint
+			},
+			wantRequired: corev1beta1.TopologyDomainHost,
+		},
+		{
+			name: "packDomain on a PodCliqueScalingGroup",
+			pcs: legacyPCS(withScalingGroup(newPCS("tas22-legacy-pcsg", rackConstraint.DeepCopy())), func(pcs *corev1alpha1.PodCliqueSet) {
+				pcs.Spec.Template.PodCliqueScalingGroupConfigs[0].TopologyConstraint = &corev1alpha1.TopologyConstraint{PackDomain: corev1alpha1.TopologyDomainHost}
+			}),
+			packOf: func(pcs *corev1beta1.PodCliqueSet) *corev1beta1.TopologyConstraint {
+				return pcs.Spec.Template.PodCliqueScalingGroupConfigs[0].TopologyConstraint
+			},
+			wantRequired: corev1beta1.TopologyDomainHost,
+		},
+	}
+	for _, tcData := range legacyTests {
+		t.Run(tcData.name, func(t *testing.T) {
+			if err := tc.Client.Create(ctx, tcData.pcs); err != nil {
+				t.Fatalf("Expected v1alpha1 PodCliqueSet with packDomain to be accepted, got: %v", err)
+			}
+			stored := &corev1beta1.PodCliqueSet{}
+			if err := tc.Client.Get(ctx, client.ObjectKeyFromObject(tcData.pcs), stored); err != nil {
+				t.Fatalf("Failed to get PodCliqueSet %s at v1beta1: %v", tcData.pcs.Name, err)
+			}
+			constraint := tcData.packOf(stored)
+			if constraint == nil || constraint.Pack == nil || constraint.Pack.RequiredDomain != tcData.wantRequired {
+				t.Fatalf("Expected pack.required %q, got topologyConstraint %+v", tcData.wantRequired, constraint)
+			}
+		})
 	}
 
 	Logger.Info("TAS22: PodCliqueSet topology CEL validation test completed successfully!")
@@ -1925,7 +2037,7 @@ func Test_TAS23_PreferredPackConstraintPropagation(t *testing.T) {
 		t.Fatalf("Setup failed: %v", err)
 	}
 
-	Logger.Info("3. Verify base KAI PodGroup required and preferred topology constraints")
+	Logger.Info("3. Verify replica KAI PodGroup required and preferred topology constraints")
 	basePodGroup := GetPodGroupOrFail(t, tc, podGroupVerifier, 0)
 
 	workersParent := podgroup.CreateExpectedPCSGParentSubGroup(tc.Workload.Name, 0, "workers", 0, "")
@@ -1937,29 +2049,21 @@ func Test_TAS23_PreferredPackConstraintPropagation(t *testing.T) {
 		podgroup.CreateExpectedPCLQInPCSGSubGroup(tc.Workload.Name, 0, "workers", 0, "worker", 1, ""),
 		router,
 	}
-	if err := podGroupVerifier.VerifyPodGroupTopology(basePodGroup, setup.TopologyLabelBlock, setup.TopologyLabelRack, expectedBaseSubGroups); err != nil {
-		t.Fatalf("Failed to verify base KAI PodGroup topology: %v", err)
+	Logger.Info("4. Verify scaled PCSG branch preferred topology constraint in the replica PodGroup")
+	scaledPCSGs := []podgroup.ScaledPCSGConfig{
+		{
+			PCSGName:            "workers",
+			PCSGReplica:         1,
+			PreferredConstraint: setup.TopologyLabelHostname,
+			CliqueConfigs: []podgroup.PCSGCliqueConfig{
+				{Name: "worker", PodCount: 1},
+			},
+		},
 	}
-
-	Logger.Info("4. Verify scaled PCSG KAI PodGroup preferred topology constraint")
-	podGroups, err := podGroupVerifier.GetKAIPodGroupsForPCS(tc.Ctx, tc.Namespace, tc.Workload.Name)
-	if err != nil {
-		t.Fatalf("Failed to get KAI PodGroups: %v", err)
-	}
-	scaledPodGroup, err := podgroup.FindScaledPodGroup(podGroups, 0, "workers", 1)
-	if err != nil {
-		t.Fatalf("Failed to find scaled PodGroup: %v", err)
-	}
-	// The scaled PodGang carries the PCS-level constraint (required block, preferred rack) at the
-	// PodGroup top level and the workers PCSG preferred-host constraint on the PCSG-parent SubGroup.
-	scaledWorkersParent := podgroup.CreateExpectedPCSGParentSubGroup(tc.Workload.Name, 0, "workers", 1, "")
-	scaledWorkersParent.PreferredTopologyLevel = setup.TopologyLabelHostname
-	expectedScaledSubGroups := []podgroup.ExpectedSubGroup{
-		scaledWorkersParent,
-		podgroup.CreateExpectedPCLQInPCSGSubGroup(tc.Workload.Name, 0, "workers", 1, "worker", 1, ""),
-	}
-	if err := podGroupVerifier.VerifyPodGroupTopology(scaledPodGroup, setup.TopologyLabelBlock, setup.TopologyLabelRack, expectedScaledSubGroups); err != nil {
-		t.Fatalf("Failed to verify scaled KAI PodGroup topology: %v", err)
+	if err := podGroupVerifier.VerifyReplicaPodGroupTopology(
+		basePodGroup, tc.Workload.Name, 0, setup.TopologyLabelBlock, setup.TopologyLabelRack, expectedBaseSubGroups, scaledPCSGs,
+	); err != nil {
+		t.Fatalf("Failed to verify replica KAI PodGroup topology: %v", err)
 	}
 
 	Logger.Info("5. Verify TopologyLevelsUnavailable = False")
@@ -1972,4 +2076,166 @@ func Test_TAS23_PreferredPackConstraintPropagation(t *testing.T) {
 	}
 
 	Logger.Info("TAS23: Preferred Pack Constraint Propagation test completed successfully!")
+}
+
+// Test_TAS24_ExternallyManagedTopologyNameResolution tests that the KAI backend resolves an
+// externally-managed ClusterTopologyBinding's SchedulerTopologyBindings TopologyReference before
+// sending a topology name to KAI, instead of sending the ClusterTopologyBinding's own name.
+//  1. Create a KAI Topology CR directly (simulating a topology object managed outside Grove) under
+//     a name distinct from the ClusterTopologyBinding that will reference it
+//  2. Create a ClusterTopologyBinding whose schedulerTopologyReferences binds kai-scheduler to that
+//     externally-managed KAI Topology
+//  3. Deploy a workload whose clique topologyConstraint.topologyName is the ClusterTopologyBinding's
+//     own name (not the KAI Topology name)
+//  4. Verify pods schedule successfully and land on the same host: if the KAI backend sent the
+//     ClusterTopologyBinding's own name to KAI instead of resolving TopologyReference, KAI would
+//     reject the PodGroup because no Topology CR exists under that name
+//  5. Verify the KAI PodGroup's SubGroup TopologyConstraint carries the resolved TopologyReference
+func Test_TAS24_ExternallyManagedTopologyNameResolution(t *testing.T) {
+	const ctBindingName = "tas24-ct-binding"
+	const kaiTopologyName = "tas24-ext-kai-topology"
+	ctx := context.Background()
+
+	Logger.Info("1. Initialize a 28-node Grove cluster for topology testing")
+	expectedPods := 2
+	tc, cleanup := testctx.PrepareTest(ctx, t, 28,
+		testctx.WithWorkload(&testctx.WorkloadConfig{
+			Name:         "tas-externally-managed",
+			YAMLPath:     "../yaml/tas-externally-managed.yaml",
+			Namespace:    "default",
+			ExpectedPods: expectedPods,
+		}),
+	)
+	defer cleanup()
+	topologyVerifier := topology.NewTopologyVerifier(tc.Client, Logger)
+	podGroupVerifier := podgroup.NewPodGroupVerifier(tc.Client, Logger)
+
+	Logger.Info("2. Create externally-managed KAI Topology CR")
+	kaiTopology := &kaitopologyv1alpha1.Topology{
+		ObjectMeta: metav1.ObjectMeta{Name: kaiTopologyName},
+		Spec: kaitopologyv1alpha1.TopologySpec{
+			Levels: []kaitopologyv1alpha1.TopologyLevel{{NodeLabel: setup.TopologyLabelHostname}},
+		},
+	}
+	if err := tc.Client.Create(ctx, kaiTopology); err != nil {
+		t.Fatalf("Failed to create externally-managed KAI Topology %s: %v", kaiTopologyName, err)
+	}
+	defer func() {
+		if err := tc.Client.Delete(ctx, kaiTopology); err != nil {
+			Logger.Errorf("Failed to delete KAI Topology %s: %v", kaiTopologyName, err)
+		}
+	}()
+
+	Logger.Info("3. Create ClusterTopologyBinding bound to the externally-managed KAI Topology under a different name")
+	levels := []corev1beta1.TopologyLevel{
+		{Domain: corev1beta1.TopologyDomainHost, Key: setup.TopologyLabelHostname},
+	}
+	refs := []corev1beta1.SchedulerTopologyBinding{
+		{SchedulerName: "kai-scheduler", TopologyReference: kaiTopologyName},
+	}
+	if err := topologyVerifier.CreateClusterTopologyWithSchedulerReferences(ctx, ctBindingName, levels, refs); err != nil {
+		t.Fatalf("Failed to create ClusterTopologyBinding %s: %v", ctBindingName, err)
+	}
+	defer func() {
+		if err := topologyVerifier.DeleteClusterTopology(ctx, ctBindingName); err != nil {
+			Logger.Errorf("Failed to delete %s: %v", ctBindingName, err)
+		}
+	}()
+
+	Logger.Info("4. Wait for SchedulerTopologyDrift = False/InSync (externally-managed KAI Topology exists and matches)")
+	if err := topologyVerifier.WaitForClusterTopologyCondition(ctx, ctBindingName,
+		apicommonconstants.ConditionSchedulerTopologyDrift,
+		string(metav1.ConditionFalse),
+		apicommonconstants.ConditionReasonInSync,
+		tc.Timeout, tc.Interval); err != nil {
+		t.Fatalf("Failed to wait for SchedulerTopologyDrift=False/InSync: %v", err)
+	}
+
+	Logger.Info("5. Deploy workload constrained to the ClusterTopologyBinding (by its own name, not the KAI Topology name)")
+	allPods, err := DeployWorkloadAndGetPods(tc, expectedPods)
+	if err != nil {
+		t.Fatalf("Setup failed: %v", err)
+	}
+
+	Logger.Info("6. Verify all pods on same host (proves KAI accepted the resolved topology name)")
+	if err := topologyVerifier.VerifyPodsInSameTopologyDomain(tc.Ctx, allPods, setup.TopologyLabelHostname); err != nil {
+		t.Fatalf("Failed to verify pods on same host: %v", err)
+	}
+
+	Logger.Info("7. Verify KAI PodGroup's SubGroup carries the resolved TopologyReference, not the ClusterTopologyBinding's own name")
+	podGroup := GetPodGroupOrFail(t, tc, podGroupVerifier, 0)
+	expectedSubGroups := []podgroup.ExpectedSubGroup{
+		podgroup.CreateExpectedStandalonePCLQSubGroup(tc.Workload.Name, 0, "worker", 2, setup.TopologyLabelHostname),
+	}
+	if err := podGroupVerifier.VerifyReplicaPodGroupTopology(podGroup, tc.Workload.Name, 0, "", "", expectedSubGroups, nil); err != nil {
+		t.Fatalf("Failed to verify KAI PodGroup topology: %v", err)
+	}
+	resolvedLeaves := 0
+	for _, group := range podGroup.Spec.SubGroups {
+		if group.MinMember == nil {
+			continue
+		}
+		resolvedLeaves++
+		if group.TopologyConstraint == nil || group.TopologyConstraint.Topology != kaiTopologyName {
+			t.Fatalf("Expected leaf %q to reference resolved KAI topology %q, got %+v (binding %q)", group.Name, kaiTopologyName, group.TopologyConstraint, ctBindingName)
+		}
+	}
+	if resolvedLeaves != 1 {
+		t.Fatalf("Expected exactly one leaf with a TopologyConstraint, got %d", resolvedLeaves)
+	}
+
+	Logger.Info("TAS24: Externally-Managed Topology Name Resolution test completed successfully!")
+}
+
+// Test_TAS25_ScaledPodGangsStayInRequiredBlock tests that scaled PodGangs join the block of the base PodGang
+// when the whole PCS replica fits in it
+// 1. Deploy workload with replicas=7, minAvailable=3, PCLQ host constraint, PCS block constraint
+// 2. 14 pods expected (base PodGang: 3 PCSG replicas × 2 pods + 4 scaled PodGangs × 2 pods)
+// 3. Verify each PCSG replica's pods on same host
+// 4. Verify all pods in same block (PCS constraint), although other blocks have free hosts
+// 5. Verify the replica KAI PodGroup contains the required base branch and 4 optional scaled branches
+func Test_TAS25_ScaledPodGangsStayInRequiredBlock(t *testing.T) {
+	ctx := context.Background()
+
+	Logger.Info("1. Initialize a 28-node Grove cluster for topology testing")
+	const (
+		pcsgMinAvailable  = 3
+		pcsgTotalReplicas = 7
+		podsPerReplica    = 2
+	)
+	expectedPods := pcsgTotalReplicas * podsPerReplica
+	tc, cleanup := testctx.PrepareTest(ctx, t, 28,
+		testctx.WithWorkload(&testctx.WorkloadConfig{
+			Name:         "tas-scale-in-block",
+			YAMLPath:     "../yaml/tas-scale-in-block.yaml",
+			Namespace:    "default",
+			ExpectedPods: expectedPods,
+		}),
+	)
+	defer cleanup()
+	topologyVerifier := topology.NewTopologyVerifier(tc.Client, Logger)
+	podGroupVerifier := podgroup.NewPodGroupVerifier(tc.Client, Logger)
+
+	ensureGroveTopology(ctx, t, topologyVerifier)
+	Logger.Info("2. Deploy workload (TAS25: scaled PodGangs within the block, replicas=7/minAvailable=3)")
+	allPods, err := DeployWorkloadAndGetPods(tc, expectedPods)
+	if err != nil {
+		t.Fatalf("Setup failed: %v", err)
+	}
+
+	Logger.Info("3. Verify each PCSG replica's pods on same host")
+	if err := topologyVerifier.VerifyPCSGReplicasInTopologyDomain(tc.Ctx, allPods,
+		"tas-scale-in-block-0-workers", pcsgTotalReplicas, podsPerReplica, setup.TopologyLabelHostname); err != nil {
+		t.Fatalf("Failed to verify PCSG replicas: %v", err)
+	}
+
+	Logger.Info("4. Verify all 14 pods in same block (PCS block constraint)")
+	if err := verifyPodsInSameBlock(tc.Ctx, topologyVerifier, allPods); err != nil {
+		t.Fatalf("Failed to verify all pods in same block: %v", err)
+	}
+
+	Logger.Info("5. Verify the replica KAI PodGroup (base replicas 0-2, scaled replicas 3-6)")
+	verifyScaledWorkersPodGroup(t, tc, podGroupVerifier, pcsgMinAvailable, pcsgTotalReplicas)
+
+	Logger.Info("TAS25: Scaled PodGangs stay in the required block test completed successfully!")
 }

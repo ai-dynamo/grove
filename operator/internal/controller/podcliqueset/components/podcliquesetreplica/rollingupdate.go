@@ -18,14 +18,11 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strconv"
 
-	apicommon "github.com/ai-dynamo/grove/operator/api/common"
-	"github.com/ai-dynamo/grove/operator/api/common/constants"
-	grovecorev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/internal/controller/common/component"
-	componentutils "github.com/ai-dynamo/grove/operator/internal/controller/common/component/utils"
 	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
+	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
 
 	"github.com/go-logr/logr"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -33,35 +30,40 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// orchestrateRollingUpdate manages the rolling update process for PodCliqueSet replicas.
-func (r _resource) orchestrateRollingUpdate(ctx context.Context, logger logr.Logger, pcs *grovecorev1alpha1.PodCliqueSet, pcsIndicesToTerminate, minAvailableBreachedPCSReplicaIndices []int) error {
-	updateWork, err := r.computePendingUpdateWork(ctx, pcs, pcsIndicesToTerminate)
+// orchestrateRollingUpdate drives a rolling update (RollingRecreate or Coherent) for the PodCliqueSet
+// replicas, one replica at a time.
+func (r *_resource) orchestrateRollingUpdate(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, expectedPCSReplicaIndices, pcsReplicaIndicesToTerminate, minAvailableBreachedPCSReplicaIndices []int) error {
+	replicaInfos, err := r.getPCSReplicaInfos(ctx, pcs, expectedPCSReplicaIndices, pcsReplicaIndicesToTerminate)
 	if err != nil {
 		return err
 	}
 
-	if len(pcs.Status.UpdateProgress.CurrentlyUpdating) > 0 && updateWork.currentlyUpdatingReplicaInfo != nil {
-		if err = r.updatePCSWithReplicaUpdateProgress(ctx, logger, pcs, updateWork.currentlyUpdatingReplicaInfo.updateProgress); err != nil {
-			return err
-		}
-		if !updateWork.currentlyUpdatingReplicaInfo.updateProgress.done {
-			return groveerr.New(
-				groveerr.ErrCodeContinueReconcileAndRequeue,
+	if currentlyUpdating := findCurrentlyUpdatingReplicaInfo(pcs, replicaInfos); currentlyUpdating != nil {
+		if !currentlyUpdating.isUpdateComplete(pcs) {
+			// A Coherent update records its in-flight epochs and the components it is still waiting on. The
+			// PodGangMap component owns the advance, so this only writes observability status.
+			if componentutils.IsCoherentStrategy(pcs) {
+				if err = r.updateCoherentReplicaProgress(ctx, logger, pcs, *currentlyUpdating); err != nil {
+					return err
+				}
+			}
+			return groveerr.NewContinueReconcileAndRequeue(
 				component.OperationSync,
-				fmt.Sprintf("rolling update of PodCliqueSet replica index %d is not completed", updateWork.currentlyUpdatingReplicaInfo.replicaIndex),
+				fmt.Sprintf("rolling update of PodCliqueSet replica index %d is not completed", currentlyUpdating.replicaIndex),
 			)
+		}
+		if err = r.markCurrentReplicaUpdateEnded(ctx, logger, pcs); err != nil {
+			return err
 		}
 	}
 
-	// pick the next replica index to update.
-	nextReplicaToUpdate := updateWork.getNextReplicaToUpdate(pcs, minAvailableBreachedPCSReplicaIndices)
+	nextReplicaToUpdate := selectNextReplicaToUpdate(pcs, replicaInfos, minAvailableBreachedPCSReplicaIndices)
 	if err = r.updatePCSWithNextSelectedReplica(ctx, logger, pcs, nextReplicaToUpdate); err != nil {
 		return err
 	}
 
 	if nextReplicaToUpdate != nil {
-		return groveerr.New(
-			groveerr.ErrCodeContinueReconcileAndRequeue,
+		return groveerr.NewContinueReconcileAndRequeue(
 			component.OperationSync,
 			fmt.Sprintf("commencing rolling update of PodCliqueSet replica index %d", *nextReplicaToUpdate),
 		)
@@ -69,34 +71,10 @@ func (r _resource) orchestrateRollingUpdate(ctx context.Context, logger logr.Log
 	return nil
 }
 
-// computePendingUpdateWork identifies replicas that need updating and tracks current update progress.
-func (r _resource) computePendingUpdateWork(ctx context.Context, pcs *grovecorev1alpha1.PodCliqueSet, pcsIndicesToTerminate []int) (*pendingUpdateWork, error) {
-	replicaInfos, err := r.getPCSReplicaInfos(ctx, pcs, pcsIndicesToTerminate)
-	if err != nil {
-		return nil, err
-	}
-	// iterate through each replica
-	pendingWork := &pendingUpdateWork{}
-	for _, replicaInfo := range replicaInfos {
-		replicaInfo.computeUpdateProgress(pcs)
-
-		if len(pcs.Status.UpdateProgress.CurrentlyUpdating) > 0 &&
-			pcs.Status.UpdateProgress.CurrentlyUpdating[0].ReplicaIndex == int32(replicaInfo.replicaIndex) {
-			pendingWork.currentlyUpdatingReplicaInfo = &replicaInfo
-			continue
-		}
-
-		if !replicaInfo.updateProgress.done {
-			pendingWork.pendingUpdateReplicaInfos = append(pendingWork.pendingUpdateReplicaInfos, replicaInfo)
-		}
-	}
-	return pendingWork, nil
-}
-
 // getPCSReplicaInfos fetches the PCLQs and PCSGs for each PCS replica.
-func (r _resource) getPCSReplicaInfos(ctx context.Context, pcs *grovecorev1alpha1.PodCliqueSet, pcsIndicesToTerminate []int) ([]pcsReplicaInfo, error) {
+func (r *_resource) getPCSReplicaInfos(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, expectedPCSReplicaIndices, pcsReplicaIndicesToTerminate []int) ([]pcsReplicaInfo, error) {
 	pcsObjectKey := client.ObjectKeyFromObject(pcs)
-	pclqsByPCSIndex, err := componentutils.GetPCLQsByOwnerReplicaIndex(ctx, r.client, constants.KindPodCliqueSet, client.ObjectKeyFromObject(pcs), apicommon.GetDefaultLabelsForPodCliqueSetManagedResources(pcs.Name))
+	pclqsByPCSReplicaIndex, err := componentutils.GetStandalonePCLQsByPCSReplicaIndex(ctx, r.client, pcs.ObjectMeta)
 	if err != nil {
 		return nil, groveerr.WrapError(err,
 			errCodeListPCLQs,
@@ -104,7 +82,7 @@ func (r _resource) getPCSReplicaInfos(ctx context.Context, pcs *grovecorev1alpha
 			fmt.Sprintf("could not list PCLQs for PCS: %v", pcsObjectKey),
 		)
 	}
-	pcsgsByPCSIndex, err := componentutils.GetPCSGsByPCSReplicaIndex(ctx, r.client, client.ObjectKeyFromObject(pcs))
+	pcsgsByPCSReplicaIndex, err := componentutils.GetPCSGsByPCSReplicaIndex(ctx, r.client, pcs.ObjectMeta)
 	if err != nil {
 		return nil, groveerr.WrapError(err,
 			errCodeListPCSGs,
@@ -112,29 +90,65 @@ func (r _resource) getPCSReplicaInfos(ctx context.Context, pcs *grovecorev1alpha
 			fmt.Sprintf("could not list PCSGs for PCS: %v", pcsObjectKey),
 		)
 	}
-	replicaInfos := make([]pcsReplicaInfo, 0, pcs.Spec.Replicas)
-	for pcsReplicaIndex := range int(pcs.Spec.Replicas) {
-		if slices.Contains(pcsIndicesToTerminate, pcsReplicaIndex) {
+	// A coherent update gates completion on the replica's PodGangMap having reconverged to a single
+	// generation, so its entries are gathered here. One list serves every replica.
+	var pgmsByPCSReplicaIndex map[int]*grovecorev1beta1.PodGangMap
+	if componentutils.IsCoherentStrategy(pcs) {
+		pgms, listErr := componentutils.ListPodGangMapsForPCS(ctx, r.client, pcs.ObjectMeta)
+		if listErr != nil {
+			return nil, groveerr.WrapError(listErr,
+				errCodeGetPodGangMap,
+				component.OperationSync,
+				fmt.Sprintf("could not list PodGangMaps for PCS: %v", pcsObjectKey),
+			)
+		}
+		pgmsByPCSReplicaIndex, err = componentutils.PodGangMapByPCSReplicaIndex(pgms)
+		if err != nil {
+			return nil, groveerr.WrapError(err,
+				errCodeGetPodGangMap,
+				component.OperationSync,
+				fmt.Sprintf("could not index PodGangMaps by PCS replica for PCS: %v", pcsObjectKey),
+			)
+		}
+	}
+	replicaInfos := make([]pcsReplicaInfo, 0, len(expectedPCSReplicaIndices))
+	for _, pcsReplicaIndex := range expectedPCSReplicaIndices {
+		if slices.Contains(pcsReplicaIndicesToTerminate, pcsReplicaIndex) {
 			continue
 		}
-		pcsReplicaIndexStr := strconv.Itoa(pcsReplicaIndex)
+		var pgmEntries []grovecorev1beta1.PodGangEntry
+		if pgm := pgmsByPCSReplicaIndex[pcsReplicaIndex]; pgm != nil {
+			pgmEntries = pgm.Spec.Entries
+		}
 		replicaInfos = append(replicaInfos, pcsReplicaInfo{
 			replicaIndex: pcsReplicaIndex,
-			pclqs:        pclqsByPCSIndex[pcsReplicaIndexStr],
-			pcsgs:        pcsgsByPCSIndex[pcsReplicaIndexStr],
+			pclqs:        pclqsByPCSReplicaIndex[pcsReplicaIndex],
+			pcsgs:        pcsgsByPCSReplicaIndex[pcsReplicaIndex],
+			pgmEntries:   pgmEntries,
 		})
 	}
 	return replicaInfos, nil
 }
 
-// updatePCSWithReplicaUpdateProgress records that the currently-updating replica finished.
-// Aggregate update progress counts (UpdatedPodCliquesCount / TotalPodCliquesCount and the PCSG
-// pair) are derived in reconcileStatus from child generation-hash labels each reconcile, so
-// they are not maintained here.
-func (r _resource) updatePCSWithReplicaUpdateProgress(ctx context.Context, logger logr.Logger, pcs *grovecorev1alpha1.PodCliqueSet, currentReplicaUpdateProgress replicaUpdateProgress) error {
-	if !currentReplicaUpdateProgress.done {
+// findCurrentlyUpdatingReplicaInfo returns the gathered info for the replica the status marks as
+// currently updating, or nil when none is marked.
+func findCurrentlyUpdatingReplicaInfo(pcs *grovecorev1beta1.PodCliqueSet, replicaInfos []pcsReplicaInfo) *pcsReplicaInfo {
+	if len(pcs.Status.UpdateProgress.CurrentlyUpdating) == 0 {
 		return nil
 	}
+	currentReplicaIndex := pcs.Status.UpdateProgress.CurrentlyUpdating[0].ReplicaIndex
+	for i := range replicaInfos {
+		if int32(replicaInfos[i].replicaIndex) == currentReplicaIndex {
+			return &replicaInfos[i]
+		}
+	}
+	return nil
+}
+
+// markCurrentReplicaUpdateEnded stamps UpdateEndedAt on the currently-updating replica once it has fully
+// converged. Aggregate update progress counts are derived in reconcileStatus each reconcile, so they are
+// not maintained here.
+func (r *_resource) markCurrentReplicaUpdateEnded(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet) error {
 	original := pcs.DeepCopy()
 	pcs.Status.UpdateProgress.CurrentlyUpdating[0].UpdateEndedAt = ptr.To(metav1.Now())
 	if err := r.patchUpdateProgressStatus(ctx, logger, pcs, original); err != nil {
@@ -144,28 +158,8 @@ func (r _resource) updatePCSWithReplicaUpdateProgress(ctx context.Context, logge
 	return nil
 }
 
-// updatePCSWithNextSelectedReplica initiates an update for the next replica or marks completion.
-func (r _resource) updatePCSWithNextSelectedReplica(ctx context.Context, logger logr.Logger, pcs *grovecorev1alpha1.PodCliqueSet, nextPCSReplicaToUpdate *int) error {
-	original := pcs.DeepCopy()
-
-	if nextPCSReplicaToUpdate == nil {
-		logger.Info("Rolling update has completed")
-		pcs.Status.UpdateProgress.UpdateEndedAt = ptr.To(metav1.Now())
-		pcs.Status.UpdateProgress.CurrentlyUpdating = nil
-	} else {
-		logger.Info("Initiating rolling update for next replica index", "nextReplicaIndex", *nextPCSReplicaToUpdate)
-		pcs.Status.UpdateProgress.CurrentlyUpdating = []grovecorev1alpha1.PodCliqueSetReplicaUpdateProgress{
-			{
-				ReplicaIndex:    int32(*nextPCSReplicaToUpdate),
-				UpdateStartedAt: metav1.Now(),
-			},
-		}
-	}
-	return r.patchUpdateProgressStatus(ctx, logger, pcs, original)
-}
-
 // patchUpdateProgressStatus persists update progress to the PCS status using a merge patch.
-func (r _resource) patchUpdateProgressStatus(ctx context.Context, logger logr.Logger, pcs *grovecorev1alpha1.PodCliqueSet, original *grovecorev1alpha1.PodCliqueSet) error {
+func (r *_resource) patchUpdateProgressStatus(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, original *grovecorev1beta1.PodCliqueSet) error {
 	if err := r.client.Status().Patch(ctx, pcs, client.MergeFrom(original)); err != nil {
 		return groveerr.WrapError(
 			err,
@@ -174,12 +168,28 @@ func (r _resource) patchUpdateProgressStatus(ctx context.Context, logger logr.Lo
 			"could not patch update progress",
 		)
 	}
-	logger.Info("Updated the PodCliqueSet status with update progress")
+	logger.V(1).Info("Updated the PodCliqueSet status with update progress")
+	return nil
+}
+
+// selectNextReplicaToUpdate returns the index of the highest-priority replica not yet converged to the
+// current generation hash, or nil when every replica is updated.
+func selectNextReplicaToUpdate(pcs *grovecorev1beta1.PodCliqueSet, replicaInfos []pcsReplicaInfo, minAvailableBreachedPCSReplicaIndices []int) *int {
+	pendingReplicaInfos := make([]pcsReplicaInfo, 0, len(replicaInfos))
+	for i := range replicaInfos {
+		if !replicaInfos[i].isUpdateComplete(pcs) {
+			pendingReplicaInfos = append(pendingReplicaInfos, replicaInfos[i])
+		}
+	}
+	slices.SortFunc(pendingReplicaInfos, orderPCSReplicaInfo(pcs, minAvailableBreachedPCSReplicaIndices))
+	if len(pendingReplicaInfos) > 0 {
+		return &pendingReplicaInfos[0].replicaIndex
+	}
 	return nil
 }
 
 // orderPCSReplicaInfo returns a comparison function for prioritizing replica updates.
-func orderPCSReplicaInfo(pcs *grovecorev1alpha1.PodCliqueSet, minAvailableBreachedPCSReplicaIndices []int) func(a, b pcsReplicaInfo) int {
+func orderPCSReplicaInfo(pcs *grovecorev1beta1.PodCliqueSet, minAvailableBreachedPCSReplicaIndices []int) func(a, b pcsReplicaInfo) int {
 	return func(a, b pcsReplicaInfo) int {
 		scheduledPodsInA, scheduledPodsInB := a.getNumScheduledPods(pcs), b.getNumScheduledPods(pcs)
 		// 1. Pick the PCS Replica that has no scheduled pods.
@@ -208,56 +218,69 @@ func orderPCSReplicaInfo(pcs *grovecorev1alpha1.PodCliqueSet, minAvailableBreach
 	}
 }
 
-type pendingUpdateWork struct {
-	pendingUpdateReplicaInfos    []pcsReplicaInfo
-	currentlyUpdatingReplicaInfo *pcsReplicaInfo
+// updatePCSWithNextSelectedReplica initiates an update for the next replica or marks completion.
+func (r *_resource) updatePCSWithNextSelectedReplica(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, nextPCSReplicaToUpdate *int) error {
+	original := pcs.DeepCopy()
+
+	if nextPCSReplicaToUpdate == nil {
+		logger.Info("Rolling update has completed")
+		pcs.Status.UpdateProgress.UpdateEndedAt = ptr.To(metav1.Now())
+		pcs.Status.UpdateProgress.CurrentlyUpdating = nil
+	} else {
+		logger.Info("Initiating rolling update for next replica index", "nextReplicaIndex", *nextPCSReplicaToUpdate)
+		pcs.Status.UpdateProgress.CurrentlyUpdating = []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{
+			{
+				ReplicaIndex:    int32(*nextPCSReplicaToUpdate),
+				UpdateStartedAt: metav1.Now(),
+			},
+		}
+	}
+	return r.patchUpdateProgressStatus(ctx, logger, pcs, original)
 }
 
 type pcsReplicaInfo struct {
-	replicaIndex   int
-	pclqs          []grovecorev1alpha1.PodClique
-	pcsgs          []grovecorev1alpha1.PodCliqueScalingGroup
-	updateProgress replicaUpdateProgress
+	replicaIndex int
+	pclqs        []grovecorev1beta1.PodClique
+	pcsgs        []grovecorev1beta1.PodCliqueScalingGroup
+	// pgmEntries holds the replica's PodGangMap entries under a coherent update, used to gate completion
+	// on the map having reconverged to a single generation. It is nil for a non-coherent update or when
+	// the PodGangMap does not exist yet.
+	pgmEntries []grovecorev1beta1.PodGangEntry
 }
 
-type replicaUpdateProgress struct {
-	done bool
-}
-
-// getNextReplicaToUpdate selects the next replica to update based on priority.
-func (w *pendingUpdateWork) getNextReplicaToUpdate(pcs *grovecorev1alpha1.PodCliqueSet, minAvailableBreachedPCSReplicaIndices []int) *int {
-	slices.SortFunc(w.pendingUpdateReplicaInfos, orderPCSReplicaInfo(pcs, minAvailableBreachedPCSReplicaIndices))
-	if len(w.pendingUpdateReplicaInfos) > 0 {
-		return &w.pendingUpdateReplicaInfos[0].replicaIndex
-	}
-	return nil
-}
-
-// computeUpdateProgress calculates update completion for a PCS replica.
-func (pri *pcsReplicaInfo) computeUpdateProgress(pcs *grovecorev1alpha1.PodCliqueSet) {
-	updatedPCLQs := 0
-	for _, pclq := range pri.pclqs {
-		if isPCLQUpdateComplete(pcs, &pclq) {
-			updatedPCLQs++
+// isUpdateComplete reports whether every expected PodClique and PodCliqueScalingGroup of the replica has
+// converged to the current generation hash. A missing PodClique keeps the replica incomplete because the
+// count of converged PodCliques falls short of the expected count. Under a coherent update it also requires
+// the replica's PodGangMap to have reconverged to a single generation, so a mid-flight intermediate anchor
+// left by back-to-back updates is drained before the update is declared complete.
+func (pri *pcsReplicaInfo) isUpdateComplete(pcs *grovecorev1beta1.PodCliqueSet) bool {
+	completeStandalonePCLQs := 0
+	for i := range pri.pclqs {
+		if componentutils.IsPCLQUpdateComplete(pcs, &pri.pclqs[i]) {
+			completeStandalonePCLQs++
 		}
 	}
-	updatedPCSGs := 0
-	if pcs.Status.CurrentGenerationHash != nil {
-		currentHash := *pcs.Status.CurrentGenerationHash
-		for _, pcsg := range pri.pcsgs {
-			if componentutils.IsPCSGUpdateComplete(&pcsg, currentHash) {
-				updatedPCSGs++
-			}
+	if completeStandalonePCLQs != len(componentutils.GetPodCliqueFQNsForPCSReplicaNotInPCSG(pcs, pri.replicaIndex)) {
+		return false
+	}
+	currentGenerationHash := *pcs.Status.CurrentGenerationHash
+	completePCSGs := 0
+	for i := range pri.pcsgs {
+		if componentutils.IsPCSGUpdateComplete(&pri.pcsgs[i], currentGenerationHash) {
+			completePCSGs++
 		}
 	}
-	pri.updateProgress = replicaUpdateProgress{
-		done: updatedPCLQs == len(componentutils.GetPodCliqueFQNsForPCSReplicaNotInPCSG(pcs, pri.replicaIndex)) &&
-			updatedPCSGs == len(pcs.Spec.Template.PodCliqueScalingGroupConfigs),
+	if completePCSGs != len(pcs.Spec.Template.PodCliqueScalingGroupConfigs) {
+		return false
 	}
+	if componentutils.IsCoherentStrategy(pcs) && !componentutils.IsPodGangMapAtSingleGeneration(pri.pgmEntries, currentGenerationHash) {
+		return false
+	}
+	return true
 }
 
 // getNumScheduledPods calculates total scheduled pods across PCLQs and PCSGs for a replica.
-func (pri *pcsReplicaInfo) getNumScheduledPods(pcs *grovecorev1alpha1.PodCliqueSet) int {
+func (pri *pcsReplicaInfo) getNumScheduledPods(pcs *grovecorev1beta1.PodCliqueSet) int {
 	noScheduled := 0
 	for _, pclq := range pri.pclqs {
 		noScheduled += int(pclq.Status.ScheduledReplicas)
@@ -270,27 +293,4 @@ func (pri *pcsReplicaInfo) getNumScheduledPods(pcs *grovecorev1alpha1.PodCliqueS
 		}
 	}
 	return noScheduled
-}
-
-// isPCLQUpdateComplete checks if a PodClique has completed its update to the target generation and template.
-func isPCLQUpdateComplete(pcs *grovecorev1alpha1.PodCliqueSet, pclq *grovecorev1alpha1.PodClique) bool {
-	if pcs.Status.CurrentGenerationHash == nil || pclq.Spec.MinAvailable == nil {
-		return false
-	}
-	expectedPodTemplateHash, err := componentutils.GetExpectedPCLQPodTemplateHash(pcs, pclq.ObjectMeta)
-	if err != nil || expectedPodTemplateHash == "" {
-		return false
-	}
-	return pclq.Labels[apicommon.LabelPodTemplateHash] == expectedPodTemplateHash &&
-		pclq.Status.CurrentPodTemplateHash != nil &&
-		*pclq.Status.CurrentPodTemplateHash == expectedPodTemplateHash &&
-		pclq.Status.CurrentPodCliqueSetGenerationHash != nil &&
-		*pclq.Status.CurrentPodCliqueSetGenerationHash == *pcs.Status.CurrentGenerationHash &&
-		pclq.Status.UpdatedReplicas >= *pclq.Spec.MinAvailable &&
-		pclq.Status.ReadyReplicas >= *pclq.Spec.MinAvailable
-}
-
-// isAutoUpdateInProgress checks if an update is currently in progress.
-func isAutoUpdateInProgress(pcs *grovecorev1alpha1.PodCliqueSet) bool {
-	return (pcs.Spec.UpdateStrategy == nil || pcs.Spec.UpdateStrategy.Type != grovecorev1alpha1.OnDeleteStrategy) && pcs.Status.UpdateProgress != nil && pcs.Status.UpdateProgress.UpdateEndedAt == nil
 }

@@ -19,8 +19,9 @@ import (
 	"fmt"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
-	"github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/internal/controller/common/component"
+	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/components/sync"
 	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
 	k8sutils "github.com/ai-dynamo/grove/operator/internal/utils/kubernetes"
 
@@ -36,9 +37,9 @@ import (
 )
 
 const (
-	errGetServiceAccount    v1alpha1.ErrorCode = "ERR_GET_SERVICEACCOUNT"
-	errSyncServiceAccount   v1alpha1.ErrorCode = "ERR_SYNC_SERVICEACCOUNT"
-	errDeleteServiceAccount v1alpha1.ErrorCode = "ERR_DELETE_SERVICEACCOUNT"
+	errGetServiceAccount    grovecorev1beta1.ErrorCode = "ERR_GET_SERVICEACCOUNT"
+	errSyncServiceAccount   grovecorev1beta1.ErrorCode = "ERR_SYNC_SERVICEACCOUNT"
+	errDeleteServiceAccount grovecorev1beta1.ErrorCode = "ERR_DELETE_SERVICEACCOUNT"
 )
 
 type _resource struct {
@@ -47,7 +48,7 @@ type _resource struct {
 }
 
 // New creates an instance of ServiceAccount components operator.
-func New(client client.Client, scheme *runtime.Scheme) component.Operator[v1alpha1.PodCliqueSet] {
+func New(client client.Client, scheme *runtime.Scheme) component.Operator[grovecorev1beta1.PodCliqueSet, pcssync.State, pcssync.Result] {
 	return &_resource{
 		client: client,
 		scheme: scheme,
@@ -58,9 +59,8 @@ func New(client client.Client, scheme *runtime.Scheme) component.Operator[v1alph
 func (r _resource) GetExistingResourceNames(ctx context.Context, _ logr.Logger, pcsObjMeta metav1.ObjectMeta) ([]string, error) {
 	saNames := make([]string, 0, 1)
 	objectKey := getObjectKey(pcsObjMeta)
-	objMeta := &metav1.PartialObjectMetadata{}
-	objMeta.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("ServiceAccount"))
-	if err := r.client.Get(ctx, objectKey, objMeta); err != nil {
+	sa := &corev1.ServiceAccount{}
+	if err := r.client.Get(ctx, objectKey, sa); err != nil {
 		if errors.IsNotFound(err) {
 			return saNames, nil
 		}
@@ -70,30 +70,30 @@ func (r _resource) GetExistingResourceNames(ctx context.Context, _ logr.Logger, 
 			fmt.Sprintf("Error getting ServiceAccount: %v for PodCliqueSet: %v", objectKey, k8sutils.GetObjectKeyFromObjectMeta(pcsObjMeta)),
 		)
 	}
-	if metav1.IsControlledBy(objMeta, &pcsObjMeta) {
-		saNames = append(saNames, objMeta.Name)
+	if metav1.IsControlledBy(sa, &pcsObjMeta) {
+		saNames = append(saNames, sa.Name)
 	}
 	return saNames, nil
 }
 
 // Sync synchronizes all resources that the ServiceAccount Operator manages.
-func (r _resource) Sync(ctx context.Context, logger logr.Logger, pcs *v1alpha1.PodCliqueSet) error {
+func (r _resource) Sync(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, _ *pcssync.State) (pcssync.Result, error) {
 	objectKey := getObjectKey(pcs.ObjectMeta)
 	sa := emptyServiceAccount(objectKey)
 
-	logger.Info("Running CreateOrUpdate ServiceAccount", "objectKey", objectKey)
-	opResult, err := controllerutil.CreateOrPatch(ctx, r.client, sa, func() error {
+	logger.V(1).Info("Running CreateOrUpdate ServiceAccount", "objectKey", objectKey)
+	opResult, err := k8sutils.CreateOrPatchSpec(ctx, r.client, sa, func() error {
 		return r.buildResource(pcs, sa)
 	})
 	if err != nil {
-		return groveerr.WrapError(err,
+		return pcssync.Result{}, groveerr.WrapError(err,
 			errSyncServiceAccount,
 			component.OperationSync,
 			fmt.Sprintf("Error syncing ServiceAccount: %v for PodCliqueSet: %v", objectKey, client.ObjectKeyFromObject(pcs)),
 		)
 	}
-	logger.Info("Triggered create or update of ServiceAccount", "objectKey", objectKey, "result", opResult)
-	return nil
+	logger.V(1).Info("Triggered create or update of ServiceAccount", "objectKey", objectKey, "result", opResult)
+	return pcssync.Result{}, nil
 }
 
 // Delete removes the ServiceAccount resource for the PodCliqueSet.
@@ -116,7 +116,7 @@ func (r _resource) Delete(ctx context.Context, logger logr.Logger, pcsObjMeta me
 }
 
 // buildResource configures the ServiceAccount with automount enabled.
-func (r _resource) buildResource(pcs *v1alpha1.PodCliqueSet, sa *corev1.ServiceAccount) error {
+func (r _resource) buildResource(pcs *grovecorev1beta1.PodCliqueSet, sa *corev1.ServiceAccount) error {
 	sa.Labels = getLabels(pcs.ObjectMeta)
 	if err := controllerutil.SetControllerReference(pcs, sa, r.scheme); err != nil {
 		return groveerr.WrapError(err,

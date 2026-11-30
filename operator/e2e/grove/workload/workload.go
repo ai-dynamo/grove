@@ -22,7 +22,7 @@ import (
 	"time"
 
 	"github.com/ai-dynamo/grove/operator/api/common/constants"
-	grovecorev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/e2e/grove/gvk"
 	"github.com/ai-dynamo/grove/operator/e2e/k8s/k8sclient"
 	"github.com/ai-dynamo/grove/operator/e2e/k8s/resources"
@@ -53,7 +53,12 @@ func NewWorkloadManager(k8s *k8sclient.Client, logger *log.Logger) *WorkloadMana
 
 // ScalePCS scales a PodCliqueSet to the specified replica count.
 func (wm *WorkloadManager) ScalePCS(ctx context.Context, namespace, name string, replicas int) error {
-	return wm.resources.ScaleCRD(ctx, gvk.PodCliqueSet, namespace, name, replicas)
+	return wm.resources.ScaleResource(ctx, gvk.PodCliqueSet, namespace, name, replicas)
+}
+
+// ScalePodClique scales a standalone PodClique to the specified replica count.
+func (wm *WorkloadManager) ScalePodClique(ctx context.Context, namespace, name string, replicas int) error {
+	return wm.resources.ScaleResource(ctx, gvk.PodClique, namespace, name, replicas)
 }
 
 // ScalePCSG scales a PodCliqueScalingGroup to the specified replica count.
@@ -64,7 +69,7 @@ func (wm *WorkloadManager) ScalePCSG(ctx context.Context, namespace, name string
 		return fmt.Errorf("failed to find PodCliqueScalingGroup %s: %w", name, err)
 	}
 
-	return wm.resources.ScaleCRD(ctx, gvk.PodCliqueScalingGroup, namespace, name, replicas)
+	return wm.resources.ScaleResource(ctx, gvk.PodCliqueScalingGroup, namespace, name, replicas)
 }
 
 // TriggerPCSReconcile bumps a benchmark annotation on a PodCliqueSet without touching its
@@ -72,7 +77,7 @@ func (wm *WorkloadManager) ScalePCSG(ctx context.Context, namespace, name string
 // of a no-op pass. triggerID is embedded in the annotation value so repeated calls always
 // produce a new watch event.
 func (wm *WorkloadManager) TriggerPCSReconcile(ctx context.Context, namespace, name, triggerID string) error {
-	pcs := &grovecorev1alpha1.PodCliqueSet{
+	pcs := &grovecorev1beta1.PodCliqueSet{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
 			Namespace: namespace,
@@ -87,7 +92,7 @@ func (wm *WorkloadManager) TriggerPCSReconcile(ctx context.Context, namespace, n
 
 // DeletePCS deletes a PodCliqueSet by name. NotFound errors are ignored.
 func (wm *WorkloadManager) DeletePCS(ctx context.Context, namespace, name string) error {
-	pcs := &grovecorev1alpha1.PodCliqueSet{
+	pcs := &grovecorev1beta1.PodCliqueSet{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
 			Namespace: namespace,
@@ -109,11 +114,11 @@ func (wm *WorkloadManager) DeletePCSAndWait(ctx context.Context, namespace, name
 }
 
 // WaitForPCSG polls until a PodCliqueScalingGroup exists and returns it.
-func (wm *WorkloadManager) WaitForPCSG(ctx context.Context, namespace, name string, timeout, interval time.Duration) (*grovecorev1alpha1.PodCliqueScalingGroup, error) {
+func (wm *WorkloadManager) WaitForPCSG(ctx context.Context, namespace, name string, timeout, interval time.Duration) (*grovecorev1beta1.PodCliqueScalingGroup, error) {
 	return WaitForPodCliqueScalingGroup(ctx, wm.k8s, namespace, name, timeout, interval)
 }
 
 // WaitForPodClique polls until a PodClique exists and returns it.
-func (wm *WorkloadManager) WaitForPodClique(ctx context.Context, namespace, name string, timeout, interval time.Duration) (*grovecorev1alpha1.PodClique, error) {
+func (wm *WorkloadManager) WaitForPodClique(ctx context.Context, namespace, name string, timeout, interval time.Duration) (*grovecorev1beta1.PodClique, error) {
 	return WaitForPodCliqueStandalone(ctx, wm.k8s, namespace, name, timeout, interval)
 }

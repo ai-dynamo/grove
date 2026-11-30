@@ -21,12 +21,18 @@ import (
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	apiconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
-	grovecorev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	configv1beta1 "github.com/ai-dynamo/grove/operator/api/config/v1beta1"
+	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	groveclientscheme "github.com/ai-dynamo/grove/operator/internal/client"
+	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/components/sync"
 	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
+	"github.com/ai-dynamo/grove/operator/internal/scheduler"
+	"github.com/ai-dynamo/grove/operator/internal/scheduler/kai"
 	testutils "github.com/ai-dynamo/grove/operator/test/utils"
 
+	groveschedulerv1alpha1 "github.com/ai-dynamo/grove/scheduler/api/core/v1alpha1"
 	"github.com/go-logr/logr"
+	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -42,6 +48,9 @@ const (
 	testPCSGName  = "sg"
 	testGenHash   = "hash-1"
 	podsPerPCLQ   = 2
+	// testMembershipAnnotationKey is the scheduler-membership annotation the fake backend stamps. It
+	// stands in for a real backend key such as Volcano's scheduling.k8s.io/group-name.
+	testMembershipAnnotationKey = "scheduling.test/group-name"
 )
 
 // replicaEpochs holds the epochs of a replica's PodGangMap entries, one per role. Tests give each
@@ -59,9 +68,10 @@ func TestSyncMigratesSingleReplica(t *testing.T) {
 	objs := append([]client.Object{gatedPCS(1)}, legacyReplicaObjects(0, epochs)...)
 	objs = append(objs, epochPodGangsForReplica(0, epochs)...)
 	cl := newMigratorClient(objs...)
-	operator := New(cl, groveclientscheme.Scheme)
+	operator := New(cl, groveclientscheme.Scheme, newFakeRegistry()).(*_resource)
 
-	err := operator.Sync(context.Background(), logr.Discard(), getPCS(t, cl))
+	pcs := getPCS(t, cl)
+	_, err := operator.Sync(context.Background(), logr.Discard(), pcs, &pcssync.State{ExpectedReplicaIndices: lo.Range(int(pcs.Spec.Replicas))})
 	require.NoError(t, err)
 
 	assertReplicaMigrated(t, cl, 0, epochs)
@@ -81,9 +91,10 @@ func TestSyncMigratesMultipleReplicas(t *testing.T) {
 		objs = append(objs, epochPodGangsForReplica(replicaIndex, epochs)...)
 	}
 	cl := newMigratorClient(objs...)
-	operator := New(cl, groveclientscheme.Scheme)
+	operator := New(cl, groveclientscheme.Scheme, newFakeRegistry()).(*_resource)
 
-	err := operator.Sync(context.Background(), logr.Discard(), getPCS(t, cl))
+	pcs := getPCS(t, cl)
+	_, err := operator.Sync(context.Background(), logr.Discard(), pcs, &pcssync.State{ExpectedReplicaIndices: lo.Range(int(pcs.Spec.Replicas))})
 	require.NoError(t, err)
 
 	for replicaIndex, epochs := range epochsByReplica {
@@ -92,11 +103,37 @@ func TestSyncMigratesMultipleReplicas(t *testing.T) {
 	assertGateCleared(t, cl)
 }
 
+func TestSyncMigratesSparsePCSReplicaIndices(t *testing.T) {
+	epochsByPCSReplicaIndex := map[int]replicaEpochs{
+		0: {anchor: "1000", tail: "1001"},
+		2: {anchor: "2000", tail: "2001"},
+		4: {anchor: "4000", tail: "4001"},
+	}
+	objs := []client.Object{gatedPCS(3)}
+	for pcsReplicaIndex, epochs := range epochsByPCSReplicaIndex {
+		objs = append(objs, legacyReplicaObjects(pcsReplicaIndex, epochs)...)
+		objs = append(objs, epochPodGangsForReplica(pcsReplicaIndex, epochs)...)
+	}
+	cl := newMigratorClient(objs...)
+	operator := New(cl, groveclientscheme.Scheme, newFakeRegistry()).(*_resource)
+	pcs := getPCS(t, cl)
+	state := &pcssync.State{ExpectedReplicaIndices: []int{0, 2, 4}}
+
+	_, err := operator.Sync(context.Background(), logr.Discard(), pcs, state)
+
+	require.NoError(t, err)
+	for pcsReplicaIndex, epochs := range epochsByPCSReplicaIndex {
+		assertReplicaMigrated(t, cl, pcsReplicaIndex, epochs)
+	}
+	assertGateCleared(t, cl)
+	assert.Equal(t, []int{0, 2, 4}, state.ExpectedReplicaIndices)
+}
+
 func TestSyncMigratesScaleOutReplica(t *testing.T) {
 	epochs := replicaEpochs{anchor: "1000", scaleOut: "1002"}
 	// PodGangMap with an anchor entry holding PCSG replica 0 and a ScaleOut entry holding PCSG replica 1.
 	pgm := testutils.NewPodGangMapBuilder(testPCSName, testNamespace, types.UID("uid"), 0).WithEntries(
-		testutils.NewAnchorEntry(testGenHash, epochs.anchor, 0, testPCSGName, 0),
+		testutils.NewAnchorEntry(testGenHash, epochs.anchor, testPCSGName, 0),
 		testutils.NewScaleOutEntry(testGenHash, epochs.scaleOut, testPCSGName, 1),
 	).Build()
 
@@ -117,9 +154,10 @@ func TestSyncMigratesScaleOutReplica(t *testing.T) {
 	)
 
 	cl := newMigratorClient(objs...)
-	operator := New(cl, groveclientscheme.Scheme)
+	operator := New(cl, groveclientscheme.Scheme, newFakeRegistry()).(*_resource)
 
-	err := operator.Sync(context.Background(), logr.Discard(), getPCS(t, cl))
+	pcs := getPCS(t, cl)
+	_, err := operator.Sync(context.Background(), logr.Discard(), pcs, &pcssync.State{ExpectedReplicaIndices: lo.Range(int(pcs.Spec.Replicas))})
 	require.NoError(t, err)
 
 	rnr := apicommon.ResourceNameReplica{Name: testPCSName, Replica: 0}
@@ -144,11 +182,11 @@ func TestSyncMigratesScaleOutReplica(t *testing.T) {
 func TestSyncIsNoOpWhenNotGated(t *testing.T) {
 	epochs := replicaEpochs{anchor: "1000", tail: "1001"}
 	cl := newMigratorClient(legacyReplicaObjects(0, epochs)...)
-	operator := New(cl, groveclientscheme.Scheme)
+	operator := New(cl, groveclientscheme.Scheme, newFakeRegistry()).(*_resource)
 
 	// PodCliqueSet without the migration gate condition, so Sync must not act.
 	pcs := testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, "uid").WithReplicas(1).Build()
-	err := operator.Sync(context.Background(), logr.Discard(), pcs)
+	_, err := operator.Sync(context.Background(), logr.Discard(), pcs, &pcssync.State{})
 	require.NoError(t, err)
 
 	// The standalone PodClique keeps its legacy PodGang name.
@@ -161,9 +199,10 @@ func TestSyncPreservesForeignLabelsAndSpec(t *testing.T) {
 	objs := append([]client.Object{gatedPCS(1)}, legacyReplicaObjects(0, epochs)...)
 	objs = append(objs, epochPodGangsForReplica(0, epochs)...)
 	cl := newMigratorClient(objs...)
-	operator := New(cl, groveclientscheme.Scheme)
+	operator := New(cl, groveclientscheme.Scheme, newFakeRegistry()).(*_resource)
 
-	err := operator.Sync(context.Background(), logr.Discard(), getPCS(t, cl))
+	pcs := getPCS(t, cl)
+	_, err := operator.Sync(context.Background(), logr.Discard(), pcs, &pcssync.State{ExpectedReplicaIndices: lo.Range(int(pcs.Spec.Replicas))})
 	require.NoError(t, err)
 
 	pclq := getPCLQ(t, cl, standaloneCliqueName(0))
@@ -183,10 +222,11 @@ func TestSyncHoldsGateUntilEpochPodGangsExist(t *testing.T) {
 	epochs := replicaEpochs{anchor: "1000", tail: "1001"}
 	// The legacy objects and PodGangMap are present, but the epoch PodGangs are not created yet.
 	cl := newMigratorClient(append([]client.Object{gatedPCS(1)}, legacyReplicaObjects(0, epochs)...)...)
-	operator := New(cl, groveclientscheme.Scheme)
+	operator := New(cl, groveclientscheme.Scheme, newFakeRegistry()).(*_resource)
 
-	err := operator.Sync(context.Background(), logr.Discard(), getPCS(t, cl))
-	testutils.AssertGroveError(t, &groveerr.GroveError{Code: groveerr.ErrCodeContinueReconcileAndRequeue, Operation: "Sync"}, err)
+	pcs := getPCS(t, cl)
+	_, err := operator.Sync(context.Background(), logr.Discard(), pcs, &pcssync.State{ExpectedReplicaIndices: lo.Range(int(pcs.Spec.Replicas))})
+	assert.True(t, groveerr.IsContinueReconcileAndRequeue(err))
 
 	// The relabeling still happened, but the gate is held until the epoch PodGangs exist.
 	assertReplicaMigrated(t, cl, 0, epochs)
@@ -197,21 +237,86 @@ func TestMigratePodGangLabelsMissingLabelsReturnsError(t *testing.T) {
 	// A PodClique with no labels at all is an unexpected internal state. A label-less object cannot be
 	// reached through Sync, since the replica list selector would not match it, so the guard is
 	// exercised directly.
-	r := New(newMigratorClient(), groveclientscheme.Scheme).(*_resource)
-	pclq := &grovecorev1alpha1.PodClique{ObjectMeta: metav1.ObjectMeta{Name: "no-labels", Namespace: testNamespace}}
+	r := New(newMigratorClient(), groveclientscheme.Scheme, newFakeRegistry()).(*_resource)
+	pclq := &grovecorev1beta1.PodClique{ObjectMeta: metav1.ObjectMeta{Name: "no-labels", Namespace: testNamespace}}
 
 	err := r.migratePodGangLabels(context.Background(), pclq, "target")
 	testutils.AssertGroveError(t, &groveerr.GroveError{Code: errCodeMissingLabels, Operation: "Sync"}, err)
 }
 
+// TestMigratePodRewritesStaleSchedulerMembershipAnnotation asserts migratePodLabelsAndAnnotations rewrites the
+// scheduler-membership annotation from the legacy PodGang name to the epoch-based name, drops
+// base-podgang, and leaves foreign annotations untouched.
+func TestMigratePodRewritesStaleSchedulerMembershipAnnotation(t *testing.T) {
+	pod := testutils.NewPodBuilder("p0", testNamespace).
+		WithLabels(map[string]string{
+			apicommon.LabelPodGang:     "legacy-podgang",
+			apicommon.LabelBasePodGang: "legacy-podgang",
+			apicommon.LabelPodClique:   "pclq",
+		}).
+		Build()
+	pod.Annotations = map[string]string{testMembershipAnnotationKey: "legacy-podgang", "example.com/keep": "v"}
+	cl := newMigratorClient(pod)
+	r := New(cl, groveclientscheme.Scheme, newFakeRegistry()).(*_resource)
+
+	require.NoError(t, r.migratePodLabelsAndAnnotations(context.Background(), pod, "epoch-podgang"))
+
+	got := getPod(t, cl, pod.Name)
+	assert.Equal(t, "epoch-podgang", got.Labels[apicommon.LabelPodGang])
+	assert.NotContains(t, got.Labels, apicommon.LabelBasePodGang)
+	assert.Equal(t, "epoch-podgang", got.Annotations[testMembershipAnnotationKey], "stale scheduler membership annotation must be rewritten")
+	assert.Equal(t, "v", got.Annotations["example.com/keep"], "foreign annotation must be preserved")
+}
+
+// TestMigratePodSkipsMembershipWhenBackendHasNoAnnotations asserts migratePodLabelsAndAnnotations migrates labels but adds
+// no membership annotation when the Pod's scheduler backend does not implement
+// PodGangMembershipAnnotator (for example the plain kube backend).
+func TestMigratePodSkipsMembershipWhenBackendHasNoAnnotations(t *testing.T) {
+	pod := testutils.NewPodBuilder("p0", testNamespace).
+		WithLabels(map[string]string{
+			apicommon.LabelPodGang:   "legacy-podgang",
+			apicommon.LabelPodClique: "pclq",
+		}).
+		Build()
+	cl := newMigratorClient(pod)
+	r := New(cl, groveclientscheme.Scheme, fakeRegistry{backend: fakeBackend{}}).(*_resource)
+
+	require.NoError(t, r.migratePodLabelsAndAnnotations(context.Background(), pod, "epoch-podgang"))
+
+	got := getPod(t, cl, pod.Name)
+	assert.Equal(t, "epoch-podgang", got.Labels[apicommon.LabelPodGang])
+	assert.NotContains(t, got.Annotations, testMembershipAnnotationKey, "backend without membership annotations must add none")
+}
+
+func TestMigratePodLeavesKAIMembershipToReplicaPodGroupReconciliation(t *testing.T) {
+	for _, membership := range []string{"legacy-podgang", "grove-pcs-0"} {
+		t.Run(membership, func(t *testing.T) {
+			pod := testutils.NewPodBuilder("p0", testNamespace).
+				WithLabels(map[string]string{apicommon.LabelPodGang: "legacy-podgang", apicommon.LabelBasePodGang: "legacy-podgang"}).
+				WithSchedulerName(string(configv1beta1.SchedulerNameKai)).Build()
+			pod.Annotations = map[string]string{"pod-group-name": membership}
+			pod.Labels["kai.scheduler/subgroup-name"] = "existing-leaf"
+			cl := newMigratorClient(pod)
+			backend := kai.New(cl, cl.Scheme(), nil, configv1beta1.SchedulerProfile{Name: configv1beta1.SchedulerNameKai})
+			r := New(cl, cl.Scheme(), fakeRegistry{backend: backend}).(*_resource)
+			require.NoError(t, r.migratePodLabelsAndAnnotations(context.Background(), pod, "epoch-podgang"))
+			got := getPod(t, cl, pod.Name)
+			assert.Equal(t, "epoch-podgang", got.Labels[apicommon.LabelPodGang])
+			assert.NotContains(t, got.Labels, apicommon.LabelBasePodGang)
+			assert.Equal(t, membership, got.Annotations["pod-group-name"])
+			assert.Equal(t, "existing-leaf", got.Labels["kai.scheduler/subgroup-name"])
+		})
+	}
+}
+
 func TestDeleteIsNoOp(t *testing.T) {
-	operator := New(newMigratorClient(), groveclientscheme.Scheme)
+	operator := New(newMigratorClient(), groveclientscheme.Scheme, newFakeRegistry()).(*_resource)
 	err := operator.Delete(context.Background(), logr.Discard(), metav1.ObjectMeta{Name: testPCSName, Namespace: testNamespace})
 	assert.NoError(t, err)
 }
 
 func TestGetExistingResourceNamesReturnsNil(t *testing.T) {
-	operator := New(newMigratorClient(), groveclientscheme.Scheme)
+	operator := New(newMigratorClient(), groveclientscheme.Scheme, newFakeRegistry()).(*_resource)
 	names, err := operator.GetExistingResourceNames(context.Background(), logr.Discard(), metav1.ObjectMeta{Name: testPCSName, Namespace: testNamespace})
 	require.NoError(t, err)
 	assert.Nil(t, names)
@@ -231,6 +336,7 @@ func assertReplicaMigrated(t *testing.T, cl client.Client, pcsReplicaIndex int, 
 		for _, pod := range pods {
 			assert.Equal(t, wantPodGang, pod.Labels[apicommon.LabelPodGang], "Pod %s PodGang label", pod.Name)
 			assert.NotContains(t, pod.Labels, apicommon.LabelBasePodGang, "Pod %s must not carry base-podgang", pod.Name)
+			assert.Equal(t, wantPodGang, pod.Annotations[testMembershipAnnotationKey], "Pod %s scheduler membership annotation", pod.Name)
 		}
 	}
 }
@@ -280,7 +386,7 @@ func legacyScaledPodGangName(pcsReplicaIndex int) string {
 
 // gatedPCS returns the test PodCliqueSet with the given replica count, carrying the migration gate
 // condition, the arg the migrator acts on.
-func gatedPCS(replicas int32) *grovecorev1alpha1.PodCliqueSet {
+func gatedPCS(replicas int32) *grovecorev1beta1.PodCliqueSet {
 	return testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, "uid").
 		WithReplicas(replicas).
 		WithStatusConditions(metav1.Condition{
@@ -333,9 +439,9 @@ func legacyReplicaObjects(pcsReplicaIndex int, epochs replicaEpochs) []client.Ob
 
 // replicaPGM is the PodGangMap of one replica: an anchor entry holding PCSG replicas 0 and 1, and a
 // tail entry holding PCSG replica 2.
-func replicaPGM(pcsReplicaIndex int, epochs replicaEpochs) *grovecorev1alpha1.PodGangMap {
+func replicaPGM(pcsReplicaIndex int, epochs replicaEpochs) *grovecorev1beta1.PodGangMap {
 	return testutils.NewPodGangMapBuilder(testPCSName, testNamespace, types.UID("uid"), pcsReplicaIndex).WithEntries(
-		testutils.NewAnchorEntry(testGenHash, epochs.anchor, 0, testPCSGName, 0, 1),
+		testutils.NewAnchorEntry(testGenHash, epochs.anchor, testPCSGName, 0, 1),
 		testutils.NewTailEntry(testGenHash, epochs.tail, testPCSGName, 2),
 	).Build()
 }
@@ -377,6 +483,9 @@ func podsForPCLQ(pcsReplicaIndex int, pclqName, podGangName, basePodGangName str
 			WithOwner(pclqName).
 			WithLabels(labels).
 			Build()
+		// Seed the stale scheduler-membership annotation pointing at the legacy PodGang, so a passing
+		// assertion after migration confirms the migrator rewrote it to the epoch-based name.
+		pod.Annotations = map[string]string{testMembershipAnnotationKey: podGangName}
 		pods = append(pods, pod)
 	}
 	return pods
@@ -395,20 +504,20 @@ func legacyPodGangLabels(podGangName, basePodGangName string) map[string]string 
 func newMigratorClient(objs ...client.Object) client.Client {
 	return testutils.NewTestClientBuilder().
 		WithObjects(objs...).
-		WithStatusSubresource(&grovecorev1alpha1.PodCliqueSet{}).
+		WithStatusSubresource(&grovecorev1beta1.PodCliqueSet{}).
 		Build()
 }
 
-func getPCLQ(t *testing.T, cl client.Client, name string) *grovecorev1alpha1.PodClique {
+func getPCLQ(t *testing.T, cl client.Client, name string) *grovecorev1beta1.PodClique {
 	t.Helper()
-	pclq := &grovecorev1alpha1.PodClique{}
+	pclq := &grovecorev1beta1.PodClique{}
 	require.NoError(t, cl.Get(context.Background(), client.ObjectKey{Namespace: testNamespace, Name: name}, pclq))
 	return pclq
 }
 
-func getPCS(t *testing.T, cl client.Client) *grovecorev1alpha1.PodCliqueSet {
+func getPCS(t *testing.T, cl client.Client) *grovecorev1beta1.PodCliqueSet {
 	t.Helper()
-	pcs := &grovecorev1alpha1.PodCliqueSet{}
+	pcs := &grovecorev1beta1.PodCliqueSet{}
 	require.NoError(t, cl.Get(context.Background(), client.ObjectKey{Namespace: testNamespace, Name: testPCSName}, pcs))
 	return pcs
 }
@@ -420,4 +529,63 @@ func listPodsOfPCLQ(t *testing.T, cl client.Client, pclqName string) []corev1.Po
 		client.InNamespace(testNamespace),
 		client.MatchingLabels(map[string]string{apicommon.LabelPodClique: pclqName})))
 	return podList.Items
+}
+
+func getPod(t *testing.T, cl client.Client, name string) *corev1.Pod {
+	t.Helper()
+	pod := &corev1.Pod{}
+	require.NoError(t, cl.Get(context.Background(), client.ObjectKey{Namespace: testNamespace, Name: name}, pod))
+	return pod
+}
+
+// newFakeRegistry returns a scheduler.Registry whose only backend implements
+// PodGangMembershipAnnotator, so migratePodLabelsAndAnnotations resolves it for every Pod regardless of
+// spec.schedulerName.
+func newFakeRegistry() scheduler.Registry {
+	return fakeRegistry{backend: fakeAnnotatingBackend{}}
+}
+
+// fakeRegistry is a scheduler.Registry that always resolves to a single backend.
+type fakeRegistry struct {
+	backend scheduler.Backend
+}
+
+func (f fakeRegistry) Get(_ string) scheduler.Backend { return f.backend }
+
+func (f fakeRegistry) GetDefault() scheduler.Backend { return f.backend }
+
+func (f fakeRegistry) GetOrDefault(_ string) scheduler.Backend { return f.backend }
+
+func (f fakeRegistry) All() map[string]scheduler.Backend {
+	return map[string]scheduler.Backend{f.backend.Name(): f.backend}
+}
+
+func (f fakeRegistry) AllTopologyAware() map[string]scheduler.TopologyAwareBackend {
+	return nil
+}
+
+// fakeBackend is a no-op scheduler.Backend that carries no PodGang membership annotations, standing in
+// for a backend such as the plain kube backend.
+type fakeBackend struct{}
+
+func (fakeBackend) Name() string { return "fake" }
+
+func (fakeBackend) Init(_ client.Client) error { return nil }
+
+func (fakeBackend) SyncPodGang(_ context.Context, _ *groveschedulerv1alpha1.PodGang) error {
+	return nil
+}
+
+func (fakeBackend) PreparePod(_ *corev1.Pod) error { return nil }
+
+func (fakeBackend) ValidatePodCliqueSet(_ context.Context, _ *grovecorev1beta1.PodCliqueSet, _ ...scheduler.ValidateOption) error {
+	return nil
+}
+
+// fakeAnnotatingBackend is a fakeBackend that also reports a scheduler-membership annotation, standing
+// in for a backend such as Volcano or KAI.
+type fakeAnnotatingBackend struct{ fakeBackend }
+
+func (fakeAnnotatingBackend) PodGangMembershipAnnotations(newPodGangName string) map[string]string {
+	return map[string]string{testMembershipAnnotationKey: newPodGangName}
 }

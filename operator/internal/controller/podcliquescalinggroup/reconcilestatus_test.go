@@ -23,15 +23,16 @@ import (
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	"github.com/ai-dynamo/grove/operator/api/common/constants"
-	grovecorev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	internalconstants "github.com/ai-dynamo/grove/operator/internal/constants"
-	componentutils "github.com/ai-dynamo/grove/operator/internal/controller/common/component/utils"
+	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
 	testutils "github.com/ai-dynamo/grove/operator/test/utils"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/uuid"
@@ -44,7 +45,7 @@ func TestComputeReplicaStatus(t *testing.T) {
 	tests := []struct {
 		name              string
 		expectedSize      int
-		cliques           []grovecorev1alpha1.PodClique
+		cliques           []grovecorev1beta1.PodClique
 		minAvailable      int32
 		pcsGenerationHash *string
 		wantScheduled     bool
@@ -54,7 +55,7 @@ func TestComputeReplicaStatus(t *testing.T) {
 		{
 			name:          "healthy vs failed states",
 			expectedSize:  2,
-			cliques:       []grovecorev1alpha1.PodClique{buildHealthyClique("frontend"), buildFailedClique("backend")},
+			cliques:       []grovecorev1beta1.PodClique{buildHealthyClique("frontend"), buildFailedClique("backend")},
 			minAvailable:  1,
 			wantScheduled: false,
 			wantAvailable: false,
@@ -63,7 +64,7 @@ func TestComputeReplicaStatus(t *testing.T) {
 		{
 			name:          "incomplete replica counting",
 			expectedSize:  3,
-			cliques:       []grovecorev1alpha1.PodClique{buildHealthyClique("frontend")},
+			cliques:       []grovecorev1beta1.PodClique{buildHealthyClique("frontend")},
 			minAvailable:  1,
 			wantScheduled: false,
 			wantAvailable: false,
@@ -72,7 +73,7 @@ func TestComputeReplicaStatus(t *testing.T) {
 		{
 			name:          "scheduled but unavailable",
 			expectedSize:  2,
-			cliques:       []grovecorev1alpha1.PodClique{buildHealthyClique("frontend"), buildScheduledClique("backend")},
+			cliques:       []grovecorev1beta1.PodClique{buildHealthyClique("frontend"), buildScheduledClique("backend")},
 			minAvailable:  1,
 			wantScheduled: true,
 			wantAvailable: false,
@@ -81,7 +82,7 @@ func TestComputeReplicaStatus(t *testing.T) {
 		{
 			name:          "terminating clique filtering",
 			expectedSize:  2,
-			cliques:       []grovecorev1alpha1.PodClique{buildHealthyClique("frontend"), buildHealthyClique("backend"), buildTerminatingClique("old"), buildTerminatingClique("terminated")},
+			cliques:       []grovecorev1beta1.PodClique{buildHealthyClique("frontend"), buildHealthyClique("backend"), buildTerminatingClique("old"), buildTerminatingClique("terminated")},
 			minAvailable:  1,
 			wantScheduled: true,
 			wantAvailable: true,
@@ -89,7 +90,7 @@ func TestComputeReplicaStatus(t *testing.T) {
 		{
 			name:          "available",
 			expectedSize:  2,
-			cliques:       []grovecorev1alpha1.PodClique{buildHealthyClique("frontend"), buildHealthyClique("backend")},
+			cliques:       []grovecorev1beta1.PodClique{buildHealthyClique("frontend"), buildHealthyClique("backend")},
 			minAvailable:  2,
 			wantScheduled: true,
 			wantAvailable: true,
@@ -99,40 +100,13 @@ func TestComputeReplicaStatus(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			scheduled, available, updated := computeReplicaStatus(logr.Discard(), tt.pcsGenerationHash, nil, "0", tt.expectedSize, tt.cliques)
+			scheduled, available, updated := computeReplicaStatus(logr.Discard(), tt.pcsGenerationHash, nil, 0, tt.expectedSize, tt.cliques)
 
 			assert.Equal(t, tt.wantScheduled, scheduled, "scheduled mismatch")
 			assert.Equal(t, tt.wantAvailable, available, "available mismatch")
 			assert.Equal(t, tt.wantUpdated, updated, "updated mismatch")
 		})
 	}
-}
-
-// healthyPCSGReplica returns a complete PCSG replica entry (one non-terminating, non-breached
-// PCLQ). The tests using this set Spec.CliqueNames to a single name so the replica counts as
-// complete; computeNotInBreachReplicas only counts a replica as not-in-breach when all expected
-// PodCliques exist and none has MinAvailableBreached=True.
-func healthyPCSGReplica() []grovecorev1alpha1.PodClique {
-	return []grovecorev1alpha1.PodClique{{}}
-}
-
-// breachedPCSGReplica returns a complete PCSG replica entry with one breached PCLQ.
-func breachedPCSGReplica() []grovecorev1alpha1.PodClique {
-	return []grovecorev1alpha1.PodClique{{
-		Status: grovecorev1alpha1.PodCliqueStatus{
-			Conditions: []metav1.Condition{{
-				Type:   constants.ConditionTypeMinAvailableBreached,
-				Status: metav1.ConditionTrue,
-			}},
-		},
-	}}
-}
-
-// incompletePCSGReplica returns a replica entry that is missing PodCliques relative to
-// Spec.CliqueNames (an empty PCLQ list). It has no breached PCLQ but must NOT be counted as
-// not-in-breach, because a partially-created replica is not a valid healthy replica.
-func incompletePCSGReplica() []grovecorev1alpha1.PodClique {
-	return []grovecorev1alpha1.PodClique{}
 }
 
 // TestComputeMinAvailableBreachedCondition exercises the PCSG-level breach formula:
@@ -146,17 +120,17 @@ func TestComputeMinAvailableBreachedCondition(t *testing.T) {
 		name         string
 		replicas     int32
 		minAvailable *int32
-		pclqsMap     map[string][]grovecorev1alpha1.PodClique
+		pclqsMap     map[int][]grovecorev1beta1.PodClique
 		wantStatus   metav1.ConditionStatus
 		wantReason   string
 	}{
 		{
 			name:     "all replicas healthy, none breached",
 			replicas: 3,
-			pclqsMap: map[string][]grovecorev1alpha1.PodClique{
-				"0": healthyPCSGReplica(),
-				"1": healthyPCSGReplica(),
-				"2": healthyPCSGReplica(),
+			pclqsMap: map[int][]grovecorev1beta1.PodClique{
+				0: healthyPCSGReplica(),
+				1: healthyPCSGReplica(),
+				2: healthyPCSGReplica(),
 			},
 			wantStatus: metav1.ConditionFalse,
 			wantReason: "SufficientAvailablePodCliqueScalingGroupReplicas",
@@ -165,12 +139,12 @@ func TestComputeMinAvailableBreachedCondition(t *testing.T) {
 			name:         "1 of 5 replicas breached, MinAvailable=2 — not in breach",
 			replicas:     5,
 			minAvailable: ptr.To(int32(2)),
-			pclqsMap: map[string][]grovecorev1alpha1.PodClique{
-				"0": breachedPCSGReplica(),
-				"1": healthyPCSGReplica(),
-				"2": healthyPCSGReplica(),
-				"3": healthyPCSGReplica(),
-				"4": healthyPCSGReplica(),
+			pclqsMap: map[int][]grovecorev1beta1.PodClique{
+				0: breachedPCSGReplica(),
+				1: healthyPCSGReplica(),
+				2: healthyPCSGReplica(),
+				3: healthyPCSGReplica(),
+				4: healthyPCSGReplica(),
 			},
 			wantStatus: metav1.ConditionFalse,
 			wantReason: "SufficientAvailablePodCliqueScalingGroupReplicas",
@@ -184,9 +158,9 @@ func TestComputeMinAvailableBreachedCondition(t *testing.T) {
 			name:         "1 of 2 replicas breached, MinAvailable=1 — not in breach (PCSG-scoped restart only)",
 			replicas:     2,
 			minAvailable: ptr.To(int32(1)),
-			pclqsMap: map[string][]grovecorev1alpha1.PodClique{
-				"0": breachedPCSGReplica(),
-				"1": healthyPCSGReplica(),
+			pclqsMap: map[int][]grovecorev1beta1.PodClique{
+				0: breachedPCSGReplica(),
+				1: healthyPCSGReplica(),
 			},
 			wantStatus: metav1.ConditionFalse,
 			wantReason: "SufficientAvailablePodCliqueScalingGroupReplicas",
@@ -197,9 +171,9 @@ func TestComputeMinAvailableBreachedCondition(t *testing.T) {
 			name:         "both replicas breached, MinAvailable=1 — in breach (escalates to PCS-level)",
 			replicas:     2,
 			minAvailable: ptr.To(int32(1)),
-			pclqsMap: map[string][]grovecorev1alpha1.PodClique{
-				"0": breachedPCSGReplica(),
-				"1": breachedPCSGReplica(),
+			pclqsMap: map[int][]grovecorev1beta1.PodClique{
+				0: breachedPCSGReplica(),
+				1: breachedPCSGReplica(),
 			},
 			wantStatus: metav1.ConditionTrue,
 			wantReason: "InsufficientAvailablePodCliqueScalingGroupReplicas",
@@ -208,10 +182,10 @@ func TestComputeMinAvailableBreachedCondition(t *testing.T) {
 			name:         "2 of 3 replicas breached, MinAvailable=2 — in breach",
 			replicas:     3,
 			minAvailable: ptr.To(int32(2)),
-			pclqsMap: map[string][]grovecorev1alpha1.PodClique{
-				"0": breachedPCSGReplica(),
-				"1": breachedPCSGReplica(),
-				"2": healthyPCSGReplica(),
+			pclqsMap: map[int][]grovecorev1beta1.PodClique{
+				0: breachedPCSGReplica(),
+				1: breachedPCSGReplica(),
+				2: healthyPCSGReplica(),
 			},
 			wantStatus: metav1.ConditionTrue,
 			wantReason: "InsufficientAvailablePodCliqueScalingGroupReplicas",
@@ -222,7 +196,7 @@ func TestComputeMinAvailableBreachedCondition(t *testing.T) {
 			name:         "no replicas exist yet — in breach (startup)",
 			replicas:     3,
 			minAvailable: ptr.To(int32(2)),
-			pclqsMap:     map[string][]grovecorev1alpha1.PodClique{},
+			pclqsMap:     map[int][]grovecorev1beta1.PodClique{},
 			wantStatus:   metav1.ConditionTrue,
 			wantReason:   "InsufficientAvailablePodCliqueScalingGroupReplicas",
 		},
@@ -234,9 +208,9 @@ func TestComputeMinAvailableBreachedCondition(t *testing.T) {
 			name:         "one replica incomplete, one breached, MinAvailable=1 — in breach",
 			replicas:     2,
 			minAvailable: ptr.To(int32(1)),
-			pclqsMap: map[string][]grovecorev1alpha1.PodClique{
-				"0": incompletePCSGReplica(),
-				"1": breachedPCSGReplica(),
+			pclqsMap: map[int][]grovecorev1beta1.PodClique{
+				0: incompletePCSGReplica(),
+				1: breachedPCSGReplica(),
 			},
 			wantStatus: metav1.ConditionTrue,
 			wantReason: "InsufficientAvailablePodCliqueScalingGroupReplicas",
@@ -247,9 +221,9 @@ func TestComputeMinAvailableBreachedCondition(t *testing.T) {
 			name:         "one replica incomplete, one healthy, MinAvailable=1 — not in breach",
 			replicas:     2,
 			minAvailable: ptr.To(int32(1)),
-			pclqsMap: map[string][]grovecorev1alpha1.PodClique{
-				"0": incompletePCSGReplica(),
-				"1": healthyPCSGReplica(),
+			pclqsMap: map[int][]grovecorev1beta1.PodClique{
+				0: incompletePCSGReplica(),
+				1: healthyPCSGReplica(),
 			},
 			wantStatus: metav1.ConditionFalse,
 			wantReason: "SufficientAvailablePodCliqueScalingGroupReplicas",
@@ -262,8 +236,8 @@ func TestComputeMinAvailableBreachedCondition(t *testing.T) {
 			if minAvailable == nil {
 				minAvailable = &tt.replicas
 			}
-			pcsg := &grovecorev1alpha1.PodCliqueScalingGroup{
-				Spec: grovecorev1alpha1.PodCliqueScalingGroupSpec{
+			pcsg := &grovecorev1beta1.PodCliqueScalingGroup{
+				Spec: grovecorev1beta1.PodCliqueScalingGroupSpec{
 					Replicas:     tt.replicas,
 					MinAvailable: minAvailable,
 					// Each fixture replica carries exactly one PodClique, so a single clique name
@@ -303,8 +277,8 @@ func TestEmitAllScheduledReplicasLostIfNeeded(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			recorder := record.NewFakeRecorder(2)
 			r := &Reconciler{eventRecorder: recorder}
-			pcsg := &grovecorev1alpha1.PodCliqueScalingGroup{
-				Status: grovecorev1alpha1.PodCliqueScalingGroupStatus{ScheduledReplicas: tt.nowScheduled},
+			pcsg := &grovecorev1beta1.PodCliqueScalingGroup{
+				Status: grovecorev1beta1.PodCliqueScalingGroupStatus{ScheduledReplicas: tt.nowScheduled},
 			}
 
 			r.emitAllScheduledReplicasLostIfNeeded(pcsg, tt.originalScheduled)
@@ -336,8 +310,8 @@ func TestComputeMinAvailableBreachedConditionUpdateInProgress(t *testing.T) {
 		name           string
 		replicas       int32
 		minAvailable   *int32
-		updateProgress *grovecorev1alpha1.PodCliqueScalingGroupUpdateProgress
-		pclqsMap       map[string][]grovecorev1alpha1.PodClique
+		updateProgress *grovecorev1beta1.PodCliqueScalingGroupUpdateProgress
+		pclqsMap       map[int][]grovecorev1beta1.PodClique
 		wantStatus     metav1.ConditionStatus
 		wantReason     string
 	}{
@@ -345,14 +319,14 @@ func TestComputeMinAvailableBreachedConditionUpdateInProgress(t *testing.T) {
 			name:         "update in progress overrides every-replica-breached",
 			replicas:     2,
 			minAvailable: ptr.To(int32(1)),
-			updateProgress: &grovecorev1alpha1.PodCliqueScalingGroupUpdateProgress{
+			updateProgress: &grovecorev1beta1.PodCliqueScalingGroupUpdateProgress{
 				UpdateStartedAt:            pastTransition,
 				UpdateEndedAt:              nil, // active update
 				PodCliqueSetGenerationHash: "gen-hash-1",
 			},
-			pclqsMap: map[string][]grovecorev1alpha1.PodClique{
-				"0": breachedPCSGReplica(),
-				"1": breachedPCSGReplica(),
+			pclqsMap: map[int][]grovecorev1beta1.PodClique{
+				0: breachedPCSGReplica(),
+				1: breachedPCSGReplica(),
 			},
 			wantStatus: metav1.ConditionUnknown,
 			wantReason: constants.ConditionReasonUpdateInProgress,
@@ -361,12 +335,12 @@ func TestComputeMinAvailableBreachedConditionUpdateInProgress(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			pcsg := &grovecorev1alpha1.PodCliqueScalingGroup{
-				Spec: grovecorev1alpha1.PodCliqueScalingGroupSpec{
+			pcsg := &grovecorev1beta1.PodCliqueScalingGroup{
+				Spec: grovecorev1beta1.PodCliqueScalingGroupSpec{
 					Replicas:     tt.replicas,
 					MinAvailable: tt.minAvailable,
 				},
-				Status: grovecorev1alpha1.PodCliqueScalingGroupStatus{
+				Status: grovecorev1beta1.PodCliqueScalingGroupStatus{
 					UpdateProgress: tt.updateProgress,
 				},
 			}
@@ -427,7 +401,7 @@ func TestReconcileStatus(t *testing.T) {
 
 	tests := []struct {
 		name          string
-		setup         func() (*grovecorev1alpha1.PodCliqueScalingGroup, *grovecorev1alpha1.PodCliqueSet, []client.Object)
+		setup         func() (*grovecorev1beta1.PodCliqueScalingGroup, *grovecorev1beta1.PodCliqueSet, []client.Object)
 		wantScheduled int32
 		wantAvailable int32
 		wantUpdated   int32
@@ -435,7 +409,7 @@ func TestReconcileStatus(t *testing.T) {
 	}{
 		{
 			name: "happy path",
-			setup: func() (*grovecorev1alpha1.PodCliqueScalingGroup, *grovecorev1alpha1.PodCliqueSet, []client.Object) {
+			setup: func() (*grovecorev1beta1.PodCliqueScalingGroup, *grovecorev1beta1.PodCliqueSet, []client.Object) {
 				pcsg := testutils.NewPodCliqueScalingGroupBuilder("test-pcsg", "test-ns", "test-pcs", 0).
 					WithReplicas(2).
 					WithCliqueNames([]string{"frontend", "backend"}).
@@ -471,7 +445,7 @@ func TestReconcileStatus(t *testing.T) {
 		},
 		{
 			name: "mixed replica states",
-			setup: func() (*grovecorev1alpha1.PodCliqueScalingGroup, *grovecorev1alpha1.PodCliqueSet, []client.Object) {
+			setup: func() (*grovecorev1beta1.PodCliqueScalingGroup, *grovecorev1beta1.PodCliqueSet, []client.Object) {
 				pcsg := testutils.NewPodCliqueScalingGroupBuilder("test-pcsg", "test-ns", "test-pcs", 0).
 					WithReplicas(3).
 					WithCliqueNames([]string{"worker"}).
@@ -504,7 +478,7 @@ func TestReconcileStatus(t *testing.T) {
 		},
 		{
 			name: "with terminating cliques",
-			setup: func() (*grovecorev1alpha1.PodCliqueScalingGroup, *grovecorev1alpha1.PodCliqueSet, []client.Object) {
+			setup: func() (*grovecorev1beta1.PodCliqueScalingGroup, *grovecorev1beta1.PodCliqueSet, []client.Object) {
 				pcsg := testutils.NewPodCliqueScalingGroupBuilder("test-pcsg", "test-ns", "test-pcs", 0).
 					WithReplicas(2).
 					WithCliqueNames([]string{"frontend", "backend"}).
@@ -568,7 +542,7 @@ func TestReconcileStatus_EdgeCases(t *testing.T) {
 	ctx := context.Background()
 	tests := []struct {
 		name string
-		pcsg *grovecorev1alpha1.PodCliqueScalingGroup
+		pcsg *grovecorev1beta1.PodCliqueScalingGroup
 	}{
 		{
 			name: "zero replicas",
@@ -598,27 +572,6 @@ func TestReconcileStatus_EdgeCases(t *testing.T) {
 	}
 }
 
-// Test helpers
-func buildHealthyClique(name string) grovecorev1alpha1.PodClique {
-	return *testutils.NewPodCliqueBuilder("test-pcs", uuid.NewUUID(), name, "test-ns", 0).
-		WithOptions(testutils.WithPCLQScheduledAndAvailable()).Build()
-}
-
-func buildScheduledClique(name string) grovecorev1alpha1.PodClique {
-	return *testutils.NewPodCliqueBuilder("test-pcs", uuid.NewUUID(), name, "test-ns", 0).
-		WithOptions(testutils.WithPCLQScheduledButBreached()).Build()
-}
-
-func buildFailedClique(name string) grovecorev1alpha1.PodClique {
-	return *testutils.NewPodCliqueBuilder("test-pcs", uuid.NewUUID(), name, "test-ns", 0).
-		WithOptions(testutils.WithPCLQNotScheduled()).Build()
-}
-
-func buildTerminatingClique(name string) grovecorev1alpha1.PodClique {
-	return *testutils.NewPodCliqueBuilder("test-pcs", uuid.NewUUID(), name, "test-ns", 0).
-		WithOptions(testutils.WithPCLQTerminating()).Build()
-}
-
 // TestPCSGMutateReplicasWritesUpdateProgressCounts asserts that mutateReplicas only writes the
 // new bounded count fields when UpdateProgress is non-nil. The counts are derived from the
 // child PCLQs already loaded into pclqsPerPCSGReplica (no extra API calls).
@@ -630,29 +583,29 @@ func TestPCSGMutateReplicasWritesUpdateProgressCounts(t *testing.T) {
 		WithScalingGroup("compute", []string{"frontend", "backend"}).
 		Build()
 
-	matchingPCLQ := func(t *testing.T, pcsg *grovecorev1alpha1.PodCliqueScalingGroup, replicaIndex int, cliqueName string) grovecorev1alpha1.PodClique {
+	matchingPCLQ := func(t *testing.T, pcsg *grovecorev1beta1.PodCliqueScalingGroup, replicaIndex int, cliqueName string) grovecorev1beta1.PodClique {
 		name := pcsgChildName(pcsg.Name, replicaIndex, cliqueName)
 		pclq := testutils.NewPCSGPodCliqueBuilder(name, "test-ns", "test-pcs", pcsg.Name, 0, replicaIndex).Build()
 		return *markPCSGPCLQConverged(t, pcs, pcsg, pclq, pcsHash)
 	}
-	staleHashPCLQ := func(t *testing.T, pcsg *grovecorev1alpha1.PodCliqueScalingGroup, replicaIndex int, cliqueName string) grovecorev1alpha1.PodClique {
+	staleHashPCLQ := func(t *testing.T, pcsg *grovecorev1beta1.PodCliqueScalingGroup, replicaIndex int, cliqueName string) grovecorev1beta1.PodClique {
 		name := pcsgChildName(pcsg.Name, replicaIndex, cliqueName)
 		pclq := testutils.NewPCSGPodCliqueBuilder(name, "test-ns", "test-pcs", pcsg.Name, 0, replicaIndex).Build()
 		return *markPCSGPCLQConverged(t, pcs, pcsg, pclq, otherHash)
 	}
-	terminatingMatchingPCLQ := func(t *testing.T, pcsg *grovecorev1alpha1.PodCliqueScalingGroup, replicaIndex int, cliqueName string) grovecorev1alpha1.PodClique {
+	terminatingMatchingPCLQ := func(t *testing.T, pcsg *grovecorev1beta1.PodCliqueScalingGroup, replicaIndex int, cliqueName string) grovecorev1beta1.PodClique {
 		name := pcsgChildName(pcsg.Name, replicaIndex, cliqueName)
 		pclq := testutils.NewPCSGPodCliqueBuilder(name, "test-ns", "test-pcs", pcsg.Name, 0, replicaIndex).
 			WithOptions(testutils.WithPCLQTerminating()).Build()
 		return *markPCSGPCLQConverged(t, pcs, pcsg, pclq, pcsHash)
 	}
 
-	build := func(replicas int32, withProgress bool) *grovecorev1alpha1.PodCliqueScalingGroup {
+	build := func(replicas int32, withProgress bool) *grovecorev1beta1.PodCliqueScalingGroup {
 		pcsg := testutils.NewPodCliqueScalingGroupBuilder("test-pcsg", "test-ns", "test-pcs", 0).
 			WithReplicas(replicas).
 			WithCliqueNames([]string{"frontend", "backend"}).Build()
 		if withProgress {
-			pcsg.Status.UpdateProgress = &grovecorev1alpha1.PodCliqueScalingGroupUpdateProgress{
+			pcsg.Status.UpdateProgress = &grovecorev1beta1.PodCliqueScalingGroupUpdateProgress{
 				UpdateStartedAt:            metav1.Now(),
 				PodCliqueSetGenerationHash: pcsHash,
 			}
@@ -662,8 +615,8 @@ func TestPCSGMutateReplicasWritesUpdateProgressCounts(t *testing.T) {
 
 	tests := []struct {
 		name             string
-		pcsg             *grovecorev1alpha1.PodCliqueScalingGroup
-		pclqsPerReplica  func(*testing.T, *grovecorev1alpha1.PodCliqueScalingGroup) map[string][]grovecorev1alpha1.PodClique
+		pcsg             *grovecorev1beta1.PodCliqueScalingGroup
+		pclqsPerReplica  func(*testing.T, *grovecorev1beta1.PodCliqueScalingGroup) map[int][]grovecorev1beta1.PodClique
 		wantWritten      bool
 		wantUpdatedCount int32
 		wantTotalCount   int32
@@ -671,18 +624,18 @@ func TestPCSGMutateReplicasWritesUpdateProgressCounts(t *testing.T) {
 		{
 			name: "UpdateProgress nil - counts not written, no panic",
 			pcsg: build(2, false),
-			pclqsPerReplica: func(t *testing.T, pcsg *grovecorev1alpha1.PodCliqueScalingGroup) map[string][]grovecorev1alpha1.PodClique {
-				return map[string][]grovecorev1alpha1.PodClique{"0": {matchingPCLQ(t, pcsg, 0, "frontend"), matchingPCLQ(t, pcsg, 0, "backend")}}
+			pclqsPerReplica: func(t *testing.T, pcsg *grovecorev1beta1.PodCliqueScalingGroup) map[int][]grovecorev1beta1.PodClique {
+				return map[int][]grovecorev1beta1.PodClique{0: {matchingPCLQ(t, pcsg, 0, "frontend"), matchingPCLQ(t, pcsg, 0, "backend")}}
 			},
 			wantWritten: false,
 		},
 		{
 			name: "UpdateProgress set, all PCLQs at current hash -> updated == total",
 			pcsg: build(2, true),
-			pclqsPerReplica: func(t *testing.T, pcsg *grovecorev1alpha1.PodCliqueScalingGroup) map[string][]grovecorev1alpha1.PodClique {
-				return map[string][]grovecorev1alpha1.PodClique{
-					"0": {matchingPCLQ(t, pcsg, 0, "frontend"), matchingPCLQ(t, pcsg, 0, "backend")},
-					"1": {matchingPCLQ(t, pcsg, 1, "frontend"), matchingPCLQ(t, pcsg, 1, "backend")},
+			pclqsPerReplica: func(t *testing.T, pcsg *grovecorev1beta1.PodCliqueScalingGroup) map[int][]grovecorev1beta1.PodClique {
+				return map[int][]grovecorev1beta1.PodClique{
+					0: {matchingPCLQ(t, pcsg, 0, "frontend"), matchingPCLQ(t, pcsg, 0, "backend")},
+					1: {matchingPCLQ(t, pcsg, 1, "frontend"), matchingPCLQ(t, pcsg, 1, "backend")},
 				}
 			},
 			wantWritten:      true,
@@ -692,10 +645,10 @@ func TestPCSGMutateReplicasWritesUpdateProgressCounts(t *testing.T) {
 		{
 			name: "UpdateProgress set, mixed hashes -> partial updated count",
 			pcsg: build(2, true),
-			pclqsPerReplica: func(t *testing.T, pcsg *grovecorev1alpha1.PodCliqueScalingGroup) map[string][]grovecorev1alpha1.PodClique {
-				return map[string][]grovecorev1alpha1.PodClique{
-					"0": {matchingPCLQ(t, pcsg, 0, "frontend"), staleHashPCLQ(t, pcsg, 0, "backend")},
-					"1": {matchingPCLQ(t, pcsg, 1, "frontend"), matchingPCLQ(t, pcsg, 1, "backend")},
+			pclqsPerReplica: func(t *testing.T, pcsg *grovecorev1beta1.PodCliqueScalingGroup) map[int][]grovecorev1beta1.PodClique {
+				return map[int][]grovecorev1beta1.PodClique{
+					0: {matchingPCLQ(t, pcsg, 0, "frontend"), staleHashPCLQ(t, pcsg, 0, "backend")},
+					1: {matchingPCLQ(t, pcsg, 1, "frontend"), matchingPCLQ(t, pcsg, 1, "backend")},
 				}
 			},
 			wantWritten:      true,
@@ -705,10 +658,10 @@ func TestPCSGMutateReplicasWritesUpdateProgressCounts(t *testing.T) {
 		{
 			name: "UpdateProgress set, terminating matching PCLQ excluded from updated count",
 			pcsg: build(2, true),
-			pclqsPerReplica: func(t *testing.T, pcsg *grovecorev1alpha1.PodCliqueScalingGroup) map[string][]grovecorev1alpha1.PodClique {
-				return map[string][]grovecorev1alpha1.PodClique{
-					"0": {matchingPCLQ(t, pcsg, 0, "frontend"), terminatingMatchingPCLQ(t, pcsg, 0, "backend")},
-					"1": {matchingPCLQ(t, pcsg, 1, "frontend"), matchingPCLQ(t, pcsg, 1, "backend")},
+			pclqsPerReplica: func(t *testing.T, pcsg *grovecorev1beta1.PodCliqueScalingGroup) map[int][]grovecorev1beta1.PodClique {
+				return map[int][]grovecorev1beta1.PodClique{
+					0: {matchingPCLQ(t, pcsg, 0, "frontend"), terminatingMatchingPCLQ(t, pcsg, 0, "backend")},
+					1: {matchingPCLQ(t, pcsg, 1, "frontend"), matchingPCLQ(t, pcsg, 1, "backend")},
 				}
 			},
 			wantWritten:      true,
@@ -718,8 +671,8 @@ func TestPCSGMutateReplicasWritesUpdateProgressCounts(t *testing.T) {
 		{
 			name: "UpdateProgress set, zero replicas -> counts are 0/0",
 			pcsg: build(0, true),
-			pclqsPerReplica: func(_ *testing.T, _ *grovecorev1alpha1.PodCliqueScalingGroup) map[string][]grovecorev1alpha1.PodClique {
-				return map[string][]grovecorev1alpha1.PodClique{}
+			pclqsPerReplica: func(_ *testing.T, _ *grovecorev1beta1.PodCliqueScalingGroup) map[int][]grovecorev1beta1.PodClique {
+				return map[int][]grovecorev1beta1.PodClique{}
 			},
 			wantWritten:      true,
 			wantUpdatedCount: 0,
@@ -753,7 +706,7 @@ func TestCountPCSGReplicaUpdatedPCLQs(t *testing.T) {
 		WithReplicas(1).
 		WithCliqueNames([]string{"frontend"}).Build()
 	expectedHashes := componentutils.GetPCLQTemplateHashes(pcs, pcsg)
-	mk := func(currHash *string, terminating bool) grovecorev1alpha1.PodClique {
+	mk := func(currHash *string, terminating bool) grovecorev1beta1.PodClique {
 		p := testutils.NewPCSGPodCliqueBuilder("test-pcsg-0-frontend", "test-ns", "test-pcs", "test-pcsg", 0, 0).Build()
 		if currHash != nil {
 			p = markPCSGPCLQConverged(t, pcs, pcsg, p, *currHash)
@@ -769,14 +722,14 @@ func TestCountPCSGReplicaUpdatedPCLQs(t *testing.T) {
 	tests := []struct {
 		name string
 		hash *string
-		in   []grovecorev1alpha1.PodClique
+		in   []grovecorev1beta1.PodClique
 		want int32
 	}{
-		{"nil parent hash → 0", nil, []grovecorev1alpha1.PodClique{mk(&hash, false)}, 0},
+		{"nil parent hash → 0", nil, []grovecorev1beta1.PodClique{mk(&hash, false)}, 0},
 		{"empty input → 0", &hash, nil, 0},
-		{"all matching", &hash, []grovecorev1alpha1.PodClique{mk(&hash, false), mk(&hash, false)}, 2},
-		{"mixed", &hash, []grovecorev1alpha1.PodClique{mk(&hash, false), mk(&otherHash, false), mk(nil, false)}, 1},
-		{"terminating matching excluded", &hash, []grovecorev1alpha1.PodClique{mk(&hash, false), mk(&hash, true)}, 1},
+		{"all matching", &hash, []grovecorev1beta1.PodClique{mk(&hash, false), mk(&hash, false)}, 2},
+		{"mixed", &hash, []grovecorev1beta1.PodClique{mk(&hash, false), mk(&otherHash, false), mk(nil, false)}, 1},
+		{"terminating matching excluded", &hash, []grovecorev1beta1.PodClique{mk(&hash, false), mk(&hash, true)}, 1},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -800,13 +753,13 @@ func TestHavePCSGPodCliquesConverged(t *testing.T) {
 
 	tests := []struct {
 		name   string
-		pclqs  []grovecorev1alpha1.PodClique
-		mutate func(*grovecorev1alpha1.PodClique)
+		pclqs  []grovecorev1beta1.PodClique
+		mutate func(*grovecorev1beta1.PodClique)
 		want   bool
 	}{
 		{
 			name:  "all expected hashes converged",
-			pclqs: []grovecorev1alpha1.PodClique{*base.DeepCopy()},
+			pclqs: []grovecorev1beta1.PodClique{*base.DeepCopy()},
 			want:  true,
 		},
 		{
@@ -816,32 +769,32 @@ func TestHavePCSGPodCliquesConverged(t *testing.T) {
 		},
 		{
 			name:  "label hash stale",
-			pclqs: []grovecorev1alpha1.PodClique{*base.DeepCopy()},
-			mutate: func(pclq *grovecorev1alpha1.PodClique) {
+			pclqs: []grovecorev1beta1.PodClique{*base.DeepCopy()},
+			mutate: func(pclq *grovecorev1beta1.PodClique) {
 				pclq.Labels[apicommon.LabelPodTemplateHash] = "old-template"
 			},
 			want: false,
 		},
 		{
 			name:  "status template hash stale",
-			pclqs: []grovecorev1alpha1.PodClique{*base.DeepCopy()},
-			mutate: func(pclq *grovecorev1alpha1.PodClique) {
+			pclqs: []grovecorev1beta1.PodClique{*base.DeepCopy()},
+			mutate: func(pclq *grovecorev1beta1.PodClique) {
 				pclq.Status.CurrentPodTemplateHash = ptr.To("old-template")
 			},
 			want: false,
 		},
 		{
 			name:  "generation hash stale",
-			pclqs: []grovecorev1alpha1.PodClique{*base.DeepCopy()},
-			mutate: func(pclq *grovecorev1alpha1.PodClique) {
+			pclqs: []grovecorev1beta1.PodClique{*base.DeepCopy()},
+			mutate: func(pclq *grovecorev1beta1.PodClique) {
 				pclq.Status.CurrentPodCliqueSetGenerationHash = ptr.To("old-generation")
 			},
 			want: false,
 		},
 		{
 			name:  "terminating child",
-			pclqs: []grovecorev1alpha1.PodClique{*base.DeepCopy()},
-			mutate: func(pclq *grovecorev1alpha1.PodClique) {
+			pclqs: []grovecorev1beta1.PodClique{*base.DeepCopy()},
+			mutate: func(pclq *grovecorev1beta1.PodClique) {
 				now := metav1.NewTime(time.Now())
 				pclq.DeletionTimestamp = &now
 				pclq.Finalizers = []string{"f"}
@@ -869,31 +822,31 @@ func TestPruneStrayPCSGPCLQs(t *testing.T) {
 		WithReplicas(2).
 		WithCliqueNames([]string{"frontend", "backend"}).Build()
 
-	mkPCLQ := func(name string) grovecorev1alpha1.PodClique {
-		return grovecorev1alpha1.PodClique{ObjectMeta: metav1.ObjectMeta{Name: name}}
+	mkPCLQ := func(name string) grovecorev1beta1.PodClique {
+		return grovecorev1beta1.PodClique{ObjectMeta: metav1.ObjectMeta{Name: name}}
 	}
 
-	in := map[string][]grovecorev1alpha1.PodClique{
+	in := map[int][]grovecorev1beta1.PodClique{
 		// expected children for replicas 0 and 1
-		"0": {mkPCLQ("test-pcsg-0-frontend"), mkPCLQ("test-pcsg-0-backend")},
-		"1": {mkPCLQ("test-pcsg-1-frontend"), mkPCLQ("test-pcsg-1-backend")},
+		0: {mkPCLQ("test-pcsg-0-frontend"), mkPCLQ("test-pcsg-0-backend")},
+		1: {mkPCLQ("test-pcsg-1-frontend"), mkPCLQ("test-pcsg-1-backend")},
 		// stale-index leftover from a prior Spec.Replicas=3 (scale-down case)
-		"2": {mkPCLQ("test-pcsg-2-frontend"), mkPCLQ("test-pcsg-2-backend")},
+		2: {mkPCLQ("test-pcsg-2-frontend"), mkPCLQ("test-pcsg-2-backend")},
 	}
 	// stray name within an expected index (post clique-name change)
-	in["1"] = append(in["1"], mkPCLQ("test-pcsg-1-removed-clique"))
+	in[1] = append(in[1], mkPCLQ("test-pcsg-1-removed-clique"))
 
 	out := pruneStrayPCSGPCLQs(pcsg, in)
 
 	// Stale-index bucket must be dropped entirely.
-	_, hasStaleIdx := out["2"]
+	_, hasStaleIdx := out[2]
 	assert.False(t, hasStaleIdx, "replica index 2 is outside Spec.Replicas and must be dropped")
 
 	// Expected indexes retain only spec-derived FQNs.
-	require.Len(t, out["0"], 2)
-	require.Len(t, out["1"], 2, "stray-named PCLQ at expected index must be filtered out")
+	require.Len(t, out[0], 2)
+	require.Len(t, out[1], 2, "stray-named PCLQ at expected index must be filtered out")
 
-	for _, pclq := range append(out["0"], out["1"]...) {
+	for _, pclq := range append(out[0], out[1]...) {
 		assert.Contains(t, []string{
 			"test-pcsg-0-frontend", "test-pcsg-0-backend",
 			"test-pcsg-1-frontend", "test-pcsg-1-backend",
@@ -913,7 +866,7 @@ func TestReconcileStatusBoundedDuringScaleDown(t *testing.T) {
 		WithReplicas(2).
 		WithCliqueNames([]string{"frontend", "backend"}).
 		WithOptions(testutils.WithPCSGObservedGeneration(1)).Build()
-	pcsg.Status.UpdateProgress = &grovecorev1alpha1.PodCliqueScalingGroupUpdateProgress{
+	pcsg.Status.UpdateProgress = &grovecorev1beta1.PodCliqueScalingGroupUpdateProgress{
 		UpdateStartedAt:            metav1.Now(),
 		PodCliqueSetGenerationHash: pcsHash,
 	}
@@ -979,11 +932,11 @@ func TestReconcileStatusRequeuesOnConflict(t *testing.T) {
 	pcs := testutils.NewPodCliqueSetBuilder("test-pcs", "test-ns", uuid.NewUUID()).Build()
 
 	conflict := apierrors.NewConflict(
-		schema.GroupResource{Group: grovecorev1alpha1.SchemeGroupVersion.Group, Resource: "podcliquescalinggroups"},
+		schema.GroupResource{Group: grovecorev1beta1.SchemeGroupVersion.Group, Resource: "podcliquescalinggroups"},
 		pcsg.Name, errors.New("object was modified"))
 	cl := testutils.NewTestClientBuilder().
 		WithObjects(pcsg, pcs).
-		WithStatusSubresource(&grovecorev1alpha1.PodCliqueScalingGroup{}).
+		WithStatusSubresource(&grovecorev1beta1.PodCliqueScalingGroup{}).
 		RecordErrorForObjects(testutils.ClientMethodStatusPatch, conflict, client.ObjectKeyFromObject(pcsg)).
 		Build()
 	reconciler := &Reconciler{client: cl, eventRecorder: record.NewFakeRecorder(1)}
@@ -997,54 +950,20 @@ func TestReconcileStatusRequeuesOnConflict(t *testing.T) {
 		"a conflicting status patch should requeue after ComponentSyncRetryInterval")
 }
 
-func pcsgChildName(pcsgName string, replicaIndex int, cliqueName string) string {
-	return fmt.Sprintf("%s-%d-%s", pcsgName, replicaIndex, cliqueName)
-}
-
-func markPCSGPCLQConverged(t testing.TB, pcs *grovecorev1alpha1.PodCliqueSet, pcsg *grovecorev1alpha1.PodCliqueScalingGroup, pclq *grovecorev1alpha1.PodClique, generationHash string) *grovecorev1alpha1.PodClique {
-	t.Helper()
-	expectedHashes := componentutils.GetPCLQTemplateHashes(pcs, pcsg)
-	expectedTemplateHash, ok := expectedHashes[pclq.Name]
-	require.True(t, ok, "expected template hash for %s", pclq.Name)
-	if pclq.Labels == nil {
-		pclq.Labels = map[string]string{}
-	}
-	pclq.Labels[apicommon.LabelPodTemplateHash] = expectedTemplateHash
-	pclq.Status.CurrentPodTemplateHash = ptr.To(expectedTemplateHash)
-	pclq.Status.CurrentPodCliqueSetGenerationHash = ptr.To(generationHash)
-	pclq.Status.ReadyReplicas = *pclq.Spec.MinAvailable
-	pclq.Status.UpdatedReplicas = *pclq.Spec.MinAvailable
-	return pclq
-}
-
-func assertCondition(t *testing.T, pcsg *grovecorev1alpha1.PodCliqueScalingGroup, expectBreached bool) {
-	var condition *metav1.Condition
-	for i := range pcsg.Status.Conditions {
-		if pcsg.Status.Conditions[i].Type == "MinAvailableBreached" {
-			condition = &pcsg.Status.Conditions[i]
-			break
-		}
-	}
-
-	require.NotNil(t, condition, "MinAvailableBreached condition should exist")
-	isBreached := condition.Status == metav1.ConditionTrue
-	assert.Equal(t, expectBreached, isBreached, "condition breach status mismatch")
-}
-
 // TestMutateMinAvailableBreachedConditionClearsGangTerminationInProgress pins the second half
 // of the in-progress-flag loop-break design: when MinAvailableBreached transitions from True
 // (or unset) to False, the PCSG status reconciler must also remove the
 // GangTerminationInProgress condition so the next regression can be recycled.
 func TestMutateMinAvailableBreachedConditionClearsGangTerminationInProgress(t *testing.T) {
-	pcsg := &grovecorev1alpha1.PodCliqueScalingGroup{
-		Spec: grovecorev1alpha1.PodCliqueScalingGroupSpec{
+	pcsg := &grovecorev1beta1.PodCliqueScalingGroup{
+		Spec: grovecorev1beta1.PodCliqueScalingGroupSpec{
 			Replicas:     2,
 			MinAvailable: ptr.To(int32(1)),
 			// Each fixture replica carries one PodClique, so a single clique name makes the
 			// recovered replicas count as complete and not-in-breach.
 			CliqueNames: []string{"pc"},
 		},
-		Status: grovecorev1alpha1.PodCliqueScalingGroupStatus{
+		Status: grovecorev1beta1.PodCliqueScalingGroupStatus{
 			Conditions: []metav1.Condition{
 				{
 					Type:   constants.ConditionTypeMinAvailableBreached,
@@ -1059,9 +978,9 @@ func TestMutateMinAvailableBreachedConditionClearsGangTerminationInProgress(t *t
 			},
 		},
 	}
-	pclqsHealthy := map[string][]grovecorev1alpha1.PodClique{
-		"0": healthyPCSGReplica(),
-		"1": healthyPCSGReplica(),
+	pclqsHealthy := map[int][]grovecorev1beta1.PodClique{
+		0: healthyPCSGReplica(),
+		1: healthyPCSGReplica(),
 	}
 
 	mutateMinAvailableBreachedCondition(logr.Discard(), pcsg, pclqsHealthy)
@@ -1093,12 +1012,12 @@ func TestMutateSelector(t *testing.T) {
 		pcsgConfigName = "prefill"
 	)
 	pcsgFQN := apicommon.GeneratePodCliqueScalingGroupName(apicommon.ResourceNameReplica{Name: pcsName, Replica: 0}, pcsgConfigName)
-	withScale := &grovecorev1alpha1.AutoScalingConfig{MaxReplicas: 5}
+	withScale := &grovecorev1beta1.AutoScalingConfig{MaxReplicas: 5}
 
 	tests := []struct {
 		name                    string
 		pcsgName                string // FQN to put on the PCSG; defaults to pcsgFQN
-		pcsgConfigScaleConfig   *grovecorev1alpha1.AutoScalingConfig
+		pcsgConfigScaleConfig   *grovecorev1beta1.AutoScalingConfig
 		expectSelectorPopulated bool
 	}{
 		{name: "no ScaleConfig still publishes selector", expectSelectorPopulated: true},
@@ -1110,11 +1029,11 @@ func TestMutateSelector(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			pcs := &grovecorev1alpha1.PodCliqueSet{
+			pcs := &grovecorev1beta1.PodCliqueSet{
 				ObjectMeta: metav1.ObjectMeta{Name: pcsName},
-				Spec: grovecorev1alpha1.PodCliqueSetSpec{
-					Template: grovecorev1alpha1.PodCliqueSetTemplateSpec{
-						PodCliqueScalingGroupConfigs: []grovecorev1alpha1.PodCliqueScalingGroupConfig{
+				Spec: grovecorev1beta1.PodCliqueSetSpec{
+					Template: grovecorev1beta1.PodCliqueSetTemplateSpec{
+						PodCliqueScalingGroupConfigs: []grovecorev1beta1.PodCliqueScalingGroupConfig{
 							{Name: pcsgConfigName, ScaleConfig: tt.pcsgConfigScaleConfig},
 						},
 					},
@@ -1124,7 +1043,7 @@ func TestMutateSelector(t *testing.T) {
 			if name == "" {
 				name = pcsgFQN
 			}
-			pcsg := &grovecorev1alpha1.PodCliqueScalingGroup{
+			pcsg := &grovecorev1beta1.PodCliqueScalingGroup{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:   name,
 					Labels: map[string]string{apicommon.LabelPodCliqueSetReplicaIndex: "0"},
@@ -1141,4 +1060,184 @@ func TestMutateSelector(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMutateUpdateInProgressCondition(t *testing.T) {
+	minutesAgo := func(m int) *metav1.Time {
+		return ptr.To(metav1.NewTime(time.Now().Add(-time.Duration(m) * time.Minute)))
+	}
+	tests := []struct {
+		description          string
+		updateProgress       *grovecorev1beta1.PodCliqueScalingGroupUpdateProgress
+		updatedReplicas      int32
+		originalUpdated      int32
+		progressDeadline     *metav1.Duration
+		wantStatus           metav1.ConditionStatus
+		wantReason           string
+		wantLastProgressed   bool
+		wantProgressAdvanced bool
+	}{
+		{
+			description:        "no update in progress",
+			updateProgress:     nil,
+			wantStatus:         metav1.ConditionFalse,
+			wantReason:         constants.ConditionReasonNoActiveUpdate,
+			wantLastProgressed: false,
+		},
+		{
+			description:        "completed update clears LastProgressedAt",
+			updateProgress:     &grovecorev1beta1.PodCliqueScalingGroupUpdateProgress{UpdateEndedAt: ptr.To(metav1.Now()), LastProgressedAt: minutesAgo(5)},
+			wantStatus:         metav1.ConditionFalse,
+			wantReason:         constants.ConditionReasonNoActiveUpdate,
+			wantLastProgressed: false,
+		},
+		{
+			description:          "first in-progress reconcile sets LastProgressedAt",
+			updateProgress:       &grovecorev1beta1.PodCliqueScalingGroupUpdateProgress{UpdateStartedAt: metav1.Now()},
+			wantStatus:           metav1.ConditionTrue,
+			wantReason:           constants.ConditionReasonProgressing,
+			wantLastProgressed:   true,
+			wantProgressAdvanced: true,
+		},
+		{
+			description:          "progress advances LastProgressedAt",
+			updateProgress:       &grovecorev1beta1.PodCliqueScalingGroupUpdateProgress{LastProgressedAt: minutesAgo(5)},
+			updatedReplicas:      2,
+			originalUpdated:      1,
+			wantStatus:           metav1.ConditionTrue,
+			wantReason:           constants.ConditionReasonProgressing,
+			wantLastProgressed:   true,
+			wantProgressAdvanced: true,
+		},
+		{
+			description:        "no progress past deadline is Unknown",
+			updateProgress:     &grovecorev1beta1.PodCliqueScalingGroupUpdateProgress{LastProgressedAt: minutesAgo(10)},
+			updatedReplicas:    1,
+			originalUpdated:    1,
+			progressDeadline:   &metav1.Duration{Duration: time.Minute},
+			wantStatus:         metav1.ConditionUnknown,
+			wantReason:         constants.ConditionReasonProgressDeadlineExceeded,
+			wantLastProgressed: true,
+		},
+		{
+			description:        "no deadline configured never goes Unknown",
+			updateProgress:     &grovecorev1beta1.PodCliqueScalingGroupUpdateProgress{LastProgressedAt: minutesAgo(60)},
+			updatedReplicas:    1,
+			originalUpdated:    1,
+			wantStatus:         metav1.ConditionTrue,
+			wantReason:         constants.ConditionReasonProgressing,
+			wantLastProgressed: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.description, func(t *testing.T) {
+			pcsg := &grovecorev1beta1.PodCliqueScalingGroup{
+				Status: grovecorev1beta1.PodCliqueScalingGroupStatus{
+					UpdatedReplicas: tc.updatedReplicas,
+					UpdateProgress:  tc.updateProgress,
+				},
+			}
+			originalStatus := &grovecorev1beta1.PodCliqueScalingGroupStatus{UpdatedReplicas: tc.originalUpdated}
+			before := metav1.Now()
+
+			mutateUpdateInProgressCondition(pcsg, originalStatus, tc.progressDeadline)
+
+			cond := meta.FindStatusCondition(pcsg.Status.Conditions, constants.ConditionTypeUpdateInProgress)
+			require.NotNil(t, cond)
+			assert.Equal(t, tc.wantStatus, cond.Status)
+			assert.Equal(t, tc.wantReason, cond.Reason)
+			if tc.updateProgress != nil {
+				if tc.wantLastProgressed {
+					require.NotNil(t, pcsg.Status.UpdateProgress.LastProgressedAt)
+					if tc.wantProgressAdvanced {
+						assert.False(t, pcsg.Status.UpdateProgress.LastProgressedAt.Before(&before), "LastProgressedAt should be advanced to now")
+					}
+				} else {
+					assert.Nil(t, pcsg.Status.UpdateProgress.LastProgressedAt)
+				}
+			}
+		})
+	}
+}
+
+// healthyPCSGReplica returns a complete PCSG replica entry (one non-terminating, non-breached
+// PCLQ). The tests using this set Spec.CliqueNames to a single name so the replica counts as
+// complete; computeNotInBreachReplicas only counts a replica as not-in-breach when all expected
+// PodCliques exist and none has MinAvailableBreached=True.
+func healthyPCSGReplica() []grovecorev1beta1.PodClique {
+	return []grovecorev1beta1.PodClique{{}}
+}
+
+// breachedPCSGReplica returns a complete PCSG replica entry with one breached PCLQ.
+func breachedPCSGReplica() []grovecorev1beta1.PodClique {
+	return []grovecorev1beta1.PodClique{{
+		Status: grovecorev1beta1.PodCliqueStatus{
+			Conditions: []metav1.Condition{{
+				Type:   constants.ConditionTypeMinAvailableBreached,
+				Status: metav1.ConditionTrue,
+			}},
+		},
+	}}
+}
+
+// incompletePCSGReplica returns a replica entry that is missing PodCliques relative to
+// Spec.CliqueNames (an empty PCLQ list). It has no breached PCLQ but must NOT be counted as
+// not-in-breach, because a partially-created replica is not a valid healthy replica.
+func incompletePCSGReplica() []grovecorev1beta1.PodClique {
+	return []grovecorev1beta1.PodClique{}
+}
+
+// Test helpers
+func buildHealthyClique(name string) grovecorev1beta1.PodClique {
+	return *testutils.NewPodCliqueBuilder("test-pcs", uuid.NewUUID(), name, "test-ns", 0).
+		WithOptions(testutils.WithPCLQScheduledAndAvailable()).Build()
+}
+
+func buildScheduledClique(name string) grovecorev1beta1.PodClique {
+	return *testutils.NewPodCliqueBuilder("test-pcs", uuid.NewUUID(), name, "test-ns", 0).
+		WithOptions(testutils.WithPCLQScheduledButBreached()).Build()
+}
+
+func buildFailedClique(name string) grovecorev1beta1.PodClique {
+	return *testutils.NewPodCliqueBuilder("test-pcs", uuid.NewUUID(), name, "test-ns", 0).
+		WithOptions(testutils.WithPCLQNotScheduled()).Build()
+}
+
+func buildTerminatingClique(name string) grovecorev1beta1.PodClique {
+	return *testutils.NewPodCliqueBuilder("test-pcs", uuid.NewUUID(), name, "test-ns", 0).
+		WithOptions(testutils.WithPCLQTerminating()).Build()
+}
+
+func pcsgChildName(pcsgName string, replicaIndex int, cliqueName string) string {
+	return fmt.Sprintf("%s-%d-%s", pcsgName, replicaIndex, cliqueName)
+}
+
+func markPCSGPCLQConverged(t testing.TB, pcs *grovecorev1beta1.PodCliqueSet, pcsg *grovecorev1beta1.PodCliqueScalingGroup, pclq *grovecorev1beta1.PodClique, generationHash string) *grovecorev1beta1.PodClique {
+	t.Helper()
+	expectedHashes := componentutils.GetPCLQTemplateHashes(pcs, pcsg)
+	expectedTemplateHash, ok := expectedHashes[pclq.Name]
+	require.True(t, ok, "expected template hash for %s", pclq.Name)
+	if pclq.Labels == nil {
+		pclq.Labels = map[string]string{}
+	}
+	pclq.Labels[apicommon.LabelPodTemplateHash] = expectedTemplateHash
+	pclq.Status.CurrentPodTemplateHash = ptr.To(expectedTemplateHash)
+	pclq.Status.CurrentPodCliqueSetGenerationHash = ptr.To(generationHash)
+	pclq.Status.ReadyReplicas = *pclq.Spec.MinAvailable
+	pclq.Status.UpdatedReplicas = *pclq.Spec.MinAvailable
+	return pclq
+}
+
+func assertCondition(t *testing.T, pcsg *grovecorev1beta1.PodCliqueScalingGroup, expectBreached bool) {
+	var condition *metav1.Condition
+	for i := range pcsg.Status.Conditions {
+		if pcsg.Status.Conditions[i].Type == "MinAvailableBreached" {
+			condition = &pcsg.Status.Conditions[i]
+			break
+		}
+	}
+
+	require.NotNil(t, condition, "MinAvailableBreached condition should exist")
+	isBreached := condition.Status == metav1.ConditionTrue
+	assert.Equal(t, expectBreached, isBreached, "condition breach status mismatch")
 }

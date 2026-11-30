@@ -22,9 +22,9 @@ import (
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	"github.com/ai-dynamo/grove/operator/api/common/constants"
-	grovecorev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	internalconstants "github.com/ai-dynamo/grove/operator/internal/constants"
-	componentutils "github.com/ai-dynamo/grove/operator/internal/controller/common/component/utils"
+	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
 	testutils "github.com/ai-dynamo/grove/operator/test/utils"
 
 	"github.com/go-logr/logr"
@@ -32,6 +32,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -44,15 +45,15 @@ import (
 func TestMutateUpdatedReplica(t *testing.T) {
 	tests := []struct {
 		name                    string
-		pclq                    *grovecorev1alpha1.PodClique
+		pclq                    *grovecorev1beta1.PodClique
 		existingPods            []*corev1.Pod
 		expectedUpdatedReplicas int32
 	}{
 		{
 			name: "rolling update in progress - count pods with new hash",
-			pclq: &grovecorev1alpha1.PodClique{
-				Status: grovecorev1alpha1.PodCliqueStatus{
-					UpdateProgress: &grovecorev1alpha1.PodCliqueUpdateProgress{
+			pclq: &grovecorev1beta1.PodClique{
+				Status: grovecorev1beta1.PodCliqueStatus{
+					UpdateProgress: &grovecorev1beta1.PodCliqueUpdateProgress{
 						PodTemplateHash: "new-hash-v2",
 						UpdateStartedAt: metav1.Time{Time: time.Now()},
 						UpdateEndedAt:   nil, // Still in progress
@@ -78,9 +79,9 @@ func TestMutateUpdatedReplica(t *testing.T) {
 		},
 		{
 			name: "update just completed - use UpdateProgress hash (edge case)",
-			pclq: &grovecorev1alpha1.PodClique{
-				Status: grovecorev1alpha1.PodCliqueStatus{
-					UpdateProgress: &grovecorev1alpha1.PodCliqueUpdateProgress{
+			pclq: &grovecorev1beta1.PodClique{
+				Status: grovecorev1beta1.PodCliqueStatus{
+					UpdateProgress: &grovecorev1beta1.PodCliqueUpdateProgress{
 						PodTemplateHash: "new-hash-v2",
 						UpdateStartedAt: metav1.Time{Time: time.Now().Add(-5 * time.Minute)},
 						UpdateEndedAt:   &metav1.Time{Time: time.Now()}, // Just completed
@@ -106,8 +107,8 @@ func TestMutateUpdatedReplica(t *testing.T) {
 		},
 		{
 			name: "steady state - no rolling update",
-			pclq: &grovecorev1alpha1.PodClique{
-				Status: grovecorev1alpha1.PodCliqueStatus{
+			pclq: &grovecorev1beta1.PodClique{
+				Status: grovecorev1beta1.PodCliqueStatus{
 					UpdateProgress:         nil, // No rolling update
 					CurrentPodTemplateHash: ptr.To("stable-hash"),
 				},
@@ -123,8 +124,8 @@ func TestMutateUpdatedReplica(t *testing.T) {
 		},
 		{
 			name: "never reconciled - empty hash",
-			pclq: &grovecorev1alpha1.PodClique{
-				Status: grovecorev1alpha1.PodCliqueStatus{
+			pclq: &grovecorev1beta1.PodClique{
+				Status: grovecorev1beta1.PodCliqueStatus{
 					UpdateProgress:         nil,
 					CurrentPodTemplateHash: nil, // Never set
 				},
@@ -137,8 +138,8 @@ func TestMutateUpdatedReplica(t *testing.T) {
 		},
 		{
 			name: "mixed state - some pods match, some don't",
-			pclq: &grovecorev1alpha1.PodClique{
-				Status: grovecorev1alpha1.PodCliqueStatus{
+			pclq: &grovecorev1beta1.PodClique{
+				Status: grovecorev1beta1.PodCliqueStatus{
 					UpdateProgress:         nil,
 					CurrentPodTemplateHash: ptr.To("current-hash"),
 				},
@@ -154,13 +155,13 @@ func TestMutateUpdatedReplica(t *testing.T) {
 		},
 		{
 			name: "desired metadata label overrides stale current status",
-			pclq: &grovecorev1alpha1.PodClique{
+			pclq: &grovecorev1beta1.PodClique{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: map[string]string{
 						apicommon.LabelPodTemplateHash: "desired-hash",
 					},
 				},
-				Status: grovecorev1alpha1.PodCliqueStatus{
+				Status: grovecorev1beta1.PodCliqueStatus{
 					UpdateProgress:         nil,
 					CurrentPodTemplateHash: ptr.To("stale-hash"),
 				},
@@ -173,8 +174,8 @@ func TestMutateUpdatedReplica(t *testing.T) {
 		},
 		{
 			name: "no pods exist",
-			pclq: &grovecorev1alpha1.PodClique{
-				Status: grovecorev1alpha1.PodCliqueStatus{
+			pclq: &grovecorev1beta1.PodClique{
+				Status: grovecorev1beta1.PodCliqueStatus{
 					CurrentPodTemplateHash: ptr.To("some-hash"),
 				},
 			},
@@ -183,9 +184,9 @@ func TestMutateUpdatedReplica(t *testing.T) {
 		},
 		{
 			name: "rolling update progress exists but pods have different hash",
-			pclq: &grovecorev1alpha1.PodClique{
-				Status: grovecorev1alpha1.PodCliqueStatus{
-					UpdateProgress: &grovecorev1alpha1.PodCliqueUpdateProgress{
+			pclq: &grovecorev1beta1.PodClique{
+				Status: grovecorev1beta1.PodCliqueStatus{
+					UpdateProgress: &grovecorev1beta1.PodCliqueUpdateProgress{
 						PodTemplateHash: "target-hash",
 						UpdateStartedAt: metav1.Time{Time: time.Now()},
 					},
@@ -203,11 +204,124 @@ func TestMutateUpdatedReplica(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			// Call the function
-			mutateUpdatedReplica(tt.pclq, tt.existingPods)
+			mutateUpdatedReplica(tt.pclq, tt.existingPods, nil)
 
 			// Assert the result
 			assert.Equal(t, tt.expectedUpdatedReplicas, tt.pclq.Status.UpdatedReplicas,
 				"UpdatedReplicas should match expected value")
+		})
+	}
+}
+
+// TestMutateUpdatedScheduledReplicas checks that the new-hash scheduled Pod count is published on
+// UpdateProgress only while an update is in progress.
+func TestMutateUpdatedScheduledReplicas(t *testing.T) {
+	t.Run("counts only new-hash scheduled Pods while an update is in progress", func(t *testing.T) {
+		pclq := &grovecorev1beta1.PodClique{
+			Status: grovecorev1beta1.PodCliqueStatus{
+				UpdateProgress: &grovecorev1beta1.PodCliqueUpdateProgress{PodTemplateHash: "new-hash-v2"},
+			},
+		}
+		existingPods := []*corev1.Pod{
+			createPodWithHash("pod-1", "new-hash-v2"),
+			createPodWithHash("pod-2", "new-hash-v2"),
+			createPodWithHash("pod-3", "new-hash-v2"),
+			createPodWithHash("pod-4", "old-hash-v1"),
+		}
+		// Two of the three new-hash Pods are scheduled, and an old-hash scheduled Pod must not be counted.
+		scheduledPods := []*corev1.Pod{
+			createPodWithHash("pod-1", "new-hash-v2"),
+			createPodWithHash("pod-2", "new-hash-v2"),
+			createPodWithHash("pod-4", "old-hash-v1"),
+		}
+
+		mutateUpdatedReplica(pclq, existingPods, scheduledPods)
+
+		assert.Equal(t, int32(3), pclq.Status.UpdatedReplicas)
+		assert.Equal(t, int32(2), pclq.Status.UpdateProgress.UpdatedScheduledReplicas)
+	})
+
+	t.Run("leaves UpdatedScheduledReplicas unset when no update is in progress", func(t *testing.T) {
+		pclq := &grovecorev1beta1.PodClique{
+			Status: grovecorev1beta1.PodCliqueStatus{CurrentPodTemplateHash: ptr.To("stable-hash")},
+		}
+		existingPods := []*corev1.Pod{createPodWithHash("pod-1", "stable-hash")}
+		scheduledPods := []*corev1.Pod{createPodWithHash("pod-1", "stable-hash")}
+
+		mutateUpdatedReplica(pclq, existingPods, scheduledPods)
+
+		assert.Equal(t, int32(1), pclq.Status.UpdatedReplicas)
+		assert.Nil(t, pclq.Status.UpdateProgress)
+	})
+}
+
+// TestMutateLastScheduled verifies Status.LastScheduled is stamped on a fresh transition of the
+// PodCliqueScheduled condition to True, is left unchanged while the PodClique stays scheduled, and
+// advances when the PodClique is scheduled again after previously going unscheduled.
+func TestMutateLastScheduled(t *testing.T) {
+	schedCond := func(status metav1.ConditionStatus) []metav1.Condition {
+		return []metav1.Condition{{Type: constants.ConditionTypePodCliqueScheduled, Status: status}}
+	}
+	earlier := metav1.NewTime(time.Now().Add(-time.Hour))
+
+	tests := []struct {
+		name           string
+		originalStatus grovecorev1beta1.PodCliqueStatus
+		currentStatus  grovecorev1beta1.PodCliqueStatus
+		wantSet        bool
+		wantAdvanced   bool
+	}{
+		{
+			name:           "not scheduled before or now - stays nil",
+			originalStatus: grovecorev1beta1.PodCliqueStatus{Conditions: schedCond(metav1.ConditionFalse)},
+			currentStatus:  grovecorev1beta1.PodCliqueStatus{Conditions: schedCond(metav1.ConditionFalse)},
+			wantSet:        false,
+		},
+		{
+			name:           "transitions to scheduled this reconcile - sets LastScheduled",
+			originalStatus: grovecorev1beta1.PodCliqueStatus{Conditions: schedCond(metav1.ConditionFalse)},
+			currentStatus:  grovecorev1beta1.PodCliqueStatus{Conditions: schedCond(metav1.ConditionTrue)},
+			wantSet:        true,
+			wantAdvanced:   true,
+		},
+		{
+			name:           "stays scheduled - does not change existing LastScheduled",
+			originalStatus: grovecorev1beta1.PodCliqueStatus{Conditions: schedCond(metav1.ConditionTrue)},
+			currentStatus:  grovecorev1beta1.PodCliqueStatus{Conditions: schedCond(metav1.ConditionTrue), LastScheduled: &earlier},
+			wantSet:        true,
+			wantAdvanced:   false,
+		},
+		{
+			name:           "scheduled again after previously going unscheduled - advances LastScheduled",
+			originalStatus: grovecorev1beta1.PodCliqueStatus{Conditions: schedCond(metav1.ConditionFalse)},
+			currentStatus:  grovecorev1beta1.PodCliqueStatus{Conditions: schedCond(metav1.ConditionTrue), LastScheduled: &earlier},
+			wantSet:        true,
+			wantAdvanced:   true,
+		},
+		{
+			name:           "already scheduled with no LastScheduled - backfills on upgrade",
+			originalStatus: grovecorev1beta1.PodCliqueStatus{Conditions: schedCond(metav1.ConditionTrue)},
+			currentStatus:  grovecorev1beta1.PodCliqueStatus{Conditions: schedCond(metav1.ConditionTrue)},
+			wantSet:        true,
+			wantAdvanced:   true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pclq := &grovecorev1beta1.PodClique{Status: *tc.currentStatus.DeepCopy()}
+			mutateLastScheduled(pclq, &tc.originalStatus)
+			actual := pclq.Status.LastScheduled
+			if !tc.wantSet {
+				assert.Nil(t, actual)
+				return
+			}
+			require.NotNil(t, actual)
+			if tc.wantAdvanced {
+				assert.True(t, actual.After(earlier.Time), "LastScheduled should be a newer time than the pre-existing value")
+			} else {
+				assert.Equal(t, earlier, *actual, "LastScheduled should be unchanged")
+			}
 		})
 	}
 }
@@ -221,11 +335,11 @@ func TestReconcileStatusConvergesWhenReadyPodMatchesDesiredHash(t *testing.T) {
 	pcs, pclq, templateHash := newPodCliqueHashConvergenceFixture(t)
 	pclq.UID = types.UID("pclq-uid")
 	pclq.Generation = 2
-	pclq.Spec = grovecorev1alpha1.PodCliqueSpec{
+	pclq.Spec = grovecorev1beta1.PodCliqueSpec{
 		Replicas:     1,
 		MinAvailable: ptr.To[int32](1),
 	}
-	pclq.Status = grovecorev1alpha1.PodCliqueStatus{
+	pclq.Status = grovecorev1beta1.PodCliqueStatus{
 		Replicas:                          1,
 		ReadyReplicas:                     1,
 		ScheduledReplicas:                 1,
@@ -246,7 +360,7 @@ func TestReconcileStatusConvergesWhenReadyPodMatchesDesiredHash(t *testing.T) {
 
 	_, err := result.Result()
 	require.NoError(t, err)
-	updatedPCLQ := &grovecorev1alpha1.PodClique{}
+	updatedPCLQ := &grovecorev1beta1.PodClique{}
 	require.NoError(t, cl.Get(context.Background(), types.NamespacedName{Name: pclq.Name, Namespace: pclq.Namespace}, updatedPCLQ))
 	assert.Equal(t, int32(1), updatedPCLQ.Status.UpdatedReplicas)
 	assert.Equal(t, templateHash, *updatedPCLQ.Status.CurrentPodTemplateHash)
@@ -260,8 +374,8 @@ func TestReconcileStatusConvergesWhenReadyPodMatchesDesiredHash(t *testing.T) {
 func TestReconcileStatusRequeuesWithoutPatchWhenStatusUnchanged(t *testing.T) {
 	pcs, pclq, templateHash := newPodCliqueHashConvergenceFixture(t)
 	pclq.Generation = 1
-	pclq.Spec = grovecorev1alpha1.PodCliqueSpec{Replicas: 1, MinAvailable: ptr.To[int32](1)}
-	pclq.Status = grovecorev1alpha1.PodCliqueStatus{ObservedGeneration: ptr.To[int64](1)}
+	pclq.Spec = grovecorev1beta1.PodCliqueSpec{Replicas: 1, MinAvailable: ptr.To[int32](1)}
+	pclq.Status = grovecorev1beta1.PodCliqueStatus{ObservedGeneration: ptr.To[int64](1)}
 	pod := createReadyOwnedPodWithHash("ready-pod", pclq, templateHash)
 
 	cl := testutils.NewTestClientBuilder().
@@ -283,7 +397,7 @@ func TestReconcileStatusRequeuesWithoutPatchWhenStatusUnchanged(t *testing.T) {
 
 	// Re-fetch so the in-memory object matches what is persisted, then reconcile again. The mutators
 	// recompute an identical status, so the equality guard skips the patch.
-	refetched := &grovecorev1alpha1.PodClique{}
+	refetched := &grovecorev1beta1.PodClique{}
 	require.NoError(t, cl.Get(context.Background(), types.NamespacedName{Name: pclq.Name, Namespace: pclq.Namespace}, refetched))
 	rvBefore := refetched.ResourceVersion
 
@@ -295,7 +409,7 @@ func TestReconcileStatusRequeuesWithoutPatchWhenStatusUnchanged(t *testing.T) {
 	assert.Zero(t, res.RequeueAfter, "an unchanged status reconcile should not requeue from reconcileStatus")
 
 	// No patch was issued, so the resourceVersion is unchanged.
-	after := &grovecorev1alpha1.PodClique{}
+	after := &grovecorev1beta1.PodClique{}
 	require.NoError(t, cl.Get(context.Background(), types.NamespacedName{Name: pclq.Name, Namespace: pclq.Namespace}, after))
 	assert.Equal(t, rvBefore, after.ResourceVersion, "no status patch should be issued when the status is unchanged")
 }
@@ -320,76 +434,6 @@ func TestMutateCurrentHashesDoesNotAdvanceWhenTemplateHashIsStale(t *testing.T) 
 	assert.Equal(t, "old-generation-hash", *pclq.Status.CurrentPodCliqueSetGenerationHash)
 }
 
-func newPodCliqueHashConvergenceFixture(t *testing.T) (*grovecorev1alpha1.PodCliqueSet, *grovecorev1alpha1.PodClique, string) {
-	t.Helper()
-	template := &grovecorev1alpha1.PodCliqueTemplateSpec{
-		Name: "worker",
-		Spec: grovecorev1alpha1.PodCliqueSpec{
-			PodSpec: corev1.PodSpec{
-				Containers: []corev1.Container{{Name: "main", Image: "main:v1"}},
-			},
-		},
-	}
-	generationHash := "current-generation-hash"
-	pcs := &grovecorev1alpha1.PodCliqueSet{
-		ObjectMeta: metav1.ObjectMeta{Name: "pcs", Namespace: "default"},
-		Spec: grovecorev1alpha1.PodCliqueSetSpec{
-			Template: grovecorev1alpha1.PodCliqueSetTemplateSpec{
-				Cliques: []*grovecorev1alpha1.PodCliqueTemplateSpec{template},
-			},
-		},
-		Status: grovecorev1alpha1.PodCliqueSetStatus{
-			CurrentGenerationHash: ptr.To(generationHash),
-		},
-	}
-	pclq := &grovecorev1alpha1.PodClique{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "pcs-0-worker",
-			Namespace: "default",
-			Labels: map[string]string{
-				apicommon.LabelPartOfKey:                "pcs",
-				apicommon.LabelPodCliqueSetReplicaIndex: "0",
-			},
-		},
-	}
-	templateHash, err := componentutils.GetExpectedPCLQPodTemplateHash(pcs, pclq.ObjectMeta)
-	require.NoError(t, err)
-	pclq.Labels[apicommon.LabelPodTemplateHash] = templateHash
-	return pcs, pclq, templateHash
-}
-
-// createPodWithHash creates a test pod with the specified template hash label
-func createPodWithHash(name string, templateHash string) *corev1.Pod {
-	return &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: name,
-			Labels: map[string]string{
-				apicommon.LabelPodTemplateHash: templateHash,
-			},
-		},
-	}
-}
-
-func createReadyOwnedPodWithHash(name string, owner *grovecorev1alpha1.PodClique, templateHash string) *corev1.Pod {
-	pod := createPodWithHash(name, templateHash)
-	pod.Namespace = owner.Namespace
-	pod.Labels[apicommon.LabelPodClique] = owner.Name
-	pod.OwnerReferences = []metav1.OwnerReference{
-		*metav1.NewControllerRef(owner, grovecorev1alpha1.SchemeGroupVersion.WithKind("PodClique")),
-	}
-	pod.Status.Conditions = []corev1.PodCondition{
-		{
-			Type:   corev1.PodScheduled,
-			Status: corev1.ConditionTrue,
-		},
-		{
-			Type:   corev1.PodReady,
-			Status: corev1.ConditionTrue,
-		},
-	}
-	return pod
-}
-
 // TestEmitAllScheduledReplicasLostIfNeeded covers the only explicit signal users have when a
 // previously-running PodClique loses every scheduled pod. Gang termination is suppressed in
 // that state, so this event must fire on the non-zero to zero transition (and only on that
@@ -412,8 +456,8 @@ func TestEmitAllScheduledReplicasLostIfNeeded(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			recorder := record.NewFakeRecorder(2)
 			r := &Reconciler{eventRecorder: recorder}
-			pclq := &grovecorev1alpha1.PodClique{
-				Status: grovecorev1alpha1.PodCliqueStatus{ScheduledReplicas: tt.nowScheduled},
+			pclq := &grovecorev1beta1.PodClique{
+				Status: grovecorev1beta1.PodCliqueStatus{ScheduledReplicas: tt.nowScheduled},
 			}
 
 			r.emitAllScheduledReplicasLostIfNeeded(pclq, tt.originalScheduled)
@@ -444,7 +488,7 @@ func TestComputeMinAvailableBreachedConditionPartialScheduleRegression(t *testin
 
 	tests := []struct {
 		name                                                string
-		pclq                                                *grovecorev1alpha1.PodClique
+		pclq                                                *grovecorev1beta1.PodClique
 		numPodsHavingAtleastOneContainerWithNonZeroExitCode int
 		numPodsStartedButNotReady                           int
 		wantStatus                                          metav1.ConditionStatus
@@ -452,12 +496,12 @@ func TestComputeMinAvailableBreachedConditionPartialScheduleRegression(t *testin
 	}{
 		{
 			name: "0 < scheduled < MinAvailable breaches",
-			pclq: &grovecorev1alpha1.PodClique{
-				Spec: grovecorev1alpha1.PodCliqueSpec{
+			pclq: &grovecorev1beta1.PodClique{
+				Spec: grovecorev1beta1.PodCliqueSpec{
 					Replicas:     3,
 					MinAvailable: ptr.To(int32(3)),
 				},
-				Status: grovecorev1alpha1.PodCliqueStatus{
+				Status: grovecorev1beta1.PodCliqueStatus{
 					ObservedGeneration: ptr.To(int64(1)),
 					Replicas:           3,
 					ScheduledReplicas:  1,
@@ -486,12 +530,12 @@ func TestComputeMinAvailableBreachedConditionPartialScheduleRegression(t *testin
 			// downstream TerminationDelay (default 4h) gives the cluster a
 			// window to schedule before the workload is recycled.
 			name: "previously-healthy PCLQ loses all scheduled pods — breaches",
-			pclq: &grovecorev1alpha1.PodClique{
-				Spec: grovecorev1alpha1.PodCliqueSpec{
+			pclq: &grovecorev1beta1.PodClique{
+				Spec: grovecorev1beta1.PodCliqueSpec{
 					Replicas:     2,
 					MinAvailable: ptr.To(int32(2)),
 				},
-				Status: grovecorev1alpha1.PodCliqueStatus{
+				Status: grovecorev1beta1.PodCliqueStatus{
 					ObservedGeneration: ptr.To(int64(1)),
 					Replicas:           2,
 					ScheduledReplicas:  0,
@@ -515,12 +559,12 @@ func TestComputeMinAvailableBreachedConditionPartialScheduleRegression(t *testin
 			// window: if pods schedule in time the breach resolves before any
 			// termination action.
 			name: "fresh PCLQ never scheduled — also breaches (TerminationDelay is the grace)",
-			pclq: &grovecorev1alpha1.PodClique{
-				Spec: grovecorev1alpha1.PodCliqueSpec{
+			pclq: &grovecorev1beta1.PodClique{
+				Spec: grovecorev1beta1.PodCliqueSpec{
 					Replicas:     3,
 					MinAvailable: ptr.To(int32(3)),
 				},
-				Status: grovecorev1alpha1.PodCliqueStatus{
+				Status: grovecorev1beta1.PodCliqueStatus{
 					ObservedGeneration: ptr.To(int64(1)),
 					Replicas:           3,
 					ScheduledReplicas:  0,
@@ -552,15 +596,15 @@ func TestComputeMinAvailableBreachedConditionPartialScheduleRegression(t *testin
 func TestReconcileStatusRequeuesOnConflict(t *testing.T) {
 	pcs, pclq, templateHash := newPodCliqueHashConvergenceFixture(t)
 	pclq.Generation = 1
-	pclq.Spec = grovecorev1alpha1.PodCliqueSpec{
+	pclq.Spec = grovecorev1beta1.PodCliqueSpec{
 		Replicas:     1,
 		MinAvailable: ptr.To[int32](1),
 	}
-	pclq.Status = grovecorev1alpha1.PodCliqueStatus{ObservedGeneration: ptr.To[int64](1)}
+	pclq.Status = grovecorev1beta1.PodCliqueStatus{ObservedGeneration: ptr.To[int64](1)}
 	pod := createReadyOwnedPodWithHash("ready-pod", pclq, templateHash)
 
 	conflict := apierrors.NewConflict(
-		schema.GroupResource{Group: grovecorev1alpha1.SchemeGroupVersion.Group, Resource: "podcliques"},
+		schema.GroupResource{Group: grovecorev1beta1.SchemeGroupVersion.Group, Resource: "podcliques"},
 		pclq.Name, errors.New("object was modified"))
 	cl := testutils.NewTestClientBuilder().
 		WithObjects(pcs, pclq, pod).
@@ -595,13 +639,13 @@ func TestMutateSelector(t *testing.T) {
 		pcsgMemberFQN = "test-pcs-0-prefill-0-worker"
 		pcsgName      = "test-pcs-0-prefill"
 	)
-	withScale := &grovecorev1alpha1.AutoScalingConfig{MaxReplicas: 5}
+	withScale := &grovecorev1beta1.AutoScalingConfig{MaxReplicas: 5}
 
 	tests := []struct {
 		name             string
 		pclqName         string
 		pcsgMemberLabel  string // empty == standalone
-		scaleConfig      *grovecorev1alpha1.AutoScalingConfig
+		scaleConfig      *grovecorev1beta1.AutoScalingConfig
 		expectSelectorOK bool
 	}{
 		{name: "standalone, no ScaleConfig", pclqName: standaloneFQN, expectSelectorOK: true},
@@ -618,9 +662,21 @@ func TestMutateSelector(t *testing.T) {
 			if tt.pcsgMemberLabel != "" {
 				labels[apicommon.LabelPodCliqueScalingGroup] = tt.pcsgMemberLabel
 			}
-			pclq := &grovecorev1alpha1.PodClique{
-				ObjectMeta: metav1.ObjectMeta{Name: tt.pclqName, Labels: labels},
-				Spec:       grovecorev1alpha1.PodCliqueSpec{ScaleConfig: tt.scaleConfig},
+			ownerKind := constants.KindPodCliqueSet
+			if tt.pcsgMemberLabel != "" {
+				ownerKind = constants.KindPodCliqueScalingGroup
+			}
+			pclq := &grovecorev1beta1.PodClique{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:   tt.pclqName,
+					Labels: labels,
+					OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: grovecorev1beta1.SchemeGroupVersion.String(),
+						Kind:       ownerKind,
+						Controller: ptr.To(true),
+					}},
+				},
+				Spec: grovecorev1beta1.PodCliqueSpec{ScaleConfig: tt.scaleConfig},
 			}
 
 			err := mutateSelector(pcsName, pclq)
@@ -633,4 +689,182 @@ func TestMutateSelector(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMutateUpdateInProgressCondition(t *testing.T) {
+	minutesAgo := func(m int) *metav1.Time {
+		return ptr.To(metav1.NewTime(time.Now().Add(-time.Duration(m) * time.Minute)))
+	}
+	tests := []struct {
+		description          string
+		updateProgress       *grovecorev1beta1.PodCliqueUpdateProgress
+		updatedReplicas      int32
+		originalUpdated      int32
+		progressDeadline     *metav1.Duration
+		wantStatus           metav1.ConditionStatus
+		wantReason           string
+		wantLastProgressed   bool // whether LastProgressedAt should be set after the call
+		wantProgressAdvanced bool // whether LastProgressedAt should be more recent than before the call
+	}{
+		{
+			description:        "no update in progress",
+			updateProgress:     nil,
+			wantStatus:         metav1.ConditionFalse,
+			wantReason:         constants.ConditionReasonNoActiveUpdate,
+			wantLastProgressed: false,
+		},
+		{
+			description:        "completed update clears LastProgressedAt",
+			updateProgress:     &grovecorev1beta1.PodCliqueUpdateProgress{UpdateEndedAt: ptr.To(metav1.Now()), LastProgressedAt: minutesAgo(5)},
+			wantStatus:         metav1.ConditionFalse,
+			wantReason:         constants.ConditionReasonNoActiveUpdate,
+			wantLastProgressed: false,
+		},
+		{
+			description:          "first in-progress reconcile sets LastProgressedAt",
+			updateProgress:       &grovecorev1beta1.PodCliqueUpdateProgress{UpdateStartedAt: metav1.Now()},
+			wantStatus:           metav1.ConditionTrue,
+			wantReason:           constants.ConditionReasonProgressing,
+			wantLastProgressed:   true,
+			wantProgressAdvanced: true,
+		},
+		{
+			description:          "progress advances LastProgressedAt",
+			updateProgress:       &grovecorev1beta1.PodCliqueUpdateProgress{LastProgressedAt: minutesAgo(5)},
+			updatedReplicas:      2,
+			originalUpdated:      1,
+			wantStatus:           metav1.ConditionTrue,
+			wantReason:           constants.ConditionReasonProgressing,
+			wantLastProgressed:   true,
+			wantProgressAdvanced: true,
+		},
+		{
+			description:        "no progress within deadline stays Progressing and keeps LastProgressedAt",
+			updateProgress:     &grovecorev1beta1.PodCliqueUpdateProgress{LastProgressedAt: minutesAgo(1)},
+			updatedReplicas:    1,
+			originalUpdated:    1,
+			progressDeadline:   &metav1.Duration{Duration: 10 * time.Minute},
+			wantStatus:         metav1.ConditionTrue,
+			wantReason:         constants.ConditionReasonProgressing,
+			wantLastProgressed: true,
+		},
+		{
+			description:        "no progress past deadline is Unknown",
+			updateProgress:     &grovecorev1beta1.PodCliqueUpdateProgress{LastProgressedAt: minutesAgo(10)},
+			updatedReplicas:    1,
+			originalUpdated:    1,
+			progressDeadline:   &metav1.Duration{Duration: time.Minute},
+			wantStatus:         metav1.ConditionUnknown,
+			wantReason:         constants.ConditionReasonProgressDeadlineExceeded,
+			wantLastProgressed: true,
+		},
+		{
+			description:        "no deadline configured never goes Unknown",
+			updateProgress:     &grovecorev1beta1.PodCliqueUpdateProgress{LastProgressedAt: minutesAgo(60)},
+			updatedReplicas:    1,
+			originalUpdated:    1,
+			wantStatus:         metav1.ConditionTrue,
+			wantReason:         constants.ConditionReasonProgressing,
+			wantLastProgressed: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.description, func(t *testing.T) {
+			pclq := &grovecorev1beta1.PodClique{
+				Status: grovecorev1beta1.PodCliqueStatus{
+					UpdatedReplicas: tc.updatedReplicas,
+					UpdateProgress:  tc.updateProgress,
+				},
+			}
+			originalStatus := &grovecorev1beta1.PodCliqueStatus{UpdatedReplicas: tc.originalUpdated}
+			before := metav1.Now()
+
+			mutateUpdateInProgressCondition(pclq, originalStatus, tc.progressDeadline)
+
+			cond := meta.FindStatusCondition(pclq.Status.Conditions, constants.ConditionTypeUpdateInProgress)
+			require.NotNil(t, cond)
+			assert.Equal(t, tc.wantStatus, cond.Status)
+			assert.Equal(t, tc.wantReason, cond.Reason)
+			if tc.updateProgress != nil {
+				if tc.wantLastProgressed {
+					require.NotNil(t, pclq.Status.UpdateProgress.LastProgressedAt)
+					if tc.wantProgressAdvanced {
+						assert.False(t, pclq.Status.UpdateProgress.LastProgressedAt.Before(&before), "LastProgressedAt should be advanced to now")
+					}
+				} else {
+					assert.Nil(t, pclq.Status.UpdateProgress.LastProgressedAt)
+				}
+			}
+		})
+	}
+}
+
+func newPodCliqueHashConvergenceFixture(t *testing.T) (*grovecorev1beta1.PodCliqueSet, *grovecorev1beta1.PodClique, string) {
+	t.Helper()
+	template := &grovecorev1beta1.PodCliqueTemplateSpec{
+		Name: "worker",
+		Spec: grovecorev1beta1.PodCliqueSpec{
+			PodSpec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "main", Image: "main:v1"}},
+			},
+		},
+	}
+	generationHash := "current-generation-hash"
+	pcs := &grovecorev1beta1.PodCliqueSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "pcs", Namespace: "default"},
+		Spec: grovecorev1beta1.PodCliqueSetSpec{
+			Template: grovecorev1beta1.PodCliqueSetTemplateSpec{
+				Cliques: []*grovecorev1beta1.PodCliqueTemplateSpec{template},
+			},
+		},
+		Status: grovecorev1beta1.PodCliqueSetStatus{
+			CurrentGenerationHash: ptr.To(generationHash),
+		},
+	}
+	pclq := &grovecorev1beta1.PodClique{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pcs-0-worker",
+			Namespace: "default",
+			Labels: map[string]string{
+				apicommon.LabelPartOfKey:                "pcs",
+				apicommon.LabelPodCliqueSetReplicaIndex: "0",
+			},
+		},
+	}
+	templateHash, err := componentutils.GetExpectedPCLQPodTemplateHash(pcs, pclq.ObjectMeta)
+	require.NoError(t, err)
+	pclq.Labels[apicommon.LabelPodTemplateHash] = templateHash
+	return pcs, pclq, templateHash
+}
+
+// createPodWithHash creates a test pod with the specified template hash label
+func createPodWithHash(name string, templateHash string) *corev1.Pod {
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name,
+			Labels: map[string]string{
+				apicommon.LabelPodTemplateHash: templateHash,
+			},
+		},
+	}
+}
+
+func createReadyOwnedPodWithHash(name string, owner *grovecorev1beta1.PodClique, templateHash string) *corev1.Pod {
+	pod := createPodWithHash(name, templateHash)
+	pod.Namespace = owner.Namespace
+	pod.Labels[apicommon.LabelPodClique] = owner.Name
+	pod.OwnerReferences = []metav1.OwnerReference{
+		*metav1.NewControllerRef(owner, grovecorev1beta1.SchemeGroupVersion.WithKind("PodClique")),
+	}
+	pod.Status.Conditions = []corev1.PodCondition{
+		{
+			Type:   corev1.PodScheduled,
+			Status: corev1.ConditionTrue,
+		},
+		{
+			Type:   corev1.PodReady,
+			Status: corev1.ConditionTrue,
+		},
+	}
+	return pod
 }

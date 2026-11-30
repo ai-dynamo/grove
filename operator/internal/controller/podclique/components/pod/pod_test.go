@@ -23,8 +23,8 @@ import (
 
 	"github.com/ai-dynamo/grove/operator/api/common"
 	"github.com/ai-dynamo/grove/operator/api/common/constants"
-	configv1alpha1 "github.com/ai-dynamo/grove/operator/api/config/v1alpha1"
-	grovecorev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	configv1beta1 "github.com/ai-dynamo/grove/operator/api/config/v1beta1"
+	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/internal/scheduler"
 	"github.com/ai-dynamo/grove/operator/internal/scheduler/lpx"
 	testutils "github.com/ai-dynamo/grove/operator/test/utils"
@@ -32,6 +32,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -69,10 +70,13 @@ func TestBuildResourceWithLPXBackend(t *testing.T) {
 
 	uid := types.UID("test-uid")
 	podSpec := corev1.PodSpec{
-		SchedulerName: string(configv1alpha1.SchedulerNameLPX),
+		SchedulerName: string(configv1beta1.SchedulerNameLPX),
 		Containers: []corev1.Container{{
 			Name:  "worker",
 			Image: "worker",
+			Resources: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceName("lpu.nvidia.com/lpu"): resource.MustParse("1")},
+			},
 		}},
 		ResourceClaims: []corev1.PodResourceClaim{{
 			Name:              "gpu",
@@ -80,6 +84,7 @@ func TestBuildResourceWithLPXBackend(t *testing.T) {
 		}},
 	}
 	pcs := testutils.NewPodCliqueSetBuilder(pcsName, namespace, uid).
+		WithCliqueStartupType(ptr.To(grovecorev1beta1.CliqueStartupTypeInOrder)).
 		WithPodCliqueTemplateSpec(
 			testutils.NewPodCliqueTemplateSpecBuilder(cliqueName).
 				WithPodSpec(podSpec).
@@ -88,24 +93,29 @@ func TestBuildResourceWithLPXBackend(t *testing.T) {
 		Build()
 	pclq := testutils.NewPodCliqueBuilder(pcsName, uid, cliqueName, namespace, 0).Build()
 	pclq.Spec.PodSpec = *podSpec.DeepCopy()
-	pclq.Annotations = map[string]string{"example.com/source": "podclique"}
+	pclq.Annotations = map[string]string{
+		"example.com/source": "podclique",
+		constants.AnnotationPodCliqueScalingGroupPodIndexOffset: "0",
+	}
 
 	scheme := runtime.NewScheme()
-	require.NoError(t, grovecorev1alpha1.AddToScheme(scheme))
+	require.NoError(t, grovecorev1beta1.AddToScheme(scheme))
 	registry := &testutils.FakeSchedulerRegistry{
 		Backends: map[string]scheduler.Backend{
-			string(configv1alpha1.SchedulerNameLPX): lpx.New(
-				configv1alpha1.SchedulerProfile{Name: configv1alpha1.SchedulerNameLPX},
+			string(configv1beta1.SchedulerNameLPX): lpx.New(
+				nil,
+				configv1beta1.SchedulerProfile{Name: configv1beta1.SchedulerNameLPX},
+				testutils.NewFakeSchedulerBackend(string(configv1beta1.SchedulerNameKai)),
 			),
 		},
-		DefaultBackend: string(configv1alpha1.SchedulerNameLPX),
+		DefaultBackend: string(configv1beta1.SchedulerNameLPX),
 	}
 	resource := &_resource{scheme: scheme, schedRegistry: registry}
 	pod := &corev1.Pod{}
 
-	require.NoError(t, resource.buildResource(pcs, pclq, podGangName, pod, 0))
+	require.NoError(t, resource.buildResource(pcs, pclq, podGangName, pod, 0, nil))
 
-	assert.Equal(t, string(configv1alpha1.SchedulerNameLPX), pod.Spec.SchedulerName)
+	assert.Equal(t, string(configv1beta1.SchedulerNameLPX), pod.Spec.SchedulerName)
 	assert.Equal(t, pclq.Name+"-", pod.GenerateName)
 	assert.Equal(t, podGangName, pod.Labels[common.LabelPodGang])
 	require.Len(t, pod.Spec.SchedulingGates, 1)
@@ -114,6 +124,7 @@ func TestBuildResourceWithLPXBackend(t *testing.T) {
 	require.NotNil(t, pod.Spec.ResourceClaims[0].ResourceClaimName)
 	assert.Equal(t, claimName, *pod.Spec.ResourceClaims[0].ResourceClaimName)
 	assert.Equal(t, "podclique", pod.Annotations["example.com/source"])
+	assert.NotContains(t, pod.Annotations, constants.AnnotationPodCliqueScalingGroupPodIndexOffset)
 
 	pod.Annotations["example.com/source"] = "pod"
 	assert.Equal(t, "podclique", pclq.Annotations["example.com/source"])
@@ -217,18 +228,18 @@ func TestGetSelectorLabelsForPods_PCSGOwnedPodClique(t *testing.T) {
 func TestAddEnvironmentVariables(t *testing.T) {
 	tests := []struct {
 		name              string
-		pclq              *grovecorev1alpha1.PodClique
+		pclq              *grovecorev1beta1.PodClique
 		expectedEnvVars   []string
 		unexpectedEnvVars []string
 	}{
 		{
 			name: "standalone PodClique",
-			pclq: &grovecorev1alpha1.PodClique{
+			pclq: &grovecorev1beta1.PodClique{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-pclq",
 					Namespace: "test-ns",
 				},
-				Spec: grovecorev1alpha1.PodCliqueSpec{
+				Spec: grovecorev1beta1.PodCliqueSpec{
 					PodSpec: corev1.PodSpec{
 						Containers: []corev1.Container{
 							{
@@ -246,10 +257,11 @@ func TestAddEnvironmentVariables(t *testing.T) {
 				constants.EnvVarHeadlessService,
 				constants.EnvVarPodIndex,
 			},
+			unexpectedEnvVars: []string{constants.EnvVarPodCliqueScalingGroupPodIndex},
 		},
 		{
 			name: "PCSG member PodClique",
-			pclq: &grovecorev1alpha1.PodClique{
+			pclq: &grovecorev1beta1.PodClique{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-pclq",
 					Namespace: "test-ns",
@@ -257,7 +269,7 @@ func TestAddEnvironmentVariables(t *testing.T) {
 						common.LabelPodCliqueScalingGroup: "test-pcsg",
 					},
 				},
-				Spec: grovecorev1alpha1.PodCliqueSpec{
+				Spec: grovecorev1beta1.PodCliqueSpec{
 					PodSpec: corev1.PodSpec{
 						Containers: []corev1.Container{
 							{
@@ -274,6 +286,7 @@ func TestAddEnvironmentVariables(t *testing.T) {
 				constants.EnvVarPodCliqueName,
 				constants.EnvVarHeadlessService,
 				constants.EnvVarPodIndex,
+				constants.EnvVarPodCliqueScalingGroupPodIndex,
 			},
 		},
 	}
@@ -301,19 +314,63 @@ func TestAddEnvironmentVariables(t *testing.T) {
 					}
 				}
 
-				// Verify Grove environment variables use direct values (except pod index which uses fieldRef)
+				// Verify Grove environment variables use direct values, except pod indices sourced from labels.
 				directValueEnvVars := filterOutEnvVar(tt.expectedEnvVars, constants.EnvVarPodIndex)
+				directValueEnvVars = filterOutEnvVar(directValueEnvVars, constants.EnvVarPodCliqueScalingGroupPodIndex)
 				assertGroveEnvVarsDirectValues(t, container, directValueEnvVars)
 				assertEnvVarUsesFieldRef(t, container, constants.EnvVarPodIndex, fmt.Sprintf("metadata.labels['%s']", common.LabelPodCliquePodIndex))
+				if tt.pclq.Labels[common.LabelPodCliqueScalingGroup] != "" {
+					assertEnvVarUsesFieldRef(t, container, constants.EnvVarPodCliqueScalingGroupPodIndex, fmt.Sprintf("metadata.labels['%s']", common.LabelPodCliqueScalingGroupPodIndex))
+				}
 			}
 		})
 	}
 }
 
+func TestGetPCSGPodIndex(t *testing.T) {
+	t.Run("PCSG member", func(t *testing.T) {
+		pclq := &grovecorev1beta1.PodClique{ObjectMeta: metav1.ObjectMeta{
+			Labels: map[string]string{
+				common.LabelPodCliqueScalingGroup: "test-pcs-0-engine",
+			},
+			Annotations: map[string]string{constants.AnnotationPodCliqueScalingGroupPodIndexOffset: "2"},
+		}}
+
+		index, err := getPCSGPodIndex(pclq, 1)
+		require.NoError(t, err)
+		require.NotNil(t, index)
+		assert.Equal(t, 3, *index)
+	})
+
+	t.Run("standalone PodClique", func(t *testing.T) {
+		index, err := getPCSGPodIndex(&grovecorev1beta1.PodClique{}, 0)
+
+		require.NoError(t, err)
+		assert.Nil(t, index)
+	})
+
+	t.Run("PCSG member without offset", func(t *testing.T) {
+		pclq := &grovecorev1beta1.PodClique{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+			common.LabelPodCliqueScalingGroup: "test-pcs-0-engine",
+		}}}
+
+		index, err := getPCSGPodIndex(pclq, 0)
+
+		assert.Error(t, err)
+		assert.Nil(t, index)
+	})
+}
+
+func TestGetLabelsIncludesPCSGPodIndex(t *testing.T) {
+	labels := getLabels(metav1.ObjectMeta{}, "test-pcs", "test-podgang", 0, 1, ptr.To(2))
+
+	assert.Equal(t, "2", labels[common.LabelPodCliqueScalingGroupPodIndex])
+}
+
 func TestAddGroveEnvironmentVariables_NoDuplicates(t *testing.T) {
 	tests := []struct {
 		name            string
-		pclq            *grovecorev1alpha1.PodClique
+		pclq            *grovecorev1beta1.PodClique
 		existingEnvVars []corev1.EnvVar
 		expectedEnvVars []string
 		shouldReplace   map[string]string // env var name -> expected value
@@ -321,12 +378,12 @@ func TestAddGroveEnvironmentVariables_NoDuplicates(t *testing.T) {
 	}{
 		{
 			name: "Container with existing Grove env vars - should replace",
-			pclq: &grovecorev1alpha1.PodClique{
+			pclq: &grovecorev1beta1.PodClique{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-pclq",
 					Namespace: "test-ns",
 				},
-				Spec: grovecorev1alpha1.PodCliqueSpec{
+				Spec: grovecorev1beta1.PodCliqueSpec{
 					PodSpec: corev1.PodSpec{
 						Containers: []corev1.Container{
 							{
@@ -363,12 +420,12 @@ func TestAddGroveEnvironmentVariables_NoDuplicates(t *testing.T) {
 		},
 		{
 			name: "Container with user env vars - should preserve",
-			pclq: &grovecorev1alpha1.PodClique{
+			pclq: &grovecorev1beta1.PodClique{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-pclq",
 					Namespace: "test-ns",
 				},
-				Spec: grovecorev1alpha1.PodCliqueSpec{
+				Spec: grovecorev1beta1.PodCliqueSpec{
 					PodSpec: corev1.PodSpec{
 						Containers: []corev1.Container{
 							{
@@ -393,12 +450,12 @@ func TestAddGroveEnvironmentVariables_NoDuplicates(t *testing.T) {
 		},
 		{
 			name: "Container with mixed env vars - should replace Grove, preserve user",
-			pclq: &grovecorev1alpha1.PodClique{
+			pclq: &grovecorev1beta1.PodClique{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-pclq",
 					Namespace: "test-ns",
 				},
-				Spec: grovecorev1alpha1.PodCliqueSpec{
+				Spec: grovecorev1beta1.PodCliqueSpec{
 					PodSpec: corev1.PodSpec{
 						Containers: []corev1.Container{
 							{
@@ -427,7 +484,7 @@ func TestAddGroveEnvironmentVariables_NoDuplicates(t *testing.T) {
 		},
 		{
 			name: "PCSG PodClique with existing env vars",
-			pclq: &grovecorev1alpha1.PodClique{
+			pclq: &grovecorev1beta1.PodClique{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-pclq",
 					Namespace: "test-ns",
@@ -435,7 +492,7 @@ func TestAddGroveEnvironmentVariables_NoDuplicates(t *testing.T) {
 						common.LabelPodCliqueScalingGroup: "test-pcsg",
 					},
 				},
-				Spec: grovecorev1alpha1.PodCliqueSpec{
+				Spec: grovecorev1beta1.PodCliqueSpec{
 					PodSpec: corev1.PodSpec{
 						Containers: []corev1.Container{
 							{
@@ -443,6 +500,7 @@ func TestAddGroveEnvironmentVariables_NoDuplicates(t *testing.T) {
 								Image: "test-image",
 								Env: []corev1.EnvVar{
 									{Name: "GROVE_PCSG_NAME", Value: "old-pcsg-name"},
+									{Name: constants.EnvVarPodCliqueScalingGroupPodIndex, Value: "stale"},
 									{Name: "USER_VAR", Value: "user-value"},
 								},
 							},
@@ -455,6 +513,7 @@ func TestAddGroveEnvironmentVariables_NoDuplicates(t *testing.T) {
 				constants.EnvVarPodCliqueSetIndex,
 				constants.EnvVarPodCliqueName,
 				constants.EnvVarHeadlessService,
+				constants.EnvVarPodCliqueScalingGroupPodIndex,
 			},
 			shouldReplace:  map[string]string{},
 			shouldPreserve: []string{"USER_VAR"},
@@ -476,6 +535,9 @@ func TestAddGroveEnvironmentVariables_NoDuplicates(t *testing.T) {
 				constants.EnvVarHeadlessService,
 				constants.EnvVarPodIndex,
 			}
+			if tt.pclq.Labels[common.LabelPodCliqueScalingGroup] != "" {
+				expectedPrefix = append(expectedPrefix, constants.EnvVarPodCliqueScalingGroupPodIndex)
+			}
 			assertContainer := func(container corev1.Container) {
 				assertExpectedEnvVars(t, container, tt.expectedEnvVars)
 				assertReplacedEnvVars(t, container, tt.shouldReplace)
@@ -486,6 +548,9 @@ func TestAddGroveEnvironmentVariables_NoDuplicates(t *testing.T) {
 					assert.Equal(t, envVarName, container.Env[i].Name)
 				}
 				assertEnvVarUsesFieldRef(t, container, constants.EnvVarPodIndex, fmt.Sprintf("metadata.labels['%s']", common.LabelPodCliquePodIndex))
+				if tt.pclq.Labels[common.LabelPodCliqueScalingGroup] != "" {
+					assertEnvVarUsesFieldRef(t, container, constants.EnvVarPodCliqueScalingGroupPodIndex, fmt.Sprintf("metadata.labels['%s']", common.LabelPodCliqueScalingGroupPodIndex))
+				}
 			}
 			for _, container := range pod.Spec.Containers {
 				assertContainer(container)
@@ -503,7 +568,7 @@ func TestAddGroveEnvironmentVariables_EmptyContainers(t *testing.T) {
 			Containers: []corev1.Container{},
 		},
 	}
-	pclq := &grovecorev1alpha1.PodClique{
+	pclq := &grovecorev1beta1.PodClique{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-pclq",
 			Namespace: "test-ns",
@@ -533,7 +598,7 @@ func TestAddGroveEnvironmentVariables_MultipleContainers(t *testing.T) {
 			},
 		},
 	}
-	pclq := &grovecorev1alpha1.PodClique{
+	pclq := &grovecorev1beta1.PodClique{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-pclq",
 			Namespace: "test-ns",
@@ -564,6 +629,315 @@ func TestAddGroveEnvironmentVariables_MultipleContainers(t *testing.T) {
 }
 
 // Helper functions
+
+// Test_generateArgsForInitContainer_WaitsOnParentReplicaInOwnPodGang covers the resolution half of #873.
+// The health-ordered drain selects the unavailable replica into the first anchor (its input and selection
+// are covered by TestBuildAnchorBearingSubStepPicksWorstOffFirst). Given that committed anchor, which pairs
+// prefill replica 1 with decode replica 0, decode-0 (which starts after prefill) must wait on prefill
+// replica 1, the prefill replica in its own PodGang, and never on prefill replica 0, which the stale
+// pre-update anchor still holds and this pod's init container can never observe.
+func Test_generateArgsForInitContainer_WaitsOnParentReplicaInOwnPodGang(t *testing.T) {
+	const (
+		pcsName  = "ml"
+		oldEpoch = "100"
+		newEpoch = "200"
+	)
+	pcs := &grovecorev1beta1.PodCliqueSet{
+		ObjectMeta: metav1.ObjectMeta{Name: pcsName},
+		Spec: grovecorev1beta1.PodCliqueSetSpec{
+			Template: grovecorev1beta1.PodCliqueSetTemplateSpec{
+				StartupType: ptr.To(grovecorev1beta1.CliqueStartupTypeExplicit),
+				Cliques: []*grovecorev1beta1.PodCliqueTemplateSpec{
+					{Name: "pf", Spec: grovecorev1beta1.PodCliqueSpec{MinAvailable: ptr.To(int32(1))}},
+					{Name: "dc", Spec: grovecorev1beta1.PodCliqueSpec{MinAvailable: ptr.To(int32(1)), StartsAfter: []string{"pf"}}},
+				},
+				PodCliqueScalingGroupConfigs: []grovecorev1beta1.PodCliqueScalingGroupConfig{
+					{Name: "prefill", CliqueNames: []string{"pf"}},
+					{Name: "decode", CliqueNames: []string{"dc"}},
+				},
+			},
+		},
+	}
+	rnr := common.ResourceNameReplica{Name: pcsName, Replica: 0}
+	newAnchorGangName := common.GenerateAnchorPodGangName(rnr, newEpoch)
+	// Mid coherent update: the old-generation anchor still holds the replicas that have not migrated, and
+	// the new-generation anchor is the first the health-ordered drain produced, pairing the unavailable
+	// prefill replica 1 with decode replica 0.
+	pgm := &grovecorev1beta1.PodGangMap{
+		Spec: grovecorev1beta1.PodGangMapSpec{
+			Entries: []grovecorev1beta1.PodGangEntry{
+				{
+					Epoch:                      oldEpoch,
+					PodCliqueSetGenerationHash: "old-hash",
+					Role:                       grovecorev1beta1.PodGangEntryRoleAnchor,
+					PCSGReplicaIndices:         map[string][]int32{"prefill": {0}, "decode": {1}},
+				},
+				{
+					Epoch:                      newEpoch,
+					PodCliqueSetGenerationHash: "new-hash",
+					Role:                       grovecorev1beta1.PodGangEntryRoleAnchor,
+					PCSGReplicaIndices:         map[string][]int32{"prefill": {1}, "decode": {0}},
+				},
+			},
+		},
+	}
+	// decode replica 0 on the new generation; its pod belongs to the new anchor PodGang. Its StartsAfter is
+	// intentionally left empty: the operator derives the dependency from the PCS template, not this field.
+	pclq := &grovecorev1beta1.PodClique{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: fmt.Sprintf("%s-0-decode-0-dc", pcsName),
+			Labels: map[string]string{
+				common.LabelPartOfKey:                         pcsName,
+				common.LabelPodCliqueScalingGroup:             fmt.Sprintf("%s-0-decode", pcsName),
+				common.LabelPodCliqueScalingGroupReplicaIndex: "0",
+			},
+		},
+	}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{common.LabelPodGang: newAnchorGangName}}}
+
+	args, err := generateArgsForInitContainer(pcs, pclq, pod, pgm)
+	require.NoError(t, err)
+	assert.Equal(t, []string{fmt.Sprintf("--podcliques=%s-0-prefill-1-pf:1", pcsName)}, args)
+}
+
+// Test_generateArgsForInitContainer_IgnoresStalePreUpgradeStartsAfter verifies the resolver derives startup
+// dependencies from the PodCliqueSet template, not from the PodClique's StartsAfter. An existing PCSG child
+// created by an older operator still carries a resolved parent FQN in StartsAfter; after an upgrade the
+// resolver must ignore that stale value and still emit the parent resolved against the pod's own gang.
+func Test_generateArgsForInitContainer_IgnoresStalePreUpgradeStartsAfter(t *testing.T) {
+	const (
+		pcsName = "ml"
+		epoch   = "100"
+	)
+	pcs := &grovecorev1beta1.PodCliqueSet{
+		ObjectMeta: metav1.ObjectMeta{Name: pcsName},
+		Spec: grovecorev1beta1.PodCliqueSetSpec{
+			Template: grovecorev1beta1.PodCliqueSetTemplateSpec{
+				StartupType: ptr.To(grovecorev1beta1.CliqueStartupTypeExplicit),
+				Cliques: []*grovecorev1beta1.PodCliqueTemplateSpec{
+					{Name: "pf", Spec: grovecorev1beta1.PodCliqueSpec{MinAvailable: ptr.To(int32(1))}},
+					{Name: "dc", Spec: grovecorev1beta1.PodCliqueSpec{MinAvailable: ptr.To(int32(1)), StartsAfter: []string{"pf"}}},
+				},
+				PodCliqueScalingGroupConfigs: []grovecorev1beta1.PodCliqueScalingGroupConfig{
+					{Name: "prefill", CliqueNames: []string{"pf"}},
+					{Name: "decode", CliqueNames: []string{"dc"}},
+				},
+			},
+		},
+	}
+	rnr := common.ResourceNameReplica{Name: pcsName, Replica: 0}
+	anchorGangName := common.GenerateAnchorPodGangName(rnr, epoch)
+	pgm := &grovecorev1beta1.PodGangMap{
+		Spec: grovecorev1beta1.PodGangMapSpec{
+			Entries: []grovecorev1beta1.PodGangEntry{
+				{
+					Epoch:                      epoch,
+					PodCliqueSetGenerationHash: "hash",
+					Role:                       grovecorev1beta1.PodGangEntryRoleAnchor,
+					PCSGReplicaIndices:         map[string][]int32{"prefill": {0}, "decode": {0}},
+				},
+			},
+		},
+	}
+	// Existing PCSG child from an older operator: StartsAfter still holds a resolved parent FQN that is not a
+	// clique name. If the resolver trusted it, StartupDependencyTargetsInEntry would match nothing and emit
+	// no wait target, letting decode start before prefill.
+	pclq := &grovecorev1beta1.PodClique{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: fmt.Sprintf("%s-0-decode-0-dc", pcsName),
+			Labels: map[string]string{
+				common.LabelPartOfKey:                         pcsName,
+				common.LabelPodCliqueScalingGroup:             fmt.Sprintf("%s-0-decode", pcsName),
+				common.LabelPodCliqueScalingGroupReplicaIndex: "0",
+			},
+		},
+		Spec: grovecorev1beta1.PodCliqueSpec{StartsAfter: []string{fmt.Sprintf("%s-0-prefill-1-pf", pcsName)}},
+	}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{common.LabelPodGang: anchorGangName}}}
+
+	args, err := generateArgsForInitContainer(pcs, pclq, pod, pgm)
+	require.NoError(t, err)
+	assert.Equal(t, []string{fmt.Sprintf("--podcliques=%s-0-prefill-0-pf:1", pcsName)}, args)
+}
+
+func TestCliqueTemplateName(t *testing.T) {
+	const pcsName = "ml"
+	rnr := common.ResourceNameReplica{Name: pcsName, Replica: 0}
+	tests := []struct {
+		description string
+		pclq        *grovecorev1beta1.PodClique
+		want        string
+	}{
+		{
+			description: "standalone PodClique FQN yields the clique template name",
+			pclq:        &grovecorev1beta1.PodClique{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("%s-0-frontend", pcsName)}},
+			want:        "frontend",
+		},
+		{
+			description: "PodCliqueScalingGroup member FQN yields the clique template name",
+			pclq: &grovecorev1beta1.PodClique{ObjectMeta: metav1.ObjectMeta{
+				Name: fmt.Sprintf("%s-0-decode-0-dc", pcsName),
+				Labels: map[string]string{
+					common.LabelPodCliqueScalingGroup:             fmt.Sprintf("%s-0-decode", pcsName),
+					common.LabelPodCliqueScalingGroupReplicaIndex: "0",
+				},
+			}},
+			want: "dc",
+		},
+		{
+			description: "PodCliqueScalingGroup member clique name containing hyphens is recovered intact",
+			pclq: &grovecorev1beta1.PodClique{ObjectMeta: metav1.ObjectMeta{
+				Name: fmt.Sprintf("%s-0-decode-2-worker-a", pcsName),
+				Labels: map[string]string{
+					common.LabelPodCliqueScalingGroup:             fmt.Sprintf("%s-0-decode", pcsName),
+					common.LabelPodCliqueScalingGroupReplicaIndex: "2",
+				},
+			}},
+			want: "worker-a",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.description, func(t *testing.T) {
+			assert.Equal(t, tc.want, cliqueTemplateName(tc.pclq, rnr))
+		})
+	}
+}
+
+// Test_generateArgsForInitContainer_BoundsStandaloneWaitToGangCommittedCount is the scale-in reproducer: a
+// worker PCSG member starts after a standalone frontend with MinAvailable 2. A scale-in can leave the gang
+// holding only one frontend pod, so the worker's init container must wait on just that one pod, not the full
+// MinAvailable, or it would never finish starting since it watches only its own gang.
+func Test_generateArgsForInitContainer_BoundsStandaloneWaitToGangCommittedCount(t *testing.T) {
+	const (
+		pcsName = "ml"
+		epoch   = "100"
+	)
+	pcs := &grovecorev1beta1.PodCliqueSet{
+		ObjectMeta: metav1.ObjectMeta{Name: pcsName},
+		Spec: grovecorev1beta1.PodCliqueSetSpec{
+			Template: grovecorev1beta1.PodCliqueSetTemplateSpec{
+				StartupType: ptr.To(grovecorev1beta1.CliqueStartupTypeExplicit),
+				Cliques: []*grovecorev1beta1.PodCliqueTemplateSpec{
+					{Name: "frontend", Spec: grovecorev1beta1.PodCliqueSpec{MinAvailable: ptr.To(int32(2))}},
+					{Name: "worker", Spec: grovecorev1beta1.PodCliqueSpec{MinAvailable: ptr.To(int32(1)), StartsAfter: []string{"frontend"}}},
+				},
+				PodCliqueScalingGroupConfigs: []grovecorev1beta1.PodCliqueScalingGroupConfig{
+					{Name: "decode", CliqueNames: []string{"worker"}},
+				},
+			},
+		},
+	}
+	rnr := common.ResourceNameReplica{Name: pcsName, Replica: 0}
+	anchorGangName := common.GenerateAnchorPodGangName(rnr, epoch)
+	// A gang left with a single frontend pod after a scale-in, co-committing worker replica 1.
+	pgm := &grovecorev1beta1.PodGangMap{
+		Spec: grovecorev1beta1.PodGangMapSpec{
+			Entries: []grovecorev1beta1.PodGangEntry{
+				{
+					Epoch:                      epoch,
+					PodCliqueSetGenerationHash: "hash",
+					Role:                       grovecorev1beta1.PodGangEntryRoleAnchor,
+					PodCliques:                 map[string]int32{"frontend": 1},
+					PCSGReplicaIndices:         map[string][]int32{"decode": {1}},
+				},
+			},
+		},
+	}
+	pclq := &grovecorev1beta1.PodClique{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: fmt.Sprintf("%s-0-decode-1-worker", pcsName),
+			Labels: map[string]string{
+				common.LabelPartOfKey:                         pcsName,
+				common.LabelPodCliqueScalingGroup:             fmt.Sprintf("%s-0-decode", pcsName),
+				common.LabelPodCliqueScalingGroupReplicaIndex: "1",
+			},
+		},
+	}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{common.LabelPodGang: anchorGangName}}}
+
+	args, err := generateArgsForInitContainer(pcs, pclq, pod, pgm)
+	require.NoError(t, err)
+	assert.Equal(t, []string{fmt.Sprintf("--podcliques=%s-0-frontend:1", pcsName)}, args)
+}
+
+func Test_buildResource_AddsStartupInitContainerForInOrderStandalone(t *testing.T) {
+	t.Setenv(envVarInitContainerImage, "registry:5001/grove-initc")
+	const (
+		pcsName   = "ml"
+		namespace = "default"
+		epoch     = "100"
+	)
+	uid := types.UID("test-uid")
+	podSpec := corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "busybox"}}}
+	pcs := testutils.NewPodCliqueSetBuilder(pcsName, namespace, uid).
+		WithCliqueStartupType(ptr.To(grovecorev1beta1.CliqueStartupTypeInOrder)).
+		WithStandaloneClique("leader").
+		WithStandaloneClique("worker").
+		Build()
+	rnr := common.ResourceNameReplica{Name: pcsName, Replica: 0}
+	anchorGangName := common.GenerateAnchorPodGangName(rnr, epoch)
+	pgm := &grovecorev1beta1.PodGangMap{
+		Spec: grovecorev1beta1.PodGangMapSpec{
+			Entries: []grovecorev1beta1.PodGangEntry{{
+				Epoch:                      epoch,
+				PodCliqueSetGenerationHash: "hash",
+				Role:                       grovecorev1beta1.PodGangEntryRoleAnchor,
+				PodCliques:                 map[string]int32{"leader": 1, "worker": 1},
+			}},
+		},
+	}
+	pclq := testutils.NewPodCliqueBuilder(pcsName, uid, "worker", namespace, 0).Build()
+	pclq.Spec.PodSpec = *podSpec.DeepCopy()
+
+	resource := newInitContainerTestResource(t)
+	pod := &corev1.Pod{}
+	require.NoError(t, resource.buildResource(pcs, pclq, anchorGangName, pod, 0, pgm))
+
+	require.Len(t, pod.Spec.InitContainers, 1)
+	assert.Equal(t, initContainerName, pod.Spec.InitContainers[0].Name)
+	assert.Equal(t, []string{fmt.Sprintf("--podcliques=%s-0-leader:1", pcsName)}, pod.Spec.InitContainers[0].Args)
+}
+
+func Test_buildResource_AddsStartupInitContainerForInOrderPCSGMember(t *testing.T) {
+	t.Setenv(envVarInitContainerImage, "registry:5001/grove-initc")
+	const (
+		pcsName   = "ml"
+		namespace = "default"
+		epoch     = "100"
+	)
+	uid := types.UID("test-uid")
+	podSpec := corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "busybox"}}}
+	pcs := testutils.NewPodCliqueSetBuilder(pcsName, namespace, uid).
+		WithCliqueStartupType(ptr.To(grovecorev1beta1.CliqueStartupTypeInOrder)).
+		WithStandaloneClique("leader").
+		WithScalingGroupConfig("decode", []string{"worker"}, 1, 1).
+		Build()
+	rnr := common.ResourceNameReplica{Name: pcsName, Replica: 0}
+	anchorGangName := common.GenerateAnchorPodGangName(rnr, epoch)
+	pgm := &grovecorev1beta1.PodGangMap{
+		Spec: grovecorev1beta1.PodGangMapSpec{
+			Entries: []grovecorev1beta1.PodGangEntry{{
+				Epoch:                      epoch,
+				PodCliqueSetGenerationHash: "hash",
+				Role:                       grovecorev1beta1.PodGangEntryRoleAnchor,
+				PodCliques:                 map[string]int32{"leader": 1},
+				PCSGReplicaIndices:         map[string][]int32{"decode": {0}},
+			}},
+		},
+	}
+	pclq := testutils.NewPCSGPodCliqueBuilder(fmt.Sprintf("%s-0-decode-0-worker", pcsName), namespace, pcsName, fmt.Sprintf("%s-0-decode", pcsName), 0, 0).Build()
+	pclq.Spec.PodSpec = *podSpec.DeepCopy()
+	pclq.Annotations = map[string]string{constants.AnnotationPodCliqueScalingGroupPodIndexOffset: "0"}
+
+	resource := newInitContainerTestResource(t)
+	pod := &corev1.Pod{}
+	require.NoError(t, resource.buildResource(pcs, pclq, anchorGangName, pod, 0, pgm))
+
+	require.Len(t, pod.Spec.InitContainers, 1)
+	assert.Equal(t, initContainerName, pod.Spec.InitContainers[0].Name)
+	assert.Equal(t, []string{fmt.Sprintf("--podcliques=%s-0-leader:1", pcsName)}, pod.Spec.InitContainers[0].Args)
+}
+
 // -------------------------------------------------------------------------------------------
 
 // assertExpectedEnvVars asserts that the expected environment variables are present.
@@ -670,4 +1044,23 @@ func filterOutEnvVar(envVars []string, exclude string) []string {
 		}
 	}
 	return result
+}
+
+// newInitContainerTestResource builds a _resource with a scheme and a fake scheduler registry for exercising
+// buildResource in init-container tests.
+func newInitContainerTestResource(t *testing.T) *_resource {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	require.NoError(t, grovecorev1beta1.AddToScheme(scheme))
+	registry := &testutils.FakeSchedulerRegistry{
+		Backends: map[string]scheduler.Backend{
+			string(configv1beta1.SchedulerNameLPX): lpx.New(
+				nil,
+				configv1beta1.SchedulerProfile{Name: configv1beta1.SchedulerNameLPX},
+				testutils.NewFakeSchedulerBackend(string(configv1beta1.SchedulerNameKai)),
+			),
+		},
+		DefaultBackend: string(configv1beta1.SchedulerNameLPX),
+	}
+	return &_resource{scheme: scheme, schedRegistry: registry}
 }

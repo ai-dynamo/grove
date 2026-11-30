@@ -20,8 +20,9 @@ import (
 	"strings"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
-	grovecorev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/internal/controller/common/component"
+	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/components/sync"
 	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
 	k8sutils "github.com/ai-dynamo/grove/operator/internal/utils/kubernetes"
 
@@ -36,9 +37,9 @@ import (
 )
 
 const (
-	errCodeGetRole grovecorev1alpha1.ErrorCode = "ERR_GET_ROLE"
-	errSyncRole    grovecorev1alpha1.ErrorCode = "ERR_SYNC_ROLE"
-	errDeleteRole  grovecorev1alpha1.ErrorCode = "ERR_DELETE_ROLE"
+	errCodeGetRole grovecorev1beta1.ErrorCode = "ERR_GET_ROLE"
+	errSyncRole    grovecorev1beta1.ErrorCode = "ERR_SYNC_ROLE"
+	errDeleteRole  grovecorev1beta1.ErrorCode = "ERR_DELETE_ROLE"
 )
 
 type _resource struct {
@@ -47,7 +48,7 @@ type _resource struct {
 }
 
 // New creates an instance of Role components operator.
-func New(client client.Client, scheme *runtime.Scheme) component.Operator[grovecorev1alpha1.PodCliqueSet] {
+func New(client client.Client, scheme *runtime.Scheme) component.Operator[grovecorev1beta1.PodCliqueSet, pcssync.State, pcssync.Result] {
 	return &_resource{
 		client: client,
 		scheme: scheme,
@@ -58,8 +59,8 @@ func New(client client.Client, scheme *runtime.Scheme) component.Operator[grovec
 func (r _resource) GetExistingResourceNames(ctx context.Context, _ logr.Logger, pcsObjMeta metav1.ObjectMeta) ([]string, error) {
 	roleNames := make([]string, 0, 1)
 	objectKey := getObjectKey(pcsObjMeta)
-	partialObjMeta, err := k8sutils.GetExistingPartialObjectMetadata(ctx, r.client, rbacv1.SchemeGroupVersion.WithKind("Role"), objectKey)
-	if err != nil {
+	role := &rbacv1.Role{}
+	if err := r.client.Get(ctx, objectKey, role); err != nil {
 		if errors.IsNotFound(err) {
 			return roleNames, nil
 		}
@@ -69,45 +70,45 @@ func (r _resource) GetExistingResourceNames(ctx context.Context, _ logr.Logger, 
 			fmt.Sprintf("Error getting Role: %v for PodCliqueSet: %v", objectKey, k8sutils.GetObjectKeyFromObjectMeta(pcsObjMeta)),
 		)
 	}
-	if metav1.IsControlledBy(partialObjMeta, &pcsObjMeta) {
-		roleNames = append(roleNames, partialObjMeta.Name)
+	if metav1.IsControlledBy(role, &pcsObjMeta) {
+		roleNames = append(roleNames, role.Name)
 	}
 	return roleNames, nil
 }
 
 // Sync synchronizes all resources that the Role Operator manages.
-func (r _resource) Sync(ctx context.Context, logger logr.Logger, pcs *grovecorev1alpha1.PodCliqueSet) error {
+func (r _resource) Sync(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, _ *pcssync.State) (pcssync.Result, error) {
 	existingRoleNames, err := r.GetExistingResourceNames(ctx, logger, pcs.ObjectMeta)
 	if err != nil {
-		return groveerr.WrapError(err,
+		return pcssync.Result{}, groveerr.WrapError(err,
 			errCodeGetRole,
 			component.OperationSync,
 			fmt.Sprintf("Error getting existing Role names for PodCliqueSet: %v", client.ObjectKeyFromObject(pcs)),
 		)
 	}
 	if len(existingRoleNames) > 0 {
-		logger.Info("Role already exists, skipping creation", "existingRole", existingRoleNames[0])
-		return nil
+		logger.V(1).Info("Role already exists, skipping creation", "existingRole", existingRoleNames[0])
+		return pcssync.Result{}, nil
 	}
 	objectKey := getObjectKey(pcs.ObjectMeta)
 	role := emptyRole(objectKey)
-	logger.Info("Running CreateOrUpdate Role", "objectKey", objectKey)
+	logger.V(1).Info("Running CreateOrUpdate Role", "objectKey", objectKey)
 	if err := r.buildResource(pcs, role); err != nil {
-		return groveerr.WrapError(err,
+		return pcssync.Result{}, groveerr.WrapError(err,
 			errSyncRole,
 			component.OperationSync,
 			fmt.Sprintf("Error building Role: %v for PodCliqueSet: %v", objectKey, client.ObjectKeyFromObject(pcs)),
 		)
 	}
 	if err := client.IgnoreAlreadyExists(r.client.Create(ctx, role)); err != nil {
-		return groveerr.WrapError(err,
+		return pcssync.Result{}, groveerr.WrapError(err,
 			errSyncRole,
 			component.OperationSync,
 			fmt.Sprintf("Error syncing Role: %v for PodCliqueSet: %v", objectKey, client.ObjectKeyFromObject(pcs)),
 		)
 	}
 	logger.Info("Created Role", "objectKey", objectKey)
-	return nil
+	return pcssync.Result{}, nil
 }
 
 // Delete removes the Role resource for the PodCliqueSet.
@@ -130,7 +131,7 @@ func (r _resource) Delete(ctx context.Context, logger logr.Logger, pcsObjMeta me
 }
 
 // buildResource configures the Role with pod access permissions.
-func (r _resource) buildResource(pcs *grovecorev1alpha1.PodCliqueSet, role *rbacv1.Role) error {
+func (r _resource) buildResource(pcs *grovecorev1beta1.PodCliqueSet, role *rbacv1.Role) error {
 	role.Labels = getLabels(pcs.ObjectMeta)
 	if err := controllerutil.SetControllerReference(pcs, role, r.scheme); err != nil {
 		return groveerr.WrapError(err,

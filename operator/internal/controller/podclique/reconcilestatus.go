@@ -20,10 +20,10 @@ import (
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	"github.com/ai-dynamo/grove/operator/api/common/constants"
-	grovecorev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	internalconstants "github.com/ai-dynamo/grove/operator/internal/constants"
 	ctrlcommon "github.com/ai-dynamo/grove/operator/internal/controller/common"
-	componentutils "github.com/ai-dynamo/grove/operator/internal/controller/common/component/utils"
+	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
 	k8sutils "github.com/ai-dynamo/grove/operator/internal/utils/kubernetes"
 
 	"github.com/go-logr/logr"
@@ -38,7 +38,7 @@ import (
 )
 
 // reconcileStatus updates the PodClique status
-func (r *Reconciler) reconcileStatus(ctx context.Context, logger logr.Logger, pclq *grovecorev1alpha1.PodClique) ctrlcommon.ReconcileStepResult {
+func (r *Reconciler) reconcileStatus(ctx context.Context, logger logr.Logger, pclq *grovecorev1beta1.PodClique) ctrlcommon.ReconcileStepResult {
 	pcsName := componentutils.GetPodCliqueSetName(pclq.ObjectMeta)
 	pclqObjectKey := client.ObjectKeyFromObject(pclq)
 	// originalStatus captures the scheduled replica count before the mutators run so the
@@ -64,7 +64,7 @@ func (r *Reconciler) reconcileStatus(ctx context.Context, logger logr.Logger, pc
 
 	// mutate PodClique Status Replicas, ReadyReplicas, ScheduleGatedReplicas and UpdatedReplicas.
 	mutateReplicas(pclq, podCategories, len(existingPods))
-	mutateUpdatedReplica(pclq, existingPods)
+	mutateUpdatedReplica(pclq, existingPods, podCategories[corev1.PodScheduled])
 	// mutate PodClique.Status.CurrentPodTemplateHash and PodClique.Status.CurrentPodCliqueSetGenerationHash
 	if err = mutateCurrentHashes(logger, pcs, pclq); err != nil {
 		logger.Error(err, "failed to compute PodClique current hashes")
@@ -75,9 +75,15 @@ func (r *Reconciler) reconcileStatus(ctx context.Context, logger logr.Logger, pc
 	// This prevents prematurely setting incorrect conditions.
 	if pclq.Status.ObservedGeneration != nil {
 		mutatePodCliqueScheduledCondition(pclq)
+		mutateLastScheduled(pclq, originalStatus)
 		mutateMinAvailableBreachedCondition(pclq,
 			len(podCategories[k8sutils.PodHasAtleastOneContainerWithNonZeroExitCode]),
 			len(podCategories[k8sutils.PodStartedButNotReady]))
+		progressDeadline, err := progressDeadlineForPCLQ(pcs, pclq)
+		if err != nil {
+			logger.Error(err, "could not resolve ProgressDeadline for PodClique, proceeding without a deadline")
+		}
+		mutateUpdateInProgressCondition(pclq, originalStatus, progressDeadline)
 		r.emitAllScheduledReplicasLostIfNeeded(pclq, originalStatus.ScheduledReplicas)
 	}
 
@@ -105,9 +111,9 @@ func (r *Reconciler) reconcileStatus(ctx context.Context, logger logr.Logger, pc
 }
 
 // mutateCurrentHashes updates the PodClique's current template and generation hashes when updates are complete
-func mutateCurrentHashes(logger logr.Logger, pcs *grovecorev1alpha1.PodCliqueSet, pclq *grovecorev1alpha1.PodClique) error {
-	if componentutils.IsPCLQAutoUpdateInProgress(pclq) || pclq.Status.UpdatedReplicas != pclq.Status.Replicas {
-		logger.Info("PodClique is currently updating, cannot set PodCliqueSet CurrentGenerationHash yet")
+func mutateCurrentHashes(logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, pclq *grovecorev1beta1.PodClique) error {
+	if componentutils.IsPCLQRollingUpdateInProgress(pclq) || pclq.Status.UpdatedReplicas != pclq.Status.Replicas {
+		logger.V(1).Info("PodClique is currently updating, cannot set PodCliqueSet CurrentGenerationHash yet")
 		return nil
 	}
 	if pclq.Status.UpdateProgress == nil {
@@ -127,13 +133,13 @@ func mutateCurrentHashes(logger logr.Logger, pcs *grovecorev1alpha1.PodCliqueSet
 	return nil
 }
 
-func isPodCliqueTemplateHashCurrent(pclq *grovecorev1alpha1.PodClique, expectedPodTemplateHash string) bool {
+func isPodCliqueTemplateHashCurrent(pclq *grovecorev1beta1.PodClique, expectedPodTemplateHash string) bool {
 	labelPodTemplateHash, ok := pclq.Labels[apicommon.LabelPodTemplateHash]
 	return ok && labelPodTemplateHash == expectedPodTemplateHash
 }
 
 // mutateReplicas updates the PodClique status with current replica counts based on pod categorization
-func mutateReplicas(pclq *grovecorev1alpha1.PodClique, podCategories map[corev1.PodConditionType][]*corev1.Pod, numExistingPods int) {
+func mutateReplicas(pclq *grovecorev1beta1.PodClique, podCategories map[corev1.PodConditionType][]*corev1.Pod, numExistingPods int) {
 	// mutate the PCLQ status with current number of schedule gated, ready pods and updated pods.
 	numNonTerminatingPods := int32(numExistingPods - len(podCategories[k8sutils.TerminatingPod]))
 	pclq.Status.Replicas = numNonTerminatingPods
@@ -142,8 +148,9 @@ func mutateReplicas(pclq *grovecorev1alpha1.PodClique, podCategories map[corev1.
 	pclq.Status.ScheduledReplicas = int32(len(podCategories[corev1.PodScheduled]))
 }
 
-// mutateUpdatedReplica calculates and sets the number of pods with the expected template hash
-func mutateUpdatedReplica(pclq *grovecorev1alpha1.PodClique, existingPods []*corev1.Pod) {
+// mutateUpdatedReplica calculates and sets the number of pods with the expected template hash, and while
+// an update is in progress the number of those pods that are also scheduled.
+func mutateUpdatedReplica(pclq *grovecorev1beta1.PodClique, existingPods, scheduledPods []*corev1.Pod) {
 	var expectedPodTemplateHash string
 	// If UpdateProgress exists (update in progress or recently completed), use the target hash from it.
 	// This covers both the active update phase and the window after completion before CurrentPodTemplateHash is synced.
@@ -163,21 +170,27 @@ func mutateUpdatedReplica(pclq *grovecorev1alpha1.PodClique, existingPods []*cor
 	// This prevents incorrectly marking all existing pods as updated when the PCLQ is first created.
 	// Once the PCLQ is successfully reconciled, the expectedPodTemplateHash will be set and the updated replicas can be calculated correctly.
 	if expectedPodTemplateHash != "" {
-		updatedReplicas := lo.Reduce(existingPods, func(agg int, pod *corev1.Pod, _ int) int {
-			if pod.Labels[apicommon.LabelPodTemplateHash] == expectedPodTemplateHash {
-				return agg + 1
-			}
-			return agg
-		}, 0)
-		pclq.Status.UpdatedReplicas = int32(updatedReplicas)
+		pclq.Status.UpdatedReplicas = countPodsAtTemplateHash(existingPods, expectedPodTemplateHash)
+		// UpdatedScheduledReplicas lives on UpdateProgress and is meaningful only while an update runs. When no
+		// update is in flight the count carries no distinct information over ScheduledReplicas.
+		if pclq.Status.UpdateProgress != nil {
+			pclq.Status.UpdateProgress.UpdatedScheduledReplicas = countPodsAtTemplateHash(scheduledPods, expectedPodTemplateHash)
+		}
 	}
+}
+
+// countPodsAtTemplateHash returns how many of the given Pods carry the pod template hash.
+func countPodsAtTemplateHash(pods []*corev1.Pod, podTemplateHash string) int32 {
+	return int32(lo.CountBy(pods, func(pod *corev1.Pod) bool {
+		return pod.Labels[apicommon.LabelPodTemplateHash] == podTemplateHash
+	}))
 }
 
 // mutateSelector publishes the label selector on the PodClique /scale subresource so HPAs can
 // target the PodClique. PodCliques that belong to a PodCliqueScalingGroup are scaled via the PCSG
 // and must not advertise their own selector.
-func mutateSelector(pcsName string, pclq *grovecorev1alpha1.PodClique) error {
-	if _, isPCSGMember := pclq.Labels[apicommon.LabelPodCliqueScalingGroup]; isPCSGMember {
+func mutateSelector(pcsName string, pclq *grovecorev1beta1.PodClique) error {
+	if !componentutils.IsStandalonePCLQ(pclq) {
 		return nil
 	}
 	labels := lo.Assign(
@@ -198,7 +211,7 @@ func mutateSelector(pcsName string, pclq *grovecorev1alpha1.PodClique) error {
 // non-zero to zero. The MinAvailableBreached condition also flips on this transition, but the
 // event gives operators a discrete, log-visible signal that a previously-running workload is
 // fully down (and that gang termination is now armed and will fire after TerminationDelay).
-func (r *Reconciler) emitAllScheduledReplicasLostIfNeeded(pclq *grovecorev1alpha1.PodClique, originalScheduled int32) {
+func (r *Reconciler) emitAllScheduledReplicasLostIfNeeded(pclq *grovecorev1beta1.PodClique, originalScheduled int32) {
 	if originalScheduled > 0 && pclq.Status.ScheduledReplicas == 0 {
 		r.eventRecorder.Eventf(pclq, corev1.EventTypeWarning, internalconstants.ReasonAllScheduledReplicasLost,
 			"All scheduled pods lost (was %d). Gang termination will fire after TerminationDelay if the PodClique stays below MinAvailable; investigate node availability or capacity.",
@@ -207,7 +220,7 @@ func (r *Reconciler) emitAllScheduledReplicasLostIfNeeded(pclq *grovecorev1alpha
 }
 
 // mutateMinAvailableBreachedCondition updates the MinAvailableBreached condition based on pod availability
-func mutateMinAvailableBreachedCondition(pclq *grovecorev1alpha1.PodClique, numNotReadyPodsWithContainersInError, numPodsStartedButNotReady int) {
+func mutateMinAvailableBreachedCondition(pclq *grovecorev1beta1.PodClique, numNotReadyPodsWithContainersInError, numPodsStartedButNotReady int) {
 	newCondition := computeMinAvailableBreachedCondition(pclq, numNotReadyPodsWithContainersInError, numPodsStartedButNotReady)
 	if k8sutils.HasConditionChanged(pclq.Status.Conditions, newCondition) {
 		meta.SetStatusCondition(&pclq.Status.Conditions, newCondition)
@@ -215,8 +228,8 @@ func mutateMinAvailableBreachedCondition(pclq *grovecorev1alpha1.PodClique, numN
 }
 
 // computeMinAvailableBreachedCondition calculates the MinAvailableBreached condition status based on pod availability
-func computeMinAvailableBreachedCondition(pclq *grovecorev1alpha1.PodClique, numPodsHavingAtleastOneContainerWithNonZeroExitCode, numPodsStartedButNotReady int) metav1.Condition {
-	if componentutils.IsPCLQAutoUpdateInProgress(pclq) {
+func computeMinAvailableBreachedCondition(pclq *grovecorev1beta1.PodClique, numPodsHavingAtleastOneContainerWithNonZeroExitCode, numPodsStartedButNotReady int) metav1.Condition {
+	if componentutils.IsPCLQRollingUpdateInProgress(pclq) {
 		return metav1.Condition{
 			Type:    constants.ConditionTypeMinAvailableBreached,
 			Status:  metav1.ConditionUnknown,
@@ -226,6 +239,18 @@ func computeMinAvailableBreachedCondition(pclq *grovecorev1alpha1.PodClique, num
 	}
 	// dereferencing is considered safe as MinAvailable will always be set by the defaulting webhook. If this changes in the future,
 	// make sure that you check for nil explicitly.
+	// A PodClique intentionally scaled to zero has no pods to keep available, so it is not in breach. A
+	// non-zero replica count below MinAvailable, or a loss of pods below MinAvailable at an unchanged
+	// replica count, is still a breach.
+	if pclq.Spec.Replicas == 0 {
+		return metav1.Condition{
+			Type:               constants.ConditionTypeMinAvailableBreached,
+			Status:             metav1.ConditionFalse,
+			Reason:             constants.ConditionReasonSufficientReadyPods,
+			Message:            "PodClique is scaled to zero, so MinAvailable is not breached",
+			LastTransitionTime: metav1.Now(),
+		}
+	}
 	minAvailable := int(*pclq.Spec.MinAvailable)
 	scheduledReplicas := int(pclq.Status.ScheduledReplicas)
 	now := metav1.Now()
@@ -271,15 +296,30 @@ func computeMinAvailableBreachedCondition(pclq *grovecorev1alpha1.PodClique, num
 }
 
 // mutatePodCliqueScheduledCondition updates the PodCliqueScheduled condition based on scheduled pod counts
-func mutatePodCliqueScheduledCondition(pclq *grovecorev1alpha1.PodClique) {
+func mutatePodCliqueScheduledCondition(pclq *grovecorev1beta1.PodClique) {
 	newCondition := computePodCliqueScheduledCondition(pclq)
 	if k8sutils.HasConditionChanged(pclq.Status.Conditions, newCondition) {
 		meta.SetStatusCondition(&pclq.Status.Conditions, newCondition)
 	}
 }
 
+// mutateLastScheduled advances Status.LastScheduled to now when the PodCliqueScheduled condition
+// transitions to True in this reconcile, and backfills it when the PodClique is already scheduled
+// but has no LastScheduled yet. The backfill covers a PodClique upgraded from a version that
+// predates LastScheduled, whose PodCliqueScheduled is already True so no fresh transition occurs.
+// It is never reset to nil once set.
+func mutateLastScheduled(pclq *grovecorev1beta1.PodClique, originalStatus *grovecorev1beta1.PodCliqueStatus) {
+	scheduledNow := meta.IsStatusConditionTrue(pclq.Status.Conditions, constants.ConditionTypePodCliqueScheduled)
+	scheduledBefore := meta.IsStatusConditionTrue(originalStatus.Conditions, constants.ConditionTypePodCliqueScheduled)
+	freshlyScheduled := scheduledNow && !scheduledBefore
+	needsBackfill := scheduledNow && pclq.Status.LastScheduled == nil
+	if freshlyScheduled || needsBackfill {
+		pclq.Status.LastScheduled = ptr.To(metav1.Now())
+	}
+}
+
 // computePodCliqueScheduledCondition calculates the PodCliqueScheduled condition based on minimum availability requirements
-func computePodCliqueScheduledCondition(pclq *grovecorev1alpha1.PodClique) metav1.Condition {
+func computePodCliqueScheduledCondition(pclq *grovecorev1beta1.PodClique) metav1.Condition {
 	now := metav1.Now()
 	if pclq.Status.ScheduledReplicas < *pclq.Spec.MinAvailable {
 		return metav1.Condition{
@@ -295,6 +335,72 @@ func computePodCliqueScheduledCondition(pclq *grovecorev1alpha1.PodClique) metav
 		Status:             metav1.ConditionTrue,
 		Reason:             constants.ConditionReasonSufficientScheduledPods,
 		Message:            fmt.Sprintf("Sufficient scheduled pods found. expected at least: %d, found: %d", *pclq.Spec.MinAvailable, pclq.Status.ScheduledReplicas),
+		LastTransitionTime: now,
+	}
+}
+
+// progressDeadlineForPCLQ resolves the ProgressDeadline for the PodClique from its PodCliqueSet
+// template. It is nil for a PodCliqueScalingGroup member PodClique, whose RollingUpdate lives on the
+// owning PodCliqueScalingGroup, and for a standalone PodClique with no ProgressDeadline configured.
+func progressDeadlineForPCLQ(pcs *grovecorev1beta1.PodCliqueSet, pclq *grovecorev1beta1.PodClique) (*metav1.Duration, error) {
+	cliqueName, err := componentutils.GetPodCliqueNameFromPodCliqueFQN(pclq.ObjectMeta)
+	if err != nil {
+		return nil, err
+	}
+	templateSpec := componentutils.FindPodCliqueTemplateSpecByName(pcs, cliqueName)
+	if templateSpec == nil || templateSpec.RollingUpdate == nil {
+		return nil, nil
+	}
+	return templateSpec.RollingUpdate.ProgressDeadline, nil
+}
+
+// mutateUpdateInProgressCondition maintains LastProgressedAt and sets the UpdateInProgress
+// condition. While a rolling update is in progress LastProgressedAt starts on the first reconcile and advances
+// whenever UpdatedReplicas increases, and the condition is True (Progressing) or Unknown
+// (ProgressDeadlineExceeded) when no progress has been made within ProgressDeadline. Otherwise, the
+// LastProgressedAt is cleared and the condition is False (NoActiveUpdate).
+func mutateUpdateInProgressCondition(pclq *grovecorev1beta1.PodClique, originalStatus *grovecorev1beta1.PodCliqueStatus, progressDeadline *metav1.Duration) {
+	now := metav1.Now()
+	if componentutils.IsPCLQRollingUpdateInProgress(pclq) {
+		if pclq.Status.UpdateProgress.LastProgressedAt == nil || pclq.Status.UpdatedReplicas > originalStatus.UpdatedReplicas {
+			pclq.Status.UpdateProgress.LastProgressedAt = &now
+		}
+	} else if pclq.Status.UpdateProgress != nil {
+		pclq.Status.UpdateProgress.LastProgressedAt = nil
+	}
+
+	newCondition := computeUpdateInProgressCondition(pclq, progressDeadline, now)
+	if k8sutils.HasConditionChanged(pclq.Status.Conditions, newCondition) {
+		meta.SetStatusCondition(&pclq.Status.Conditions, newCondition)
+	}
+}
+
+// computeUpdateInProgressCondition returns the UpdateInProgress condition for the PodClique based on
+// whether a rolling update is in progress and whether it has progressed within ProgressDeadline.
+func computeUpdateInProgressCondition(pclq *grovecorev1beta1.PodClique, progressDeadline *metav1.Duration, now metav1.Time) metav1.Condition {
+	if !componentutils.IsPCLQRollingUpdateInProgress(pclq) {
+		return metav1.Condition{
+			Type:               constants.ConditionTypeUpdateInProgress,
+			Status:             metav1.ConditionFalse,
+			Reason:             constants.ConditionReasonNoActiveUpdate,
+			Message:            "No rolling update is in progress",
+			LastTransitionTime: now,
+		}
+	}
+	if progressDeadline != nil && now.Sub(pclq.Status.UpdateProgress.LastProgressedAt.Time) > progressDeadline.Duration {
+		return metav1.Condition{
+			Type:               constants.ConditionTypeUpdateInProgress,
+			Status:             metav1.ConditionUnknown,
+			Reason:             constants.ConditionReasonProgressDeadlineExceeded,
+			Message:            fmt.Sprintf("Rolling update has not progressed within the progress deadline of %s", progressDeadline.Duration),
+			LastTransitionTime: now,
+		}
+	}
+	return metav1.Condition{
+		Type:               constants.ConditionTypeUpdateInProgress,
+		Status:             metav1.ConditionTrue,
+		Reason:             constants.ConditionReasonProgressing,
+		Message:            "Rolling update is in progress",
 		LastTransitionTime: now,
 	}
 }

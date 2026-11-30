@@ -21,15 +21,16 @@ import (
 	"strconv"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
-	"github.com/ai-dynamo/grove/operator/api/common/constants"
-	grovecorev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	apiconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
+	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
+	"github.com/ai-dynamo/grove/operator/internal/constants"
 	"github.com/ai-dynamo/grove/operator/internal/controller/common/component"
-	componentutils "github.com/ai-dynamo/grove/operator/internal/controller/common/component/utils"
+	"github.com/ai-dynamo/grove/operator/internal/controller/podclique/expectations"
 	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
 	"github.com/ai-dynamo/grove/operator/internal/expect"
 	"github.com/ai-dynamo/grove/operator/internal/resourceclaim"
 	"github.com/ai-dynamo/grove/operator/internal/scheduler"
-	"github.com/ai-dynamo/grove/operator/internal/utils"
+	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
 	k8sutils "github.com/ai-dynamo/grove/operator/internal/utils/kubernetes"
 
 	"github.com/go-logr/logr"
@@ -44,26 +45,32 @@ import (
 
 // constants for error codes
 const (
-	errCodeGetPod                              grovecorev1alpha1.ErrorCode = "ERR_GET_POD"
-	errCodeDeletePod                           grovecorev1alpha1.ErrorCode = "ERR_DELETE_POD"
-	errCodeGetAvailablePodHostNameIndices      grovecorev1alpha1.ErrorCode = "ERR_GET_AVAILABLE_POD_HOSTNAME_INDICES"
-	errCodeGetPodGang                          grovecorev1alpha1.ErrorCode = "ERR_GET_PODGANG"
-	errCodeGetPodGangMap                       grovecorev1alpha1.ErrorCode = "ERR_GET_PODGANGMAP"
-	errCodeGetPodCliqueSet                     grovecorev1alpha1.ErrorCode = "ERR_GET_PODCLIQUESET"
-	errCodeGetPodClique                        grovecorev1alpha1.ErrorCode = "ERR_GET_PODCLIQUE"
-	errCodeListPod                             grovecorev1alpha1.ErrorCode = "ERR_LIST_POD"
-	errCodeRemovePodSchedulingGate             grovecorev1alpha1.ErrorCode = "ERR_REMOVE_POD_SCHEDULING_GATE"
-	errCodeCreatePod                           grovecorev1alpha1.ErrorCode = "ERR_CREATE_POD"
-	errCodeMissingPodGangLabelOnPCLQ           grovecorev1alpha1.ErrorCode = "ERR_MISSING_PODGANG_LABEL_ON_PODCLIQUE"
-	errCodeInitContainerImageEnvVarMissing     grovecorev1alpha1.ErrorCode = "ERR_INITCONTAINER_ENVIRONMENT_VARIABLE_MISSING"
-	errCodeCreatePodCliqueExpectationsStoreKey grovecorev1alpha1.ErrorCode = "ERR_CREATE_PODCLIQUE_EXPECTATIONS_STORE_KEY"
-	errCodeDeletePodCliqueExpectations         grovecorev1alpha1.ErrorCode = "ERR_DELETE_PODCLIQUE_EXPECTATIONS_STORE_KEY"
-	errCodeGetPodCliqueSetReplicaIndex         grovecorev1alpha1.ErrorCode = "ERR_GET_PODCLIQUESET_REPLICA_INDEX"
-	errCodeSetControllerReference              grovecorev1alpha1.ErrorCode = "ERR_SET_CONTROLLER_REFERENCE"
-	errCodeBuildPodResource                    grovecorev1alpha1.ErrorCode = "ERR_BUILD_POD_RESOURCE"
-	errCodeMissingPodCliqueTemplate            grovecorev1alpha1.ErrorCode = "ERR_MISSING_PODCLIQUE_TEMPLATE"
-	errCodeGetPodCliqueTemplate                grovecorev1alpha1.ErrorCode = "ERR_GET_PODCLIQUE_TEMPLATE"
-	errCodeUpdatePodCliqueStatus               grovecorev1alpha1.ErrorCode = "ERR_UPDATE_PODCLIQUE_STATUS"
+	errCodeGetPod                              grovecorev1beta1.ErrorCode = "ERR_GET_POD"
+	errCodeDeletePod                           grovecorev1beta1.ErrorCode = "ERR_DELETE_POD"
+	errCodeGetAvailablePodHostNameIndices      grovecorev1beta1.ErrorCode = "ERR_GET_AVAILABLE_POD_HOSTNAME_INDICES"
+	errCodeGetPodGang                          grovecorev1beta1.ErrorCode = "ERR_GET_PODGANG"
+	errCodeGetPodGangMap                       grovecorev1beta1.ErrorCode = "ERR_GET_PODGANGMAP"
+	errCodePodGangMapNotFound                  grovecorev1beta1.ErrorCode = "ERR_PODGANGMAP_NOT_FOUND"
+	errCodeGetPodCliqueSet                     grovecorev1beta1.ErrorCode = "ERR_GET_PODCLIQUESET"
+	errCodeListPod                             grovecorev1beta1.ErrorCode = "ERR_LIST_POD"
+	errCodeRemovePodSchedulingGate             grovecorev1beta1.ErrorCode = "ERR_REMOVE_POD_SCHEDULING_GATE"
+	errCodeRemovePodFinalizers                 grovecorev1beta1.ErrorCode = "ERR_REMOVE_POD_FINALIZERS"
+	errCodeCreatePod                           grovecorev1beta1.ErrorCode = "ERR_CREATE_POD"
+	errCodeMissingPodGangLabelOnPCLQ           grovecorev1beta1.ErrorCode = "ERR_MISSING_PODGANG_LABEL_ON_PODCLIQUE"
+	errCodeInitContainerImageEnvVarMissing     grovecorev1beta1.ErrorCode = "ERR_INITCONTAINER_ENVIRONMENT_VARIABLE_MISSING"
+	errCodeCreatePodCliqueExpectationsStoreKey grovecorev1beta1.ErrorCode = "ERR_CREATE_PODCLIQUE_EXPECTATIONS_STORE_KEY"
+	errCodeDeletePodCliqueExpectations         grovecorev1beta1.ErrorCode = "ERR_DELETE_PODCLIQUE_EXPECTATIONS_STORE_KEY"
+	errCodeGetPodCliqueSetReplicaIndex         grovecorev1beta1.ErrorCode = "ERR_GET_PODCLIQUESET_REPLICA_INDEX"
+	errCodeSetControllerReference              grovecorev1beta1.ErrorCode = "ERR_SET_CONTROLLER_REFERENCE"
+	errCodeBuildPodResource                    grovecorev1beta1.ErrorCode = "ERR_BUILD_POD_RESOURCE"
+	errCodeMissingPodCliqueTemplate            grovecorev1beta1.ErrorCode = "ERR_MISSING_PODCLIQUE_TEMPLATE"
+	errCodeGetPodCliqueTemplate                grovecorev1beta1.ErrorCode = "ERR_GET_PODCLIQUE_TEMPLATE"
+	errCodeGetPCSGPodIndex                     grovecorev1beta1.ErrorCode = "ERR_GET_PCSG_POD_INDEX"
+	errCodeUpdatePCSGPodIndexLabel             grovecorev1beta1.ErrorCode = "ERR_UPDATE_PCSG_POD_INDEX_LABEL"
+	errCodeUpdatePodCliqueStatus               grovecorev1beta1.ErrorCode = "ERR_UPDATE_PODCLIQUE_STATUS"
+	errCodeLabelPod                            grovecorev1beta1.ErrorCode = "ERR_LABEL_POD"
+	errCodeRegisterExpectationsIndexers        grovecorev1beta1.ErrorCode = "ERR_REGISTER_EXPECTATIONS_INDEXERS"
+	errCodeResolveStartupDependencies          grovecorev1beta1.ErrorCode = "ERR_RESOLVE_STARTUP_DEPS"
 )
 
 const (
@@ -79,14 +86,27 @@ type _resource struct {
 }
 
 // New creates a new Pod operator for managing Pod resources within PodCliques
-func New(client client.Client, scheme *runtime.Scheme, eventRecorder record.EventRecorder, expectationsStore *expect.ExpectationsStore, schedRegistry scheduler.Registry) component.Operator[grovecorev1alpha1.PodClique] {
+func New(client client.Client,
+	scheme *runtime.Scheme,
+	eventRecorder record.EventRecorder,
+	expectationsStore *expect.ExpectationsStore,
+	schedRegistry scheduler.Registry) (component.Operator[grovecorev1beta1.PodClique, component.EmptyState, component.NoResult], error) {
+	// The pod component groups its create and delete expectations by owning PodClique so it can clear
+	// them per PodClique in one call regardless of how many PodGangs a PodClique's pods span.
+	if err := expectationsStore.AddIndexers(expectations.PodCliqueExpectationsIndexers()); err != nil {
+		return nil, groveerr.WrapError(err,
+			errCodeRegisterExpectationsIndexers,
+			component.OperationSync,
+			"failed to register PodClique expectations indexers on the expectations store",
+		)
+	}
 	return &_resource{
 		client:            client,
 		scheme:            scheme,
 		eventRecorder:     eventRecorder,
 		expectationsStore: expectationsStore,
 		schedRegistry:     schedRegistry,
-	}
+	}, nil
 }
 
 // GetExistingResourceNames returns the names of all the existing pods for the given PodClique.
@@ -94,52 +114,49 @@ func New(client client.Client, scheme *runtime.Scheme, eventRecorder record.Even
 // Pods created for Jobs can reach corev1.PodSucceeded state or corev1.PodFailed state but these are not relevant for us at the moment.
 // In future when these states become relevant then we have to list the pods and filter on their status.Phase.
 func (r _resource) GetExistingResourceNames(ctx context.Context, _ logr.Logger, pclqObjMeta metav1.ObjectMeta) ([]string, error) {
-	var podNames []string
-	objMetaList := &metav1.PartialObjectMetadataList{}
-	objMetaList.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("Pod"))
+	podList := &corev1.PodList{}
 	if err := r.client.List(ctx,
-		objMetaList,
+		podList,
 		client.InNamespace(pclqObjMeta.Namespace),
 		client.MatchingLabels(getSelectorLabelsForPods(pclqObjMeta)),
 	); err != nil {
-		return podNames, groveerr.WrapError(err,
+		return nil, groveerr.WrapError(err,
 			errCodeGetPod,
 			component.OperationGetExistingResourceNames,
 			"failed to list pods",
 		)
 	}
-	for _, pod := range objMetaList.Items {
-		if metav1.IsControlledBy(&pod, &pclqObjMeta) {
-			podNames = append(podNames, pod.Name)
-		}
-	}
-	return podNames, nil
+	return k8sutils.FilterMapOwnedResourceNames(pclqObjMeta, podList.Items), nil
 }
 
 // Sync ensures that the desired number of Pods exist for the PodClique with the correct configuration
-func (r _resource) Sync(ctx context.Context, logger logr.Logger, pclq *grovecorev1alpha1.PodClique) error {
+func (r _resource) Sync(ctx context.Context, logger logr.Logger, pclq *grovecorev1beta1.PodClique, _ *component.EmptyState) (component.NoResult, error) {
 	sc, err := r.prepareSyncFlow(ctx, logger, pclq)
 	if err != nil {
-		return err
+		return component.NoResult{}, err
+	}
+	if err = r.syncPCSGPodIndexLabels(ctx, sc); err != nil {
+		return component.NoResult{}, err
 	}
 	result := r.runSyncFlow(ctx, logger, sc)
 	if result.hasErrors() {
-		return result.getAggregatedError()
+		return component.NoResult{}, result.getAggregatedError()
 	}
 	if result.hasPendingScheduleGatedPods() {
-		return groveerr.New(groveerr.ErrCodeRequeueAfter,
+		return component.NoResult{}, groveerr.NewRequeueAfter(
 			component.OperationSync,
 			"some pods are still schedule gated. requeuing request to retry removal of scheduling gates",
+			constants.ComponentSyncRetryInterval,
 		)
 	}
-	return nil
+	return component.NoResult{}, nil
 }
 
 // buildResource constructs a Pod resource from PodClique specifications, setting up metadata, labels, scheduling gates, and dependencies
-func (r _resource) buildResource(pcs *grovecorev1alpha1.PodCliqueSet, pclq *grovecorev1alpha1.PodClique, podGangName string, pod *corev1.Pod, podIndex int) error {
+func (r _resource) buildResource(pcs *grovecorev1beta1.PodCliqueSet, pclq *grovecorev1beta1.PodClique, podGangName string, pod *corev1.Pod, podIndex int, pgm *grovecorev1beta1.PodGangMap) error {
 	// Extract PCS replica index from PodClique FQN
 	pcsName := componentutils.GetPodCliqueSetName(pclq.ObjectMeta)
-	pcsReplicaIndex, err := utils.GetPodCliqueSetReplicaIndexFromPodCliqueFQN(pcsName, pclq.Name)
+	pcsReplicaIndex, err := componentutils.GetPodCliqueSetReplicaIndexFromPodCliqueFQN(pcsName, pclq.Name)
 	if err != nil {
 		return groveerr.WrapError(err,
 			errCodeGetPodCliqueSetReplicaIndex,
@@ -148,12 +165,23 @@ func (r _resource) buildResource(pcs *grovecorev1alpha1.PodCliqueSet, pclq *grov
 		)
 	}
 
-	labels := getLabels(pclq.ObjectMeta, pcsName, podGangName, pcsReplicaIndex, podIndex)
+	pcsgPodIndex, err := getPCSGPodIndex(pclq, podIndex)
+	if err != nil {
+		return groveerr.WrapError(err,
+			errCodeGetPCSGPodIndex,
+			component.OperationSync,
+			fmt.Sprintf("error computing PodCliqueScalingGroup pod index for PodClique %v", client.ObjectKeyFromObject(pclq)),
+		)
+	}
+
+	labels := getLabels(pclq.ObjectMeta, pcsName, podGangName, pcsReplicaIndex, podIndex, pcsgPodIndex)
+	annotations := maps.Clone(pclq.Annotations)
+	delete(annotations, apiconstants.AnnotationPodCliqueScalingGroupPodIndexOffset)
 	pod.ObjectMeta = metav1.ObjectMeta{
 		GenerateName: fmt.Sprintf("%s-", pclq.Name),
 		Namespace:    pclq.Namespace,
 		Labels:       labels,
-		Annotations:  maps.Clone(pclq.Annotations),
+		Annotations:  annotations,
 	}
 	if err = controllerutil.SetControllerReference(pclq, pod, r.scheme); err != nil {
 		return groveerr.WrapError(err,
@@ -191,21 +219,46 @@ func (r _resource) buildResource(pcs *grovecorev1alpha1.PodCliqueSet, pclq *grov
 	// Configure hostname and subdomain for service discovery
 	configurePodHostname(pcsName, pcsReplicaIndex, pclq.Name, pod, podIndex)
 	// Inject all ResourceClaim refs (PCS, PCSG, PCLQ) at every scope into the pod
-	if err := injectAllResourceClaimRefs(pcs, pclq, &pod.Spec, pcsReplicaIndex, podIndex); err != nil {
+	if err = injectAllResourceClaimRefs(pcs, pclq, &pod.Spec, pcsReplicaIndex, podIndex); err != nil {
 		return err
 	}
-	// If there is a need to enforce a Startup-Order then configure the init container and add it to the Pod Spec.
-	if len(pclq.Spec.StartsAfter) != 0 {
-		return configurePodInitContainer(pcs, pclq, pod)
+	// Enforce startup ordering only when this pod has startup dependencies in its own PodGang to wait on. The
+	// dependencies come from the PodCliqueSet startup configuration resolved against the pod's own PodGang,
+	// not from pclq.Spec.StartsAfter (which is user desired state and empty under InOrder).
+	initContainerArgs, err := generateArgsForInitContainer(pcs, pclq, pod, pgm)
+	if err != nil {
+		return err
 	}
-	return nil
+	if len(initContainerArgs) == 0 {
+		return nil
+	}
+	return configurePodInitContainer(pcsName, pod, initContainerArgs)
+}
+
+// getPCSGPodIndex returns the pod's zero-based index within its PodCliqueScalingGroup replica.
+// Standalone PodCliques return nil because they have no group-wide index.
+func getPCSGPodIndex(pclq *grovecorev1beta1.PodClique, podIndex int) (*int, error) {
+	if pclq.Labels[apicommon.LabelPodCliqueScalingGroup] == "" {
+		return nil, nil
+	}
+
+	offsetValue, ok := pclq.Annotations[apiconstants.AnnotationPodCliqueScalingGroupPodIndexOffset]
+	if !ok {
+		return nil, fmt.Errorf("PodClique is missing required annotation %q", apiconstants.AnnotationPodCliqueScalingGroupPodIndexOffset)
+	}
+	offset, err := strconv.Atoi(offsetValue)
+	if err != nil || offset < 0 {
+		return nil, fmt.Errorf("PodClique has invalid %s value %q", apiconstants.AnnotationPodCliqueScalingGroupPodIndexOffset, offsetValue)
+	}
+	index := offset + podIndex
+	return &index, nil
 }
 
 // injectAllResourceClaimRefs is the single consolidated injection point for all
 // ResourceClaim references into a Pod's spec. It injects refs from every level
 // of the hierarchy: PCS, PCSG (if applicable), and PCLQ.
-func injectAllResourceClaimRefs(pcs *grovecorev1alpha1.PodCliqueSet, pclq *grovecorev1alpha1.PodClique, podSpec *corev1.PodSpec, pcsReplicaIndex, podIndex int) error {
-	cliqueName, err := utils.GetPodCliqueNameFromPodCliqueFQN(pclq.ObjectMeta)
+func injectAllResourceClaimRefs(pcs *grovecorev1beta1.PodCliqueSet, pclq *grovecorev1beta1.PodClique, podSpec *corev1.PodSpec, pcsReplicaIndex, podIndex int) error {
+	cliqueName, err := componentutils.GetPodCliqueNameFromPodCliqueFQN(pclq.ObjectMeta)
 	if err != nil {
 		return fmt.Errorf("failed to get PodClique name: %w", err)
 	}
@@ -217,7 +270,7 @@ func injectAllResourceClaimRefs(pcs *grovecorev1alpha1.PodCliqueSet, pclq *grove
 	matchNames := []string{pclqTemplateSpec.Name}
 
 	pcsgName := pclq.Labels[apicommon.LabelPodCliqueScalingGroup]
-	var pcsgConfig *grovecorev1alpha1.PodCliqueScalingGroupConfig
+	var pcsgConfig *grovecorev1beta1.PodCliqueScalingGroupConfig
 	var pcsgReplicaIndex int
 	if pcsgName != "" {
 		pcsgConfig = resourceclaim.FindPCSGConfigByName(pcs, pcsgName, pcsReplicaIndex)
@@ -242,7 +295,7 @@ func injectAllResourceClaimRefs(pcs *grovecorev1alpha1.PodCliqueSet, pclq *grove
 	return nil
 }
 
-func injectPCSResourceClaimRefs(podSpec *corev1.PodSpec, pcs *grovecorev1alpha1.PodCliqueSet, replicaIndex int, matchNames []string) {
+func injectPCSResourceClaimRefs(podSpec *corev1.PodSpec, pcs *grovecorev1beta1.PodCliqueSet, replicaIndex int, matchNames []string) {
 	if len(pcs.Spec.Template.ResourceSharing) == 0 {
 		return
 	}
@@ -251,7 +304,7 @@ func injectPCSResourceClaimRefs(podSpec *corev1.PodSpec, pcs *grovecorev1alpha1.
 	resourceclaim.InjectResourceClaimRefs(podSpec, pcs.Name, resourceSharers, &replicaIndex, matchNames...)
 }
 
-func injectPCSGResourceClaimRefs(podSpec *corev1.PodSpec, pcsgConfig *grovecorev1alpha1.PodCliqueScalingGroupConfig, pcsgName string, replicaIndex int, cliqueName string) {
+func injectPCSGResourceClaimRefs(podSpec *corev1.PodSpec, pcsgConfig *grovecorev1beta1.PodCliqueScalingGroupConfig, pcsgName string, replicaIndex int, cliqueName string) {
 	if pcsgConfig == nil || len(pcsgConfig.ResourceSharing) == 0 {
 		return
 	}
@@ -260,7 +313,7 @@ func injectPCSGResourceClaimRefs(podSpec *corev1.PodSpec, pcsgConfig *grovecorev
 	resourceclaim.InjectResourceClaimRefs(podSpec, pcsgName, resourceSharers, &replicaIndex, cliqueName)
 }
 
-func injectPCLQResourceClaimRefs(podSpec *corev1.PodSpec, pclqName string, resourceSharing []grovecorev1alpha1.ResourceSharingSpec, podIndex int) {
+func injectPCLQResourceClaimRefs(podSpec *corev1.PodSpec, pclqName string, resourceSharing []grovecorev1beta1.ResourceSharingSpec, podIndex int) {
 	if len(resourceSharing) == 0 {
 		return
 	}
@@ -282,11 +335,7 @@ func (r _resource) Delete(ctx context.Context, logger logr.Logger, pclqObjectMet
 			fmt.Sprintf("failed to delete all pods for PodClique %v", k8sutils.GetObjectKeyFromObjectMeta(pclqObjectMeta)),
 		)
 	}
-	pclqExpStoreKey, err := getPodCliqueExpectationsStoreKey(logger, component.OperationDelete, pclqObjectMeta)
-	if err != nil {
-		return err
-	}
-	if err = r.expectationsStore.DeleteExpectations(logger, pclqExpStoreKey); err != nil {
+	if err := expectations.ClearPodCliqueExpectations(logger, r.expectationsStore, pclqObjectMeta); err != nil {
 		return groveerr.WrapError(err,
 			errCodeDeletePodCliqueExpectations,
 			component.OperationDelete,
@@ -313,12 +362,15 @@ func getSelectorLabelsForPods(pclqObjectMeta metav1.ObjectMeta) map[string]strin
 }
 
 // getLabels constructs the complete set of labels for a pod including Grove-specific and template labels
-func getLabels(pclqObjectMeta metav1.ObjectMeta, pcsName, podGangName string, pcsReplicaIndex, podIndex int) map[string]string {
+func getLabels(pclqObjectMeta metav1.ObjectMeta, pcsName, podGangName string, pcsReplicaIndex, podIndex int, pcsgPodIndex *int) map[string]string {
 	labels := map[string]string{
 		apicommon.LabelPodClique:                pclqObjectMeta.Name,
 		apicommon.LabelPodCliqueSetReplicaIndex: strconv.Itoa(pcsReplicaIndex),
 		apicommon.LabelPodGang:                  podGangName,
 		apicommon.LabelPodCliquePodIndex:        strconv.Itoa(podIndex),
+	}
+	if pcsgPodIndex != nil {
+		labels[apicommon.LabelPodCliqueScalingGroupPodIndex] = strconv.Itoa(*pcsgPodIndex)
 	}
 	return lo.Assign(
 		apicommon.GetDefaultLabelsForPodCliqueSetManagedResources(pcsName),
@@ -328,34 +380,44 @@ func getLabels(pclqObjectMeta metav1.ObjectMeta, pcsName, podGangName string, pc
 }
 
 // addEnvironmentVariables adds Grove-specific environment variables to all containers and init-containers.
-func addEnvironmentVariables(pod *corev1.Pod, pclq *grovecorev1alpha1.PodClique, pcsName string, pcsReplicaIndex int) {
+func addEnvironmentVariables(pod *corev1.Pod, pclq *grovecorev1beta1.PodClique, pcsName string, pcsReplicaIndex int) {
 	groveEnvVars := []corev1.EnvVar{
 		{
-			Name:  constants.EnvVarPodCliqueSetName,
+			Name:  apiconstants.EnvVarPodCliqueSetName,
 			Value: pcsName,
 		},
 		{
-			Name:  constants.EnvVarPodCliqueSetIndex,
+			Name:  apiconstants.EnvVarPodCliqueSetIndex,
 			Value: strconv.Itoa(pcsReplicaIndex),
 		},
 		{
-			Name:  constants.EnvVarPodCliqueName,
+			Name:  apiconstants.EnvVarPodCliqueName,
 			Value: pclq.Name,
 		},
 		{
-			Name: constants.EnvVarHeadlessService,
+			Name: apiconstants.EnvVarHeadlessService,
 			Value: apicommon.GenerateHeadlessServiceAddress(
 				apicommon.ResourceNameReplica{Name: pcsName, Replica: pcsReplicaIndex},
 				pod.Namespace),
 		},
 		{
-			Name: constants.EnvVarPodIndex,
+			Name: apiconstants.EnvVarPodIndex,
 			ValueFrom: &corev1.EnvVarSource{
 				FieldRef: &corev1.ObjectFieldSelector{
 					FieldPath: fmt.Sprintf("metadata.labels['%s']", apicommon.LabelPodCliquePodIndex),
 				},
 			},
 		},
+	}
+	if pclq.Labels[apicommon.LabelPodCliqueScalingGroup] != "" {
+		groveEnvVars = append(groveEnvVars, corev1.EnvVar{
+			Name: apiconstants.EnvVarPodCliqueScalingGroupPodIndex,
+			ValueFrom: &corev1.EnvVarSource{
+				FieldRef: &corev1.ObjectFieldSelector{
+					FieldPath: fmt.Sprintf("metadata.labels['%s']", apicommon.LabelPodCliqueScalingGroupPodIndex),
+				},
+			},
+		})
 	}
 	componentutils.PrependEnvVarsToContainers(pod.Spec.Containers, groveEnvVars)
 	componentutils.PrependEnvVarsToContainers(pod.Spec.InitContainers, groveEnvVars)

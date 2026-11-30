@@ -23,6 +23,7 @@ import (
 // +genclient
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
 // +kubebuilder:object:root=true
+// +kubebuilder:deprecatedversion:warning="grove.io/v1alpha1 is deprecated; use grove.io/v1beta1"
 // +kubebuilder:subresource:status
 // +kubebuilder:subresource:scale:specpath=.spec.replicas,statuspath=.status.replicas,selectorpath=.status.hpaPodSelector
 // +kubebuilder:resource:shortName={pclq}
@@ -33,6 +34,7 @@ import (
 // +kubebuilder:printcolumn:name="Updated",type=integer,JSONPath=`.status.updatedReplicas`
 // +kubebuilder:printcolumn:name="Gated",type=integer,JSONPath=`.status.scheduleGatedReplicas`,priority=1
 // +kubebuilder:printcolumn:name="MinBreached",type=string,JSONPath=`.status.conditions[?(@.type=="MinAvailableBreached")].status`,priority=1
+// +kubebuilder:printcolumn:name="Update",type=string,JSONPath=`.status.conditions[?(@.type=="UpdateInProgress")].reason`,priority=1
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
 // PodClique is a set of pods running the same image.
@@ -67,8 +69,9 @@ type PodCliqueSpec struct {
 	// MinAvailable serves two purposes:
 	// 1. It defines the minimum number of pods that are guaranteed to be gang scheduled.
 	// 2. It defines the minimum requirement of available pods in a PodClique. Violation of this threshold will result
-	// in termination of the PodGang that it belongs to. If MinAvailable is not set, then it will default to the template
-	// Replicas.
+	// in termination of the PodGang that it belongs to.
+	// If MinAvailable is not set, then it defaults to 1.
+	// +kubebuilder:default=1
 	// +optional
 	MinAvailable *int32 `json:"minAvailable,omitempty"`
 	// StartsAfter provides you a way to explicitly define the startup dependencies amongst cliques.
@@ -90,6 +93,7 @@ type PodCliqueSpec struct {
 type AutoScalingConfig struct {
 	// MinReplicas is the lower limit for the number of replicas for the target resource.
 	// It will be used by the horizontal pod autoscaler to determine the minimum number of replicas to scale-in to.
+	// If not specified, it defaults to the MinAvailable of the PodClique or PodCliqueScalingGroup, or to 0 if MinAvailable is not set.
 	// +optional
 	MinReplicas *int32 `json:"minReplicas,omitempty"`
 	// maxReplicas is the upper limit for the number of replicas to which the autoscaler can scale up.
@@ -129,6 +133,12 @@ type PodCliqueStatus struct {
 	// ScheduledReplicas is the number of Pods that have been scheduled by the backend scheduler.
 	// +kubebuilder:default=0
 	ScheduledReplicas int32 `json:"scheduledReplicas"`
+	// LastScheduled is the time at which the PodCliqueScheduled condition most recently became True.
+	// It is nil until the PodClique is first scheduled and is never reset to nil once set. If the
+	// PodClique later drops below its scheduled count and is then scheduled again, this advances to
+	// the time of that later transition.
+	// +optional
+	LastScheduled *metav1.Time `json:"lastScheduled,omitempty"`
 	// Selector is the label selector that determines which pods are part of the PodClique.
 	// PodClique is a unit of scale and this selector is used by HPA to scale the PodClique based on metrics captured
 	// for the pods that match this selector.
@@ -150,34 +160,31 @@ type PodCliqueUpdateProgress struct {
 	// UpdateStartedAt is the time at which the update started.
 	UpdateStartedAt metav1.Time `json:"updateStartedAt,omitempty"`
 	// UpdateEndedAt is the time at which Grove does not have any work pending to manifest the update according to the
-	// configured update strategy. For auto update strategies where Grove handles the orchestration, while the update is
+	// configured update strategy. For rolling update strategies where Grove handles the orchestration, while the update is
 	// still in progress it will be nil, and will be set once the update finishes where all Pods are replaced by Grove with
 	// the latest specification. For the OnDelete strategy, it is set to the same time as UpdateStartedAt, which implies
 	// that there is no work pending on Grove. As can be observed with the OnDelete strategy, UpdateEndedAt being set does
 	// not necessarily mean that all Pods are running with the latest specifications.
 	UpdateEndedAt *metav1.Time `json:"updateEndedAt,omitempty"`
+	// LastProgressedAt is the time at which the rolling update last made progress, meaning the number of
+	// updated replicas increased. The ProgressDeadline is measured from it, and it is nil while no update is in
+	// progress.
+	LastProgressedAt *metav1.Time `json:"lastProgressedAt,omitempty"`
 	// PodCliqueSetGenerationHash is the generation hash corresponding to the latest PodCliqueSet spec that this
 	// PodClique should converge to. PodCliqueStatus.CurrentPodCliqueSetGenerationHash is set to this hash once
 	// UpdateEndedAt is set, which marks the end of the update.
 	PodCliqueSetGenerationHash string `json:"podCliqueSetGenerationHash"`
 	// PodTemplateHash is the template hash of the PodClique that the Pods of this PodClique should converge to.
 	// This hash is used to segregate Pods which are up to date with the specification, and ones which are outdated for
-	// preferential deletions in auto update strategies, and in all strategies for scale-ins.
+	// preferential deletions in rolling update strategies, and in all strategies for scale-ins.
 	// PodCliqueStatus.PodTemplateHash is set to this hash once UpdateEndedAt is set, which marks the end of the update.
 	PodTemplateHash string `json:"podTemplateHash"`
-	// ReadyPodsSelectedToUpdate captures the pod names of ready Pods that are either currently being updated or have
-	// been previously updated. This field is only set for auto update strategies where Grove orchestrates Pod deletions.
-	// For the OnDelete strategy this field is not set, because Pod replacement is initiated by user-driven Pod deletions.
-	ReadyPodsSelectedToUpdate *PodsSelectedToUpdate `json:"readyPodsSelectedToUpdate,omitempty"`
-}
-
-// PodsSelectedToUpdate captures the current and previous set of pod names that have been selected for update in a
-// rolling recreate. It is not set in an OnDelete update.
-type PodsSelectedToUpdate struct {
-	// Current captures the current pod name that is a target for update.
-	Current string `json:"current"`
-	// Completed captures the pod names that have already been updated.
-	Completed []string `json:"completed,omitempty"`
+	// UpdatedScheduledReplicas is the number of Pods at PodTemplateHash (the target hash of this update) that
+	// have been scheduled. It is maintained only while the update is in progress. The coherent update engine
+	// reads it to confirm that Pods subsumed in the current sub-step are placed before the next sub-step takes
+	// more Pods down, since MaxUnavailable rather than readiness bounds availability. Once UpdateEndedAt is
+	// set it carries no further meaning.
+	UpdatedScheduledReplicas int32 `json:"updatedScheduledReplicas"`
 }
 
 // SetLastErrors sets the last errors observed by the controller when reconciling the PodClique.

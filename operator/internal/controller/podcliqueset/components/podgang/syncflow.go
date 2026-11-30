@@ -19,14 +19,16 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
-	grovecorev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/internal/clustertopology"
 	"github.com/ai-dynamo/grove/operator/internal/constants"
 	"github.com/ai-dynamo/grove/operator/internal/controller/common/component"
-	componentutils "github.com/ai-dynamo/grove/operator/internal/controller/common/component/utils"
+	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/components/sync"
 	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
+	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
 	k8sutils "github.com/ai-dynamo/grove/operator/internal/utils/kubernetes"
 
 	groveschedulerv1alpha1 "github.com/ai-dynamo/grove/scheduler/api/core/v1alpha1"
@@ -38,19 +40,22 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
 // prepareSyncFlow computes the required state for synchronizing PodGang resources.
-func (r _resource) prepareSyncFlow(ctx context.Context, logger logr.Logger, pcs *grovecorev1alpha1.PodCliqueSet) (ss *syncState, err error) {
+func (r _resource) prepareSyncFlow(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, state *pcssync.State) (ss *syncState, err error) {
 	pcsObjectKey := client.ObjectKeyFromObject(pcs)
 	ss = &syncState{
-		pcs:                  pcs,
-		logger:               logger,
-		existingPCLQPods:     make(map[string][]corev1.Pod),
-		unassignedPodsByPCLQ: make(map[string][]corev1.Pod),
+		pcs:                       pcs,
+		logger:                    logger,
+		expectedPCSReplicaIndices: state.ExpectedReplicaIndices,
+		scaleInPCSReplicaIndices:  state.ScaleInReplicaIndices,
+		existingPCLQPods:          make(map[string][]corev1.Pod),
+		unassignedPodsByPCLQ:      make(map[string][]corev1.Pod),
 	}
 
 	existingPCLQs, err := r.getExistingPCLQsForPCS(ctx, pcs)
@@ -91,6 +96,10 @@ func (r _resource) prepareSyncFlow(ctx context.Context, logger logr.Logger, pcs 
 		)
 	}
 	ss.existingPodGangByName = componentutils.PodGangByName(ss.existingPodGangs)
+	ss.existingPodGangsByPCSReplicaIndex, err = podGangsByPCSReplicaIndex(ss.existingPodGangs)
+	if err != nil {
+		return nil, err
+	}
 
 	ss.existingPCLQPods, err = r.getExistingPodsByPCLQForPCS(ctx, pcsObjectKey)
 	if err != nil {
@@ -106,8 +115,8 @@ func (r _resource) prepareSyncFlow(ctx context.Context, logger logr.Logger, pcs 
 }
 
 // getExistingPCLQsForPCS fetches all existing PodCliques managed by the PodCliqueSet.
-func (r _resource) getExistingPCLQsForPCS(ctx context.Context, pcs *grovecorev1alpha1.PodCliqueSet) ([]grovecorev1alpha1.PodClique, error) {
-	pclqList := &grovecorev1alpha1.PodCliqueList{}
+func (r _resource) getExistingPCLQsForPCS(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet) ([]grovecorev1beta1.PodClique, error) {
+	pclqList := &grovecorev1beta1.PodCliqueList{}
 	if err := r.client.List(ctx, pclqList,
 		client.InNamespace(pcs.Namespace),
 		client.MatchingLabels(apicommon.GetDefaultLabelsForPodCliqueSetManagedResources(pcs.Name))); err != nil {
@@ -121,12 +130,37 @@ func (r _resource) getExistingPCLQsForPCS(ctx context.Context, pcs *grovecorev1a
 	return pclqList.Items, nil
 }
 
+// podGangsByPCSReplicaIndex groups epoch-scheme PodGangs by their PCS replica-index label.
+func podGangsByPCSReplicaIndex(podGangs []groveschedulerv1alpha1.PodGang) (map[int][]groveschedulerv1alpha1.PodGang, error) {
+	podGangsByPCSReplicaIndex := make(map[int][]groveschedulerv1alpha1.PodGang)
+	for _, podGang := range podGangs {
+		if !metav1.HasLabel(podGang.ObjectMeta, apicommon.LabelEpoch) {
+			continue
+		}
+		pcsReplicaIndexValue, exists := podGang.Labels[apicommon.LabelPodCliqueSetReplicaIndex]
+		if !exists {
+			return nil, groveerr.New(errCodeListPodGangs, component.OperationSync,
+				fmt.Sprintf("PodGang %s has no %s label", podGang.Name, apicommon.LabelPodCliqueSetReplicaIndex))
+		}
+		pcsReplicaIndex, err := strconv.Atoi(pcsReplicaIndexValue)
+		if err != nil {
+			return nil, groveerr.WrapError(err,
+				errCodeListPodGangs,
+				component.OperationSync,
+				fmt.Sprintf("PodGang %s has invalid %s label %q", podGang.Name, apicommon.LabelPodCliqueSetReplicaIndex, pcsReplicaIndexValue),
+			)
+		}
+		podGangsByPCSReplicaIndex[pcsReplicaIndex] = append(podGangsByPCSReplicaIndex[pcsReplicaIndex], podGang)
+	}
+	return podGangsByPCSReplicaIndex, nil
+}
+
 // resolveTopologyLevels returns the cluster topology levels used to translate topology constraints.
 // It returns nil (no error) when the PodCliqueSet declares no topology constraint, when no explicit
 // topologyName resolves, or when the referenced ClusterTopologyBinding does not exist. In the last
 // case the PCS reconciler surfaces the missing binding via the TopologyNameMissing condition. The
 // caller is responsible for gating this on topology-aware scheduling being enabled.
-func (r _resource) resolveTopologyLevels(ctx context.Context, logger logr.Logger, pcs *grovecorev1alpha1.PodCliqueSet) ([]grovecorev1alpha1.TopologyLevel, error) {
+func (r _resource) resolveTopologyLevels(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet) ([]grovecorev1beta1.TopologyLevel, error) {
 	if !componentutils.HasAnyTopologyConstraint(pcs) {
 		return nil, nil
 	}
@@ -168,13 +202,18 @@ func (r _resource) resolveTopologyLevels(ctx context.Context, logger logr.Logger
 // replica. The PodGangMap is the single source of truth for PodGang composition.
 func (r _resource) computeExpectedPodGangs(ctx context.Context, ss *syncState) ([]*podGangInfo, error) {
 	var expectedPodGangs []*podGangInfo
-	for pcsReplicaIndex := range int(ss.pcs.Spec.Replicas) {
+	for _, pcsReplicaIndex := range ss.expectedPCSReplicaIndices {
 		pgm, err := componentutils.GetPodGangMap(ctx, r.client, client.ObjectKeyFromObject(ss.pcs), pcsReplicaIndex)
 		if err != nil {
 			return nil, err
 		}
+		baseAnchorEpoch, foundBaseAnchor, err := componentutils.BaseAnchorEpoch(pgm.Spec.Entries, ss.pcs.Status.CurrentGenerationHash)
+		if err != nil {
+			return nil, err
+		}
 		for _, entry := range pgm.Spec.Entries {
-			pgInfos, err := r.buildPodGangInfosFromEntry(ss, pcsReplicaIndex, entry)
+			isBaseAnchor := foundBaseAnchor && entry.Epoch == baseAnchorEpoch
+			pgInfos, err := r.buildPodGangInfosFromEntry(ss, pcsReplicaIndex, entry, isBaseAnchor)
 			if err != nil {
 				return nil, fmt.Errorf("failed to build PodGang info from entry with epoch %q in PodGangMap %s: %w", entry.Epoch, pgm.Name, err)
 			}
@@ -187,9 +226,11 @@ func (r _resource) computeExpectedPodGangs(ctx context.Context, ss *syncState) (
 // buildPodGangInfosFromEntry translates a PodGangMap entry into the PodGangs it materializes into.
 // An Anchor entry yields a single PodGang carrying the standalone PodCliques and the PodCliqueScalingGroup
 // replica indices the entry holds. A non-anchor entry (Tail or ScaleOut) yields one PodGang per
-// (PodCliqueScalingGroup, replica index) it carries.
-func (r _resource) buildPodGangInfosFromEntry(ss *syncState, pcsReplicaIndex int, pgEntry grovecorev1alpha1.PodGangEntry) ([]*podGangInfo, error) {
-	if pgEntry.Role == grovecorev1alpha1.PodGangEntryRoleAnchor {
+// (PodCliqueScalingGroup, replica index) it carries. isBaseAnchor is true only for the base anchor
+// entry and controls standalone PodGroup MinReplicas clamping, see
+// buildStandalonePCLQInfosForAnchorEntry.
+func (r _resource) buildPodGangInfosFromEntry(ss *syncState, pcsReplicaIndex int, pgEntry grovecorev1beta1.PodGangEntry, isBaseAnchor bool) ([]*podGangInfo, error) {
+	if pgEntry.Role == grovecorev1beta1.PodGangEntryRoleAnchor {
 		rnr := apicommon.ResourceNameReplica{Name: ss.pcs.Name, Replica: pcsReplicaIndex}
 		pg := &podGangInfo{
 			fqn:                apicommon.GenerateAnchorPodGangName(rnr, pgEntry.Epoch),
@@ -197,7 +238,7 @@ func (r _resource) buildPodGangInfosFromEntry(ss *syncState, pcsReplicaIndex int
 			extraLabels:        buildAdditionalLabelsFromPodGangEntry(pgEntry),
 			topologyConstraint: createTopologyPackConstraint(ss, client.ObjectKeyFromObject(ss.pcs), ss.pcs.Spec.Template.TopologyConstraint),
 		}
-		pg.pclqs = buildStandalonePCLQInfosForAnchorEntry(ss, pcsReplicaIndex, pgEntry)
+		pg.pclqs = buildStandalonePCLQInfosForAnchorEntry(ss, pcsReplicaIndex, pgEntry, isBaseAnchor)
 		pcsgPCLQInfos, pcsgTopoConstraints, err := buildPCSGPCLQInfosAndTopoConstraintsFromAnchorEntry(ss, pcsReplicaIndex, pgEntry)
 		if err != nil {
 			return nil, err
@@ -209,30 +250,50 @@ func (r _resource) buildPodGangInfosFromEntry(ss *syncState, pcsReplicaIndex int
 	return r.buildNonAnchorPodGangInfos(ss, pcsReplicaIndex, pgEntry)
 }
 
-// buildAdditionalLabelsFromPodGangEntry returns the epoch and role labels stamped on a PodGang
-// materialized from the given entry.
-func buildAdditionalLabelsFromPodGangEntry(pgEntry grovecorev1alpha1.PodGangEntry) map[string]string {
+// buildAdditionalLabelsFromPodGangEntry returns the epoch, role and generation hash labels stamped on a
+// PodGang materialized from the given entry. The generation hash comes from the entry, so a PodGang
+// carries the generation it belongs to. During a coherent update this can differ from the current
+// PodCliqueSet generation hash.
+func buildAdditionalLabelsFromPodGangEntry(pgEntry grovecorev1beta1.PodGangEntry) map[string]string {
 	return map[string]string{
-		apicommon.LabelEpoch:       pgEntry.Epoch,
-		apicommon.LabelPodGangRole: string(pgEntry.Role),
+		apicommon.LabelEpoch:                      pgEntry.Epoch,
+		apicommon.LabelPodGangRole:                string(pgEntry.Role),
+		apicommon.LabelPodCliqueSetGenerationHash: pgEntry.PodCliqueSetGenerationHash,
 	}
 }
 
 // buildStandalonePCLQInfosForAnchorEntry builds pclqInfo entries for the standalone PodCliques the
 // anchor entry carries. The pod count comes from the entry, since the PodGangMap is the source of
-// truth. Iterates template cliques in order for deterministic output.
-func buildStandalonePCLQInfosForAnchorEntry(ss *syncState, pcsReplicaIndex int, pgEntry grovecorev1alpha1.PodGangEntry) []pclqInfo {
+// truth. Iterates template cliques in order for deterministic output. isBaseAnchor is true
+// only for the base anchor and controls MinReplicas clamping, see the clamp comment below.
+func buildStandalonePCLQInfosForAnchorEntry(ss *syncState, pcsReplicaIndex int, pgEntry grovecorev1beta1.PodGangEntry, isBaseAnchor bool) []pclqInfo {
 	pclqInfos := make([]pclqInfo, 0, len(ss.pcs.Spec.Template.Cliques))
 	for _, cliqueTemplate := range ss.pcs.Spec.Template.Cliques {
 		desiredPCLQReplicas, ok := pgEntry.PodCliques[cliqueTemplate.Name]
-		if !ok {
+		// Only cliques that this anchor actually carries get a PodGroup. A scale-in can drain a clique off
+		// this anchor while other cliques remain, and a PodGroup that asks for MinReplicas pods it has none
+		// of can never be scheduled. So skip a clique this anchor holds no pods for.
+		if !ok || desiredPCLQReplicas == 0 {
 			continue
+		}
+		minAvailable := *cliqueTemplate.Spec.MinAvailable
+		if !isBaseAnchor {
+			// MinReplicas is the pod count the scheduler must gang schedule, and it decides gang termination.
+			// Only the base anchor carries the clique's guaranteed MinAvailable. Scale-in drains the newer
+			// anchors first, so a non-base anchor can hold fewer pods than MinAvailable even though the
+			// clique's total across all anchors is still at or above it, which is expected and not a
+			// breach. Set this anchor's MinReplicas to the pods it actually holds so the scheduler does not
+			// read it as under-provisioned and gang-terminate it, which would also take down the
+			// PodCliqueScalingGroup replicas co-located in this PodGang. The base anchor keeps MinAvailable,
+			// so a genuine drop below the clique's guarantee still gang-terminates there.
+			minAvailable = min(minAvailable, desiredPCLQReplicas)
 		}
 		pclqFQN := apicommon.GeneratePodCliqueName(apicommon.ResourceNameReplica{Name: ss.pcs.Name, Replica: pcsReplicaIndex}, cliqueTemplate.Name)
 		pi := pclqInfo{
 			fqn:          pclqFQN,
 			replicas:     desiredPCLQReplicas,
-			minAvailable: *cliqueTemplate.Spec.MinAvailable,
+			minAvailable: minAvailable,
+			isStandalone: true,
 		}
 		pi.topologyConstraint = createTopologyPackConstraint(ss, types.NamespacedName{Namespace: ss.pcs.Namespace, Name: pclqFQN}, cliqueTemplate.TopologyConstraint)
 		pclqInfos = append(pclqInfos, pi)
@@ -244,7 +305,7 @@ func buildStandalonePCLQInfosForAnchorEntry(ss *syncState, pcsReplicaIndex int, 
 // topology constraints for all PodCliqueScalingGroup replica indices the anchor entry carries. The
 // anchor is a single PodGang, so results are flattened. Iterates template PCSG configs in order for
 // deterministic output.
-func buildPCSGPCLQInfosAndTopoConstraintsFromAnchorEntry(ss *syncState, pcsReplicaIndex int, pgEntry grovecorev1alpha1.PodGangEntry) ([]pclqInfo, []groveschedulerv1alpha1.TopologyConstraintGroupConfig, error) {
+func buildPCSGPCLQInfosAndTopoConstraintsFromAnchorEntry(ss *syncState, pcsReplicaIndex int, pgEntry grovecorev1beta1.PodGangEntry) ([]pclqInfo, []groveschedulerv1alpha1.TopologyConstraintGroupConfig, error) {
 	var (
 		pclqInfos       []pclqInfo
 		topoConstraints []groveschedulerv1alpha1.TopologyConstraintGroupConfig
@@ -270,7 +331,7 @@ func buildPCSGPCLQInfosAndTopoConstraintsFromAnchorEntry(ss *syncState, pcsRepli
 
 // buildNonAnchorPodGangInfos expands a non-anchor entry (Tail or ScaleOut) into one podGangInfo per
 // (PodCliqueScalingGroup, replica index). Iterates template PCSG configs in order for deterministic output.
-func (r _resource) buildNonAnchorPodGangInfos(ss *syncState, pcsReplicaIndex int, pgEntry grovecorev1alpha1.PodGangEntry) ([]*podGangInfo, error) {
+func (r _resource) buildNonAnchorPodGangInfos(ss *syncState, pcsReplicaIndex int, pgEntry grovecorev1beta1.PodGangEntry) ([]*podGangInfo, error) {
 	var pgInfos []*podGangInfo
 	rnr := apicommon.ResourceNameReplica{Name: ss.pcs.Name, Replica: pcsReplicaIndex}
 	for _, pcsgConfig := range ss.pcs.Spec.Template.PodCliqueScalingGroupConfigs {
@@ -302,7 +363,7 @@ func (r _resource) buildNonAnchorPodGangInfos(ss *syncState, pcsReplicaIndex int
 // buildPCLQInfosAndTopoConstraintsForPCSGReplica builds the pclqInfo entries and optional group-level
 // topology constraint for a single PodCliqueScalingGroup replica index. It returns an error when the
 // PodCliqueScalingGroup references a clique that does not exist in the PodCliqueSet.
-func buildPCLQInfosAndTopoConstraintsForPCSGReplica(ss *syncState, pcsReplicaIndex int, pcsgConfig grovecorev1alpha1.PodCliqueScalingGroupConfig, pcsgReplicaIndex int32) ([]pclqInfo, *groveschedulerv1alpha1.TopologyConstraintGroupConfig, error) {
+func buildPCLQInfosAndTopoConstraintsForPCSGReplica(ss *syncState, pcsReplicaIndex int, pcsgConfig grovecorev1beta1.PodCliqueScalingGroupConfig, pcsgReplicaIndex int32) ([]pclqInfo, *groveschedulerv1alpha1.TopologyConstraintGroupConfig, error) {
 	pcsgFQN := apicommon.GeneratePodCliqueScalingGroupName(apicommon.ResourceNameReplica{Name: ss.pcs.Name, Replica: pcsReplicaIndex}, pcsgConfig.Name)
 	pclqFQNs := make([]string, 0, len(pcsgConfig.CliqueNames))
 	pclqs := make([]pclqInfo, 0, len(pcsgConfig.CliqueNames))
@@ -312,7 +373,18 @@ func buildPCLQInfosAndTopoConstraintsForPCSGReplica(ss *syncState, pcsReplicaInd
 			return nil, nil, fmt.Errorf("PodCliqueScalingGroup %q references a PodClique %q that does not exist in the PodCliqueSet: %v", pcsgFQN, cliqueName, client.ObjectKeyFromObject(ss.pcs))
 		}
 		pclqFQN := apicommon.GeneratePodCliqueName(apicommon.ResourceNameReplica{Name: pcsgFQN, Replica: int(pcsgReplicaIndex)}, cliqueName)
-		pclqs = append(pclqs, buildPodCliqueInfo(ss, pclqTemplateSpec, pclqFQN, true))
+		replicas := pclqTemplateSpec.Spec.Replicas
+		if pclq, exists := ss.existingPCLQByName[pclqFQN]; exists {
+			replicas = pclq.Spec.Replicas
+		}
+		pi := pclqInfo{
+			fqn:          pclqFQN,
+			replicas:     replicas,
+			minAvailable: *pclqTemplateSpec.Spec.MinAvailable,
+			isStandalone: false,
+		}
+		pi.topologyConstraint = createTopologyPackConstraint(ss, types.NamespacedName{Namespace: ss.pcs.Namespace, Name: pclqFQN}, pclqTemplateSpec.TopologyConstraint)
+		pclqs = append(pclqs, pi)
 		pclqFQNs = append(pclqFQNs, pclqFQN)
 	}
 	var topoConstraintGroupConfig *groveschedulerv1alpha1.TopologyConstraintGroupConfig
@@ -327,21 +399,9 @@ func buildPCLQInfosAndTopoConstraintsForPCSGReplica(ss *syncState, pcsReplicaInd
 	return pclqs, topoConstraintGroupConfig, nil
 }
 
-// buildPodCliqueInfo creates pclqInfo with appropriate replica counts.
-func buildPodCliqueInfo(ss *syncState, pclqTemplateSpec *grovecorev1alpha1.PodCliqueTemplateSpec, pclqFQN string, belongsToPCSG bool) pclqInfo {
-	replicas := determinePodCliqueReplicas(ss, pclqTemplateSpec, pclqFQN, belongsToPCSG)
-	expectedPCLQ := pclqInfo{
-		fqn:          pclqFQN,
-		replicas:     replicas,
-		minAvailable: *pclqTemplateSpec.Spec.MinAvailable,
-	}
-	expectedPCLQ.topologyConstraint = createTopologyPackConstraint(ss, types.NamespacedName{Namespace: ss.pcs.Namespace, Name: pclqFQN}, pclqTemplateSpec.TopologyConstraint)
-	return expectedPCLQ
-}
-
 // createTopologyPackConstraint creates a TopologyPackConstraint based on the sync context and provided parameters for a resource.
 // PackConstraints are defined at multiple levels (PodCliqueSet, PodCliqueScalingGroup, PodClique). This function helps create a TopologyPackConstraint for any of these levels.
-func createTopologyPackConstraint(ss *syncState, nsName types.NamespacedName, topologyConstraint *grovecorev1alpha1.TopologyConstraint) *groveschedulerv1alpha1.TopologyConstraint {
+func createTopologyPackConstraint(ss *syncState, nsName types.NamespacedName, topologyConstraint *grovecorev1beta1.TopologyConstraint) *groveschedulerv1alpha1.TopologyConstraint {
 	// If Topology aware scheduling is disabled, return nil even if TopologyConstraint is specified.
 	if !ss.tasEnabled || topologyConstraint == nil {
 		return nil
@@ -357,11 +417,11 @@ func createTopologyPackConstraint(ss *syncState, nsName types.NamespacedName, to
 	return &groveschedulerv1alpha1.TopologyConstraint{PackConstraint: pgPackConstraint}
 }
 
-func topologyLevelKeyForPackDomain(ss *syncState, nsName types.NamespacedName, topologyConstraint *grovecorev1alpha1.TopologyConstraint, topologyDomain grovecorev1alpha1.TopologyDomain, packConstraintType string) *string {
+func topologyLevelKeyForPackDomain(ss *syncState, nsName types.NamespacedName, topologyConstraint *grovecorev1beta1.TopologyConstraint, topologyDomain grovecorev1beta1.TopologyDomain, packConstraintType string) *string {
 	if topologyDomain == "" {
 		return nil
 	}
-	topologyLevel, found := lo.Find(ss.topologyLevels, func(topologyLevel grovecorev1alpha1.TopologyLevel) bool {
+	topologyLevel, found := lo.Find(ss.topologyLevels, func(topologyLevel grovecorev1beta1.TopologyLevel) bool {
 		return topologyLevel.Domain == topologyDomain
 	})
 	if !found {
@@ -370,23 +430,6 @@ func topologyLevelKeyForPackDomain(ss *syncState, nsName types.NamespacedName, t
 		return nil
 	}
 	return ptr.To(topologyLevel.Key)
-}
-
-// determinePodCliqueReplicas determines replica count considering HPA mutations.
-func determinePodCliqueReplicas(ss *syncState, pclqTemplateSpec *grovecorev1alpha1.PodCliqueTemplateSpec, pclqFQN string, belongsToPCSG bool) int32 {
-	if belongsToPCSG || pclqTemplateSpec.Spec.ScaleConfig == nil {
-		return pclqTemplateSpec.Spec.Replicas
-	}
-	matchingPCLQ, found := ss.existingPCLQByName[pclqFQN]
-	if !found {
-		// PodClique resource not found - might be during initial creation
-		// Fall back to template replicas but log warning for visibility
-		ss.logger.Info("[WARN]: PodClique resource not found, using template replicas",
-			"podCliqueFQN", pclqFQN,
-			"templateReplicas", pclqTemplateSpec.Spec.Replicas)
-		return pclqTemplateSpec.Spec.Replicas
-	}
-	return matchingPCLQ.Spec.Replicas
 }
 
 // getExistingPodsByPCLQForPCS fetches all non-terminating pods grouped by PodClique.
@@ -470,7 +513,7 @@ func (r _resource) createOrUpdatePodGangs(ctx context.Context, ss *syncState) sy
 		// are reconciled on every pass regardless, so a regression is reflected instead of frozen.
 		allPodsCreatedErr := r.verifyAllPodsCreated(ss, expectedPG)
 		if allPodsCreatedErr != nil {
-			ss.logger.Info("Not all pods are created or associated to the PodGang yet", "PodGangName", expectedPG.fqn)
+			ss.logger.V(1).Info("Not all pods are created or associated to the PodGang yet", "PodGangName", expectedPG.fqn)
 			result.recordError(allPodsCreatedErr)
 		}
 
@@ -509,16 +552,16 @@ func (r _resource) reconcilePodGangStatus(ctx context.Context, ss *syncState, pg
 		setPodGangCondition(pg, groveschedulerv1alpha1.PodGangConditionTypeInitialized, metav1.ConditionTrue,
 			groveschedulerv1alpha1.ConditionReasonPodGangPodsCreated, "PodGang is fully initialized")
 	}
-	setScheduledCondition(pg, minReplicasScheduled, now)
-	setReadyCondition(pg, minReplicasReady, now)
+	setScheduledCondition(pg, originalStatus, minReplicasScheduled, now)
+	setReadyCondition(pg, originalStatus, minReplicasReady, now)
 
 	if equality.Semantic.DeepEqual(*originalStatus, pg.Status) {
 		return nil
 	}
 	if err = r.client.Status().Patch(ctx, pg, patch); err != nil {
 		if apierrors.IsConflict(err) {
-			return groveerr.New(groveerr.ErrCodeRequeueAfter, component.OperationSync,
-				fmt.Sprintf("conflict patching PodGang %s status from a stale cache, re-queueing", pgi.fqn))
+			return groveerr.NewRequeueAfter(component.OperationSync,
+				fmt.Sprintf("conflict patching PodGang %s status from a stale cache, re-queueing", pgi.fqn), constants.ComponentSyncRetryInterval)
 		}
 		return groveerr.WrapError(err, errCodeUpdatePodGangStatus, component.OperationSync,
 			fmt.Sprintf("failed to patch status for PodGang %s", pgi.fqn))
@@ -566,12 +609,8 @@ func (r _resource) arePodGangMinReplicasReady(ss *syncState, pgi *podGangInfo) b
 	return true
 }
 
-// setPodGangCondition sets the given condition via meta.SetStatusCondition and returns whether the
-// condition's status changed, that is whether this call was a transition rather than an idempotent
-// re-assertion of the same status. A nil prior condition counts as a transition.
-func setPodGangCondition(pg *groveschedulerv1alpha1.PodGang, condType groveschedulerv1alpha1.PodGangConditionType, status metav1.ConditionStatus, reason, message string) bool {
-	prior := meta.FindStatusCondition(pg.Status.Conditions, string(condType))
-	changed := prior == nil || prior.Status != status
+// setPodGangCondition sets the given condition via meta.SetStatusCondition.
+func setPodGangCondition(pg *groveschedulerv1alpha1.PodGang, condType groveschedulerv1alpha1.PodGangConditionType, status metav1.ConditionStatus, reason, message string) {
 	meta.SetStatusCondition(&pg.Status.Conditions, metav1.Condition{
 		Type:               string(condType),
 		Status:             status,
@@ -579,12 +618,14 @@ func setPodGangCondition(pg *groveschedulerv1alpha1.PodGang, condType grovesched
 		Reason:             reason,
 		Message:            message,
 	})
-	return changed
 }
 
 // setScheduledCondition sets the Scheduled condition from the live scheduled count and advances
-// LastScheduled when the condition transitions to True. LastScheduled is never reset once set.
-func setScheduledCondition(pg *groveschedulerv1alpha1.PodGang, minReplicasScheduled bool, now metav1.Time) {
+// LastScheduled to now. LastScheduled advances when the condition transitions to True in this
+// reconcile, and is backfilled when the condition is already True but LastScheduled is unset, which
+// covers a PodGang whose transition to scheduled was not observed. LastScheduled is never reset to nil
+// once set.
+func setScheduledCondition(pg *groveschedulerv1alpha1.PodGang, originalStatus *groveschedulerv1alpha1.PodGangStatus, minReplicasScheduled bool, now metav1.Time) {
 	status := metav1.ConditionFalse
 	reason := groveschedulerv1alpha1.ConditionReasonPodGangNotReady
 	message := "one or more PodGroups have fewer scheduled pods than MinReplicas"
@@ -593,15 +634,21 @@ func setScheduledCondition(pg *groveschedulerv1alpha1.PodGang, minReplicasSchedu
 		reason = groveschedulerv1alpha1.ConditionReasonPodGangScheduled
 		message = "MinReplicas pods of every PodGroup are scheduled"
 	}
-	mutated := setPodGangCondition(pg, groveschedulerv1alpha1.PodGangConditionTypeScheduled, status, reason, message)
-	if mutated && minReplicasScheduled {
+	setPodGangCondition(pg, groveschedulerv1alpha1.PodGangConditionTypeScheduled, status, reason, message)
+
+	scheduledBefore := meta.IsStatusConditionTrue(originalStatus.Conditions, string(groveschedulerv1alpha1.PodGangConditionTypeScheduled))
+	freshlyScheduled := minReplicasScheduled && !scheduledBefore
+	needsBackfill := minReplicasScheduled && pg.Status.LastScheduled == nil
+	if freshlyScheduled || needsBackfill {
 		pg.Status.LastScheduled = &now
 	}
 }
 
-// setReadyCondition sets the Ready condition from the live ready count and advances LastReady when
-// the condition transitions to True. LastReady is never reset once set.
-func setReadyCondition(pg *groveschedulerv1alpha1.PodGang, minReplicasReady bool, now metav1.Time) {
+// setReadyCondition sets the Ready condition from the live ready count and advances LastReady to now.
+// LastReady advances when the condition transitions to True in this reconcile, and is backfilled when
+// the condition is already True but LastReady is unset, which covers a PodGang whose transition to
+// ready was not observed. LastReady is never reset to nil once set.
+func setReadyCondition(pg *groveschedulerv1alpha1.PodGang, originalStatus *groveschedulerv1alpha1.PodGangStatus, minReplicasReady bool, now metav1.Time) {
 	status := metav1.ConditionFalse
 	reason := groveschedulerv1alpha1.ConditionReasonPodGangNotReady
 	message := "one or more PodGroups have fewer ready pods than MinReplicas"
@@ -610,8 +657,12 @@ func setReadyCondition(pg *groveschedulerv1alpha1.PodGang, minReplicasReady bool
 		reason = groveschedulerv1alpha1.ConditionReasonPodGangReady
 		message = "MinReplicas pods of every PodGroup are ready"
 	}
-	mutated := setPodGangCondition(pg, groveschedulerv1alpha1.PodGangConditionTypeReady, status, reason, message)
-	if mutated && minReplicasReady {
+	setPodGangCondition(pg, groveschedulerv1alpha1.PodGangConditionTypeReady, status, reason, message)
+
+	readyBefore := meta.IsStatusConditionTrue(originalStatus.Conditions, string(groveschedulerv1alpha1.PodGangConditionTypeReady))
+	freshlyReady := minReplicasReady && !readyBefore
+	needsBackfill := minReplicasReady && pg.Status.LastReady == nil
+	if freshlyReady || needsBackfill {
 		pg.Status.LastReady = &now
 	}
 }
@@ -644,19 +695,21 @@ func (r _resource) verifyAllPodsCreated(ss *syncState, pgi *podGangInfo) error {
 	pclqs := ss.getPodCliques(pgi)
 	if len(pclqs) != len(pgi.pclqs) {
 		// Not all constituent PCLQs exist yet
-		ss.logger.Info("Not all constituent PCLQs exist yet", "podGang", pgi.fqn, "expected", len(pgi.pclqs), "actual", len(pclqs))
-		return groveerr.New(groveerr.ErrCodeRequeueAfter,
+		ss.logger.V(1).Info("Not all constituent PCLQs exist yet", "podGang", pgi.fqn, "expected", len(pgi.pclqs), "actual", len(pclqs))
+		return groveerr.NewRequeueAfter(
 			component.OperationSync,
 			fmt.Sprintf("Waiting for all pods to be created for PodGang %s", pgi.fqn),
+			constants.ComponentSyncRetryInterval,
 		)
 	}
 	// check the health of each podclique
 	numPendingPods := r.getPodsPendingCreationOrAssociation(ss, pgi)
 	if numPendingPods > 0 {
-		ss.logger.Info("skipping creation of PodGang as all desired replicas have not yet been created or assigned", "podGang", pgi.fqn, "numPendingPodsToCreateOrAssociate", numPendingPods)
-		return groveerr.New(groveerr.ErrCodeRequeueAfter,
+		ss.logger.V(1).Info("skipping creation of PodGang as all desired replicas have not yet been created or assigned", "podGang", pgi.fqn, "numPendingPodsToCreateOrAssociate", numPendingPods)
+		return groveerr.NewRequeueAfter(
 			component.OperationSync,
 			fmt.Sprintf("Waiting for all pods to be created or assigned for PodGang %s", pgi.fqn),
+			constants.ComponentSyncRetryInterval,
 		)
 	}
 	return nil
@@ -672,34 +725,21 @@ func (r _resource) getPodsForPodCliquesPendingCreation(ss *syncState, podGang *p
 	}, 0)
 }
 
-// getPodsPendingCreationOrAssociation counts pods not yet created or labeled for the PodGang.
-func (r _resource) getPodsPendingCreationOrAssociation(ss *syncState, podGang *podGangInfo) int {
+// getPodsPendingCreationOrAssociation counts pods this PodGang still needs before it is ready. For
+// each constituent PodClique it takes this PodGang's share (pclqInfo.replicas) and subtracts the
+// pods already associated to this PodGang (pclqInfo.associatedPodNames). Only associated pods count
+// towards the share, so a pod not yet associated to this PodGang keeps it pending until labeled.
+func (r _resource) getPodsPendingCreationOrAssociation(ss *syncState, pgi *podGangInfo) int {
 	// Find the number of expected pods from PodCliques that are pending creation
-	numPodsPendingPCLQCreate := r.getPodsForPodCliquesPendingCreation(ss, podGang)
+	numPodsPendingPCLQCreate := r.getPodsForPodCliquesPendingCreation(ss, pgi)
 
-	// Find the number of pods pending creation of existing PodCliques
+	// Find the number of pods pending creation or association for existing PodCliques
 	var numPodsPendingCreateOrAssociate int
-	pclqs := ss.getPodCliques(podGang)
-	for _, pclq := range pclqs {
-		existingPCLQPods := ss.existingPCLQPods[pclq.Name]
-		// If there is a difference between the expected replicas and the existing pods, we need to account for that.
-		// If the difference is positive, it means there are pending pods to create.
-		// If the difference is negative, it means there are more existing pods than expected. In this case, we do not need to create any new pods, therefore we can ignore the negative difference.
-		numPodsPendingCreateOrAssociate += max(0, int(pclq.Spec.Replicas)-len(existingPCLQPods))
-
-		// For all existing pods in the PCLQ, check if they have the PodGang label set. If that is not set then add them to numPodsPendingCreateOrAssociate.
-		for _, existingPod := range existingPCLQPods {
-			podGangLabelValue, ok := existingPod.GetLabels()[apicommon.LabelPodGang]
-			if !ok {
-				ss.logger.Info("Pod does not have a PodGang label yet", "podObjectKey", client.ObjectKeyFromObject(&existingPod), "expectedPodGangName", podGang.fqn)
-				numPodsPendingCreateOrAssociate += 1
-				continue
-			}
-			if podGangLabelValue != podGang.fqn {
-				ss.logger.Error(nil, "PodGang label does not match expected PodGang name. This should ideally never happen and indicates a coding error", "podObjectKey", client.ObjectKeyFromObject(&existingPod), "expectedPodGangName", podGang.fqn, "podGangLabelValue", podGangLabelValue)
-				numPodsPendingCreateOrAssociate += 1
-			}
+	for _, pclq := range pgi.pclqs {
+		if _, ok := ss.existingPCLQByName[pclq.fqn]; !ok {
+			continue
 		}
+		numPodsPendingCreateOrAssociate += max(0, int(pclq.replicas)-len(pclq.associatedPodNames))
 	}
 	return numPodsPendingPCLQCreate + numPodsPendingCreateOrAssociate
 }
@@ -711,8 +751,8 @@ func (r _resource) createOrUpdatePodGang(ctx context.Context, ss *syncState, pgI
 		Name:      pgInfo.fqn,
 	}
 	pg := emptyPodGang(pgObjectKey)
-	ss.logger.Info("CreateOrPatch PodGang", "objectKey", pgObjectKey)
-	_, err := controllerutil.CreateOrPatch(ctx, r.client, pg, func() error {
+	ss.logger.V(1).Info("Running CreateOrPatch for PodGang", "objectKey", pgObjectKey)
+	opResult, err := k8sutils.CreateOrPatchSpec(ctx, r.client, pg, func() error {
 		return r.buildResource(ss.pcs, pgInfo, pg)
 	})
 	if err != nil {
@@ -732,8 +772,10 @@ func (r _resource) createOrUpdatePodGang(ctx context.Context, ss *syncState, pgI
 		}
 	}
 
-	r.eventRecorder.Eventf(ss.pcs, corev1.EventTypeNormal, constants.ReasonPodGangCreateOrUpdateSuccessful, "Created/Updated PodGang %v", pgObjectKey)
-	ss.logger.Info("Triggered CreateOrPatch of PodGang", "objectKey", pgObjectKey)
+	if opResult != controllerutil.OperationResultNone {
+		r.eventRecorder.Eventf(ss.pcs, corev1.EventTypeNormal, constants.ReasonPodGangCreateOrUpdateSuccessful, "Created/Updated PodGang %v", pgObjectKey)
+		ss.logger.Info("Created or updated PodGang", "objectKey", pgObjectKey, "result", opResult)
+	}
 	return nil
 }
 
@@ -746,19 +788,33 @@ func (r _resource) createOrUpdatePodGang(ctx context.Context, ss *syncState, pgI
 // fallback because lazy mutation of syncState would race the moment the struct is shared
 // across goroutines.
 type syncState struct {
-	logger                 logr.Logger
-	pcs                    *grovecorev1alpha1.PodCliqueSet
-	expectedPodGangs       []*podGangInfo
-	existingPodGangs       []groveschedulerv1alpha1.PodGang
-	existingPodGangByName  map[string]groveschedulerv1alpha1.PodGang
-	deletedPodGangNames    []string
-	existingPCLQPods       map[string][]corev1.Pod
-	existingPCLQByName     map[string]grovecorev1alpha1.PodClique
-	expectedPodGangByName  map[string]*podGangInfo
-	expectedPodGangNameSet componentutils.Set[string]
-	unassignedPodsByPCLQ   map[string][]corev1.Pod
-	tasEnabled             bool
-	topologyLevels         []grovecorev1alpha1.TopologyLevel
+	logger                            logr.Logger
+	pcs                               *grovecorev1beta1.PodCliqueSet
+	expectedPCSReplicaIndices         []int
+	scaleInPCSReplicaIndices          []int
+	existingPodGangsByPCSReplicaIndex map[int][]groveschedulerv1alpha1.PodGang
+	expectedPodGangs                  []*podGangInfo
+	existingPodGangs                  []groveschedulerv1alpha1.PodGang
+	existingPodGangByName             map[string]groveschedulerv1alpha1.PodGang
+	deletedPodGangNames               []string
+	existingPCLQPods                  map[string][]corev1.Pod
+	existingPCLQByName                map[string]grovecorev1beta1.PodClique
+	expectedPodGangByName             map[string]*podGangInfo
+	expectedPodGangNameSet            sets.Set[string]
+	unassignedPodsByPCLQ              map[string][]corev1.Pod
+	tasEnabled                        bool
+	topologyLevels                    []grovecorev1beta1.TopologyLevel
+}
+
+// getScaleInPCSReplicaIndicesAwaitingPodGangCleanup returns scale-in PCS replica indices for which at least one PodGang still exists.
+func (ss *syncState) getScaleInPCSReplicaIndicesAwaitingPodGangCleanup() []int {
+	var pcsReplicaIndicesAwaitingPodGangCleanup []int
+	for _, pcsReplicaIndex := range ss.scaleInPCSReplicaIndices {
+		if len(ss.existingPodGangsByPCSReplicaIndex[pcsReplicaIndex]) > 0 {
+			pcsReplicaIndicesAwaitingPodGangCleanup = append(pcsReplicaIndicesAwaitingPodGangCleanup, pcsReplicaIndex)
+		}
+	}
+	return pcsReplicaIndicesAwaitingPodGangCleanup
 }
 
 func (ss *syncState) isExistingPodGang(podGangName string) bool {
@@ -798,8 +854,8 @@ func (ss *syncState) initializeAssignedAndUnassignedPodsForPCS() {
 }
 
 // getPodCliques retrieves PodClique resources for a PodGang.
-func (ss *syncState) getPodCliques(podGang *podGangInfo) []grovecorev1alpha1.PodClique {
-	constituentPCLQs := make([]grovecorev1alpha1.PodClique, 0, len(podGang.pclqs))
+func (ss *syncState) getPodCliques(podGang *podGangInfo) []grovecorev1beta1.PodClique {
+	constituentPCLQs := make([]grovecorev1beta1.PodClique, 0, len(podGang.pclqs))
 	for _, podGangConstituentPCLQInfo := range podGang.pclqs {
 		if pclq, ok := ss.existingPCLQByName[podGangConstituentPCLQInfo.fqn]; ok {
 			constituentPCLQs = append(constituentPCLQs, pclq)
@@ -819,10 +875,12 @@ func podGangInfoByName(podGangs []*podGangInfo) map[string]*podGangInfo {
 
 // podGangInfoNameSet builds a Set of podGangInfo FQNs. Kept local for the same reason as
 // podGangInfoByName.
-func podGangInfoNameSet(podGangs []*podGangInfo) componentutils.Set[string] {
-	return componentutils.NewSetBy(podGangs, func(podGang *podGangInfo) string {
-		return podGang.fqn
-	})
+func podGangInfoNameSet(podGangs []*podGangInfo) sets.Set[string] {
+	names := sets.New[string]()
+	for _, podGang := range podGangs {
+		names.Insert(podGang.fqn)
+	}
+	return names
 }
 
 // syncFlowResult captures the result of a sync flow run.
@@ -893,6 +951,8 @@ type pclqInfo struct {
 	replicas int32
 	// minAvailable is the minimum number of pods that are required for gang scheduling from this PodClique
 	minAvailable int32
+	// isStandalone is true when this PodClique is not a member of a PodCliqueScalingGroup.
+	isStandalone bool
 	// associatedPodNames are Pod names (having this PodClique as an owner) that have already been associated to this PodGang.
 	// This will be updated as and when pods are either deleted or new pods are associated.
 	associatedPodNames []string

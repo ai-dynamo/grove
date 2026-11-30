@@ -14,18 +14,27 @@
 # - Version defaults (can be overridden via E2E_* environment variables)
 
 kai_scheduler:
-  version: "v0.15.2"
+  version: "v0.18.8"
   helm_chart: "oci://ghcr.io/kai-scheduler/kai-scheduler/kai-scheduler"
   images:
     # All Kai Scheduler component images
     - "ghcr.io/kai-scheduler/kai-scheduler/admission"
     - "ghcr.io/kai-scheduler/kai-scheduler/binder"
-    - "ghcr.io/kai-scheduler/kai-scheduler/crd-upgrader"
+    - "ghcr.io/kai-scheduler/kai-scheduler/helm-hooks"
     - "ghcr.io/kai-scheduler/kai-scheduler/operator"
     - "ghcr.io/kai-scheduler/kai-scheduler/podgroupcontroller"
     - "ghcr.io/kai-scheduler/kai-scheduler/podgrouper"
     - "ghcr.io/kai-scheduler/kai-scheduler/queuecontroller"
     - "ghcr.io/kai-scheduler/kai-scheduler/scheduler"
+
+kueue:
+  # May be newer than sigs.k8s.io/kueue in operator/go.mod, as long as it still serves the
+  # kueue.x-k8s.io/v1beta2 API that Grove's kueue scheduler backend is built against.
+  version: "0.20.1"
+  helm_chart: "oci://registry.k8s.io/kueue/charts/kueue"
+  namespace: "kueue-system"
+  images:
+    - "registry.k8s.io/kueue/kueue"
 
 cert_manager:
   version: "v1.14.4"

@@ -35,8 +35,9 @@ const (
 	LabelBasePodGang = "grove.io/base-podgang"
 	// LabelPodCliqueSetReplicaIndex is a key for a label that sets the replica index of a PodCliqueSet.
 	LabelPodCliqueSetReplicaIndex = "grove.io/podcliqueset-replica-index"
-	// LabelPodCliqueSetGenerationHash is set on PodGang resources to record the PodCliqueSet generation
-	// hash they were created for.
+	// LabelPodCliqueSetGenerationHash is set only on PodGang resources to record the PodCliqueSet
+	// generation hash they were created for.
+	// Deprecated: This label is not used for selection and will be removed in favor of an annotation.
 	LabelPodCliqueSetGenerationHash = "grove.io/podcliqueset-generation-hash"
 	// LabelEpoch is set on PodGang resources to record the batch in which the PodGang was created.
 	// The value is a monotonic unix-nano integer used as a distinct orderable key. PodGangs created
@@ -50,6 +51,8 @@ const (
 	LabelPodCliqueScalingGroup = "grove.io/podcliquescalinggroup"
 	// LabelPodCliqueScalingGroupReplicaIndex is a key for a label that sets the replica index of a PodCliqueScalingGroup within PodCliqueSet.
 	LabelPodCliqueScalingGroupReplicaIndex = "grove.io/podcliquescalinggroup-replica-index"
+	// LabelPodCliqueScalingGroupPodIndex is a key for a label that sets the index of a pod within a PodCliqueScalingGroup replica.
+	LabelPodCliqueScalingGroupPodIndex = "grove.io/podcliquescalinggroup-pod-index"
 	// LabelPodCliquePodIndex is a key for a label that sets the index of a pod within its PodClique.
 	LabelPodCliquePodIndex = "grove.io/podclique-pod-index"
 	// LabelPodTemplateHash is a key for a label that sets the hash of the PodSpec. This label will be set on a PodClique and will be shared by all pods in the PodClique.
@@ -90,6 +93,8 @@ const (
 	LabelComponentNamePodGang = "podgang"
 	// LabelComponentNamePodGangMap is the label key representing the component name for a PodGangMap resource.
 	LabelComponentNamePodGangMap = "pcs-podgangmap"
+	// LabelComponentNamePodCliqueSetReplicaPodGroup is the label value for the PodGroup a scheduler backend creates for a PodCliqueSet replica.
+	LabelComponentNamePodCliqueSetReplicaPodGroup = "pcs-replica-podgroup"
 	// LabelComponentNamePodCliqueSetPodClique is the label key representing the component name for a PodClique
 	// whose owner is PodCliqueSet. These PodCliques do not belong to any PodCliqueScalingGroup.
 	LabelComponentNamePodCliqueSetPodClique = "pcs-podclique"

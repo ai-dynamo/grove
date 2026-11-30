@@ -15,72 +15,150 @@
 package kai
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"reflect"
+	"slices"
 	"sort"
+	"time"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	apicommonconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
-	configv1alpha1 "github.com/ai-dynamo/grove/operator/api/config/v1alpha1"
-	grovecorev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	configv1beta1 "github.com/ai-dynamo/grove/operator/api/config/v1beta1"
+	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/internal/scheduler"
 	"github.com/ai-dynamo/grove/operator/internal/utils"
+	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
 
 	groveschedulerv1alpha1 "github.com/ai-dynamo/grove/scheduler/api/core/v1alpha1"
 	kaitopologyv1alpha1 "github.com/kai-scheduler/KAI-scheduler/pkg/apis/kai/v1alpha1"
 	kaischedulingv2alpha2 "github.com/kai-scheduler/KAI-scheduler/pkg/apis/scheduling/v2alpha2"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	utilvalidation "k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/tools/record"
-	"k8s.io/utils/ptr"
+	"k8s.io/utils/keymutex"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
 // schedulerBackend implements the scheduler Backend interface (Backend in scheduler package) for KAI scheduler.
 type schedulerBackend struct {
-	client        client.Client
-	scheme        *runtime.Scheme
-	name          string
-	eventRecorder record.EventRecorder
-	profile       configv1alpha1.SchedulerProfile
+	client client.Client
+	scheme *runtime.Scheme
+	// name is the pod-facing scheduler name. It keys the scheduler registry, so it must be the value
+	// pods carry in spec.schedulerName.
+	name             string
+	queueLabelKey    string
+	nodePoolLabelKey string
+	eventRecorder    record.EventRecorder
+	profile          configv1beta1.SchedulerProfile
+	// configErr is the error from decoding and validating profile.Config, returned by Init.
+	configErr    error
+	replicaLocks keymutex.KeyMutex
 }
 
 var _ scheduler.Backend = (*schedulerBackend)(nil)
 
 const (
-	labelKeyQueueName    = "kai.scheduler/queue"
-	labelKeyNodePoolName = "kai.scheduler/node-pool"
-	annotationKeySkipPGR = "kai.scheduler/skip-podgrouper"
-	annotationValSkipPGR = "true"
-	annotationPodGroup   = "pod-group-name"
-	labelSubGroup        = "kai.scheduler/subgroup-name"
+	replicaLockStripes = 64
+
+	labelKeyQueueName = "kai.scheduler/queue"
+	// labelKeyPreemptibility is the key KAI's podgrouper reads from a workload's top owner.
+	labelKeyPreemptibility = "kai.scheduler/preemptibility"
+	labelKeyNodePoolName   = "kai.scheduler/node-pool"
+	annotationKeySkipPGR   = "kai.scheduler/skip-podgrouper"
+	annotationValSkipPGR   = "true"
+	annotationPodGroup     = "pod-group-name"
+	labelSubGroup          = "kai.scheduler/subgroup-name"
+	podGangFinalizer       = "kai.scheduler/pcs-replica-podgroup"
+
+	// stalenessGracePeriodNeverEvict disables KAI stale gang eviction, because Grove terminates gangs itself.
+	stalenessGracePeriodNeverEvict = -1 * time.Second
 )
 
 // New creates a new KAI backend instance. profile is the scheduler profile for kai-scheduler;
-// schedulerBackend uses profile.Name and may unmarshal profile.Config for kai-specific options.
-func New(cl client.Client, scheme *runtime.Scheme, eventRecorder record.EventRecorder, profile configv1alpha1.SchedulerProfile) scheduler.Backend {
+// the optional profile.Config is decoded into KaiSchedulerConfiguration. An invalid config is
+// reported by Init, which the registry calls at operator startup.
+func New(cl client.Client, scheme *runtime.Scheme, eventRecorder record.EventRecorder, profile configv1beta1.SchedulerProfile) scheduler.Backend {
+	cfg, err := resolveConfiguration(profile)
 	return &schedulerBackend{
-		client:        cl,
-		scheme:        scheme,
-		name:          string(profile.Name),
-		eventRecorder: eventRecorder,
-		profile:       profile,
+		client:           cl,
+		scheme:           scheme,
+		name:             cfg.SchedulerName,
+		queueLabelKey:    cfg.QueueLabelKey,
+		nodePoolLabelKey: cfg.NodePoolLabelKey,
+		eventRecorder:    eventRecorder,
+		profile:          profile,
+		configErr:        err,
+		replicaLocks:     keymutex.NewHashed(replicaLockStripes),
 	}
 }
 
-// Name returns the pod-facing scheduler name (kai-scheduler), for lookup and logging.
+// resolveConfiguration returns the effective KAI configuration for a profile: the options in
+// profile.Config with defaults filled in. Unknown fields are rejected so that a misspelled option
+// does not silently fall back to a default. On error, the defaults are returned with the error.
+func resolveConfiguration(profile configv1beta1.SchedulerProfile) (configv1beta1.KaiSchedulerConfiguration, error) {
+	cfg := configv1beta1.KaiSchedulerConfiguration{}
+	var err error
+	if profile.Config != nil && len(profile.Config.Raw) > 0 {
+		dec := json.NewDecoder(bytes.NewReader(profile.Config.Raw))
+		dec.DisallowUnknownFields()
+		if decodeErr := dec.Decode(&cfg); decodeErr != nil {
+			cfg = configv1beta1.KaiSchedulerConfiguration{}
+			err = fmt.Errorf("invalid kai-scheduler config: %w", decodeErr)
+		} else {
+			err = validateConfiguration(cfg, field.NewPath("config")).ToAggregate()
+		}
+	}
+	if cfg.SchedulerName == "" {
+		cfg.SchedulerName = string(configv1beta1.SchedulerNameKai)
+	}
+	if cfg.QueueLabelKey == "" {
+		cfg.QueueLabelKey = labelKeyQueueName
+	}
+	if cfg.NodePoolLabelKey == "" {
+		cfg.NodePoolLabelKey = labelKeyNodePoolName
+	}
+	return cfg, err
+}
+
+// validateConfiguration validates the options set in a KaiSchedulerConfiguration.
+func validateConfiguration(cfg configv1beta1.KaiSchedulerConfiguration, fldPath *field.Path) field.ErrorList {
+	allErrs := field.ErrorList{}
+	if cfg.SchedulerName != "" {
+		for _, msg := range utilvalidation.IsDNS1123Subdomain(cfg.SchedulerName) {
+			allErrs = append(allErrs, field.Invalid(fldPath.Child("schedulerName"), cfg.SchedulerName, msg))
+		}
+	}
+	for _, opt := range []struct{ name, key string }{{"queueLabelKey", cfg.QueueLabelKey}, {"nodePoolLabelKey", cfg.NodePoolLabelKey}} {
+		if opt.key == "" {
+			continue
+		}
+		for _, msg := range utilvalidation.IsQualifiedName(opt.key) {
+			allErrs = append(allErrs, field.Invalid(fldPath.Child(opt.name), opt.key, msg))
+		}
+	}
+	return allErrs
+}
+
+// Name returns the pod-facing scheduler name ("kai-scheduler" unless overridden in the profile
+// config), for lookup and logging.
 func (b *schedulerBackend) Name() string {
 	return b.name
 }
 
-// Init registers the KAI API types into b.scheme and must be called before
-// that scheme is used to serialize or deserialize KAI objects.
+// Init rejects an invalid profile config, then registers the KAI API types into b.scheme. It must
+// be called before that scheme is used to serialize or deserialize KAI objects.
 func (b *schedulerBackend) Init(_ client.Client) error {
+	if b.configErr != nil {
+		return b.configErr
+	}
 	if err := kaitopologyv1alpha1.AddToScheme(b.scheme); err != nil {
 		return err
 	}
@@ -92,36 +170,112 @@ func (b *schedulerBackend) SyncPodGang(ctx context.Context, podGang *groveschedu
 	if podGang == nil {
 		return fmt.Errorf("podGang is nil")
 	}
-	if err := b.ensurePodGangSkipAnnotation(ctx, podGang); err != nil {
-		return fmt.Errorf("ensure KAI podgrouper skip annotation: %w", err)
+
+	pcs, err := componentutils.GetOwningPodCliqueSetForPodGang(ctx, b.client, podGang)
+	if err != nil {
+		if apierrors.IsNotFound(err) && !podGang.DeletionTimestamp.IsZero() {
+			return b.removePodGangFinalizer(ctx, podGang)
+		}
+		b.recordWarning(podGang, "KAIBackendMappingFailed", err)
+		return err
+	}
+	if !pcs.DeletionTimestamp.IsZero() {
+		return b.removePodGangFinalizer(ctx, podGang)
+	}
+	if podGang.Labels[apicommon.LabelEpoch] == "" {
+		// Pre-epoch PodGangs are migration inputs, not PodGangMap materializations. Remove any finalizer
+		// left by an interrupted migration attempt so it cannot strand legacy objects.
+		return b.removePodGangFinalizer(ctx, podGang)
 	}
 
-	newPodGroup, err := b.buildPodGroupForPodGang(ctx, podGang)
+	pcsReplicaIndex, err := podCliqueSetReplicaFromObjectMeta(podGang.ObjectMeta)
 	if err != nil {
 		b.recordWarning(podGang, "KAIBackendMappingFailed", err)
 		return err
 	}
+	lockKey := replicaPodGroupKey(pcs, pcsReplicaIndex).String()
+	b.replicaLocks.LockKey(lockKey)
+	defer func() { _ = b.replicaLocks.UnlockKey(lockKey) }()
 
-	oldPodGroup := &kaischedulingv2alpha2.PodGroup{}
-	key := client.ObjectKeyFromObject(newPodGroup)
-	if err = b.client.Get(ctx, key, oldPodGroup); err != nil {
-		if apierrors.IsNotFound(err) {
-			return b.client.Create(ctx, newPodGroup)
-		}
+	if err = b.syncPodCliqueSetReplica(ctx, pcs, pcsReplicaIndex, podGang); err != nil {
 		return err
 	}
-
-	newPodGroup = b.inheritRuntimeManagedFields(oldPodGroup, newPodGroup)
-	if podGroupsEqual(oldPodGroup, newPodGroup) {
-		return nil
+	if !podGang.DeletionTimestamp.IsZero() {
+		return b.removePodGangFinalizer(ctx, podGang)
 	}
-	updatePodGroup(oldPodGroup, newPodGroup)
-	return b.client.Update(ctx, oldPodGroup)
+	return nil
+}
+
+func (b *schedulerBackend) syncPodCliqueSetReplica(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, replica int, podGang *groveschedulerv1alpha1.PodGang) error {
+	sourceScheduler := podGang.Labels[apicommon.LabelSchedulerName]
+	if sourceScheduler != b.Name() && sourceScheduler != string(configv1beta1.SchedulerNameLPX) {
+		return fmt.Errorf("unsupported KAI replica PodGroup source scheduler %q", sourceScheduler)
+	}
+	var err error
+	if isScaleInReplica(pcs, replica) {
+		err = b.deleteScaledInReplicaPodGroup(ctx, pcs, replica, sourceScheduler)
+	} else {
+		materialized, loadErr := b.loadCurrentPodGangs(ctx, pcs, replica, podGang)
+		if loadErr != nil {
+			return loadErr
+		}
+		if len(materialized) == 0 {
+			err = b.deleteScaledInReplicaPodGroup(ctx, pcs, replica, sourceScheduler)
+		} else {
+			err = b.reconcileReplicaPodGroup(ctx, pcs, replica, materialized, sourceScheduler)
+		}
+	}
+	if err != nil {
+		b.recordWarning(podGang, "KAIBackendSyncFailed", err)
+	}
+	return err
+}
+
+// isScaleInReplica reports whether the PodCliqueSet has selected the replica index for removal. Replica
+// indices can be sparse, so the index cannot be compared against spec.replicas.
+func isScaleInReplica(pcs *grovecorev1beta1.PodCliqueSet, replica int) bool {
+	progress := pcs.Status.ScalingProgress
+	return progress != nil && slices.Contains(progress.ScaleInReplicaIndices, int32(replica))
+}
+
+func (b *schedulerBackend) loadCurrentPodGangs(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, replica int, podGang *groveschedulerv1alpha1.PodGang) ([]componentutils.MaterializedPodGang, error) {
+	pgm, err := componentutils.GetPodGangMap(ctx, b.client, client.ObjectKeyFromObject(pcs), replica)
+	if err != nil {
+		return nil, fmt.Errorf("get PodGangMap for PodCliqueSet %s/%s replica %d: %w", pcs.Namespace, pcs.Name, replica, err)
+	}
+	if int(pgm.Spec.PodCliqueSetReplicaIndex) != replica {
+		return nil, fmt.Errorf("PodGangMap %s/%s has replica index %d, expected %d", pgm.Namespace, pgm.Name, pgm.Spec.PodCliqueSetReplicaIndex, replica)
+	}
+	materialized, err := componentutils.LoadMaterializedPodGangs(ctx, b.client, pcs, pgm, podGang.Labels[apicommon.LabelSchedulerName])
+	if err != nil {
+		return nil, err
+	}
+	if podGang.DeletionTimestamp.IsZero() && !containsMaterializedPodGang(materialized, podGang) {
+		return nil, fmt.Errorf("triggering PodGang %s/%s UID %q is not a current PodGangMap materialization", podGang.Namespace, podGang.Name, podGang.UID)
+	}
+	return materialized, nil
+}
+
+func containsMaterializedPodGang(materialized []componentutils.MaterializedPodGang, podGang *groveschedulerv1alpha1.PodGang) bool {
+	for _, item := range materialized {
+		if item.PodGang.Name == podGang.Name && item.PodGang.UID == podGang.UID {
+			return true
+		}
+	}
+	return false
 }
 
 // PreparePod adds KAI scheduler-specific configuration to the Pod.
 // It sets externally-created PodGroup membership because KAI's podgrouper is skipped.
 func (b *schedulerBackend) PreparePod(pod *corev1.Pod) error {
+	pcsName := pod.Labels[apicommon.LabelPartOfKey]
+	if pcsName == "" {
+		return fmt.Errorf("KAI scheduler requires pod label %q", apicommon.LabelPartOfKey)
+	}
+	pcsReplicaIndex, err := podCliqueSetReplicaFromObjectMeta(pod.ObjectMeta)
+	if err != nil {
+		return fmt.Errorf("KAI scheduler requires valid pod label %q: %w", apicommon.LabelPodCliqueSetReplicaIndex, err)
+	}
 	podGangName := pod.Labels[apicommon.LabelPodGang]
 	if podGangName == "" {
 		return fmt.Errorf("KAI scheduler requires pod label %q", apicommon.LabelPodGang)
@@ -129,6 +283,11 @@ func (b *schedulerBackend) PreparePod(pod *corev1.Pod) error {
 	subGroupName := pod.Labels[apicommon.LabelPodClique]
 	if subGroupName == "" {
 		return fmt.Errorf("KAI scheduler requires pod label %q", apicommon.LabelPodClique)
+	}
+
+	names, err := newSubGroupNamer(pcsName, pcsReplicaIndex).forPodGang(podGangName)
+	if err != nil {
+		return fmt.Errorf("KAI scheduler requires valid pod label %q: %w", apicommon.LabelPodGang, err)
 	}
 
 	pod.Spec.SchedulerName = b.Name()
@@ -139,102 +298,46 @@ func (b *schedulerBackend) PreparePod(pod *corev1.Pod) error {
 		pod.Labels = map[string]string{}
 	}
 	pod.Annotations[annotationKeySkipPGR] = annotationValSkipPGR
-	pod.Annotations[annotationPodGroup] = podGangName
-	pod.Labels[labelSubGroup] = subGroupName
+	pod.Annotations[annotationPodGroup] = replicaPodGroupName(pcsName, pcsReplicaIndex)
+	pod.Labels[labelSubGroup] = names.podGroupLeaf(subGroupName)
 	return nil
 }
 
 // ValidatePodCliqueSet runs KAI-specific validations on the PodCliqueSet.
-func (b *schedulerBackend) ValidatePodCliqueSet(_ context.Context, pcs *grovecorev1alpha1.PodCliqueSet) error {
-	_, err := resolveQueueNameForPodCliqueSet(pcs)
+func (b *schedulerBackend) ValidatePodCliqueSet(_ context.Context, pcs *grovecorev1beta1.PodCliqueSet, _ ...scheduler.ValidateOption) error {
+	if _, err := resolveQueueNameForPodCliqueSet(pcs, b.queueLabelKey); err != nil {
+		return err
+	}
+	_, err := resolvePreemptibilityForPodCliqueSet(pcs)
 	return err
 }
 
-// buildPodGroupForPodGang translates a Grove PodGang into a KAI PodGroup object.
-func (b *schedulerBackend) buildPodGroupForPodGang(ctx context.Context, podGang *groveschedulerv1alpha1.PodGang) (*kaischedulingv2alpha2.PodGroup, error) {
-	topologyName := getTopologyName(podGang)
-	topologyConstraint, err := toKAITopologyConstraint(podGang.Spec.TopologyConstraint, topologyName)
-	if err != nil {
-		return nil, err
+func (b *schedulerBackend) ensurePodGangMetadata(ctx context.Context, podGang *groveschedulerv1alpha1.PodGang) error {
+	if podGang.Annotations[annotationKeySkipPGR] == annotationValSkipPGR && controllerutil.ContainsFinalizer(podGang, podGangFinalizer) {
+		return nil
 	}
-	queueName, err := b.resolveQueueName(ctx, podGang)
-	if err != nil {
-		return nil, err
+	// Patch metadata separately: LPX may pass a projected spec that must not be refreshed.
+	updated := &groveschedulerv1alpha1.PodGang{ObjectMeta: *podGang.ObjectMeta.DeepCopy()}
+	before := updated.DeepCopy()
+	if updated.Annotations == nil {
+		updated.Annotations = map[string]string{}
 	}
-
-	parentBySubGroupName := map[string]string{}
-	subGroups := make([]kaischedulingv2alpha2.SubGroup, 0, len(podGang.Spec.TopologyConstraintGroupConfigs)+len(podGang.Spec.PodGroups))
-
-	for _, groupConfig := range podGang.Spec.TopologyConstraintGroupConfigs {
-		if len(groupConfig.PodGroupNames) == 0 {
-			continue
-		}
-		groupTopologyConstraint, groupErr := toKAITopologyConstraint(groupConfig.TopologyConstraint, topologyName)
-		if groupErr != nil {
-			return nil, groupErr
-		}
-		subGroups = append(subGroups, kaischedulingv2alpha2.SubGroup{
-			Name:               groupConfig.Name,
-			MinSubGroup:        ptr.To(int32(len(groupConfig.PodGroupNames))),
-			TopologyConstraint: groupTopologyConstraint,
-		})
-		for _, podGroupName := range groupConfig.PodGroupNames {
-			parentBySubGroupName[podGroupName] = groupConfig.Name
-		}
+	updated.Annotations[annotationKeySkipPGR] = annotationValSkipPGR
+	controllerutil.AddFinalizer(updated, podGangFinalizer)
+	if err := b.client.Patch(ctx, updated, client.MergeFrom(before)); err != nil {
+		return err
 	}
-
-	var minMember int32
-	for _, podGroup := range podGang.Spec.PodGroups {
-		subGroupTopologyConstraint, groupErr := toKAITopologyConstraint(podGroup.TopologyConstraint, topologyName)
-		if groupErr != nil {
-			return nil, groupErr
-		}
-		subGroup := kaischedulingv2alpha2.SubGroup{
-			Name:               podGroup.Name,
-			MinMember:          ptr.To(podGroup.MinReplicas),
-			TopologyConstraint: subGroupTopologyConstraint,
-		}
-		// Group configs cover a strict subset of PodGroups. Unmatched PodGroups
-		// intentionally remain root-level KAI SubGroups.
-		if parentName, found := parentBySubGroupName[podGroup.Name]; found {
-			subGroup.Parent = ptr.To(parentName)
-		}
-		subGroups = append(subGroups, subGroup)
-		minMember += podGroup.MinReplicas
-	}
-
-	result := &kaischedulingv2alpha2.PodGroup{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        podGang.Name,
-			Namespace:   podGang.Namespace,
-			Labels:      maps.Clone(podGang.Labels),
-			Annotations: maps.Clone(podGang.Annotations),
-		},
-		Spec: kaischedulingv2alpha2.PodGroupSpec{
-			MinMember:         ptr.To(minMember),
-			Queue:             queueName,
-			PriorityClassName: podGang.Spec.PriorityClassName,
-			SubGroups:         subGroups,
-		},
-	}
-	if topologyConstraint != nil {
-		result.Spec.TopologyConstraint = *topologyConstraint
-	}
-	if err := controllerutil.SetControllerReference(podGang, result, b.scheme); err != nil {
-		return nil, err
-	}
-	return result, nil
+	podGang.Annotations = updated.Annotations
+	podGang.Finalizers = updated.Finalizers
+	return nil
 }
 
-func (b *schedulerBackend) ensurePodGangSkipAnnotation(ctx context.Context, podGang *groveschedulerv1alpha1.PodGang) error {
-	if podGang.Annotations != nil && podGang.Annotations[annotationKeySkipPGR] == annotationValSkipPGR {
+func (b *schedulerBackend) removePodGangFinalizer(ctx context.Context, podGang *groveschedulerv1alpha1.PodGang) error {
+	if !controllerutil.ContainsFinalizer(podGang, podGangFinalizer) {
 		return nil
 	}
 	before := podGang.DeepCopy()
-	if podGang.Annotations == nil {
-		podGang.Annotations = map[string]string{}
-	}
-	podGang.Annotations[annotationKeySkipPGR] = annotationValSkipPGR
+	controllerutil.RemoveFinalizer(podGang, podGangFinalizer)
 	return b.client.Patch(ctx, podGang, client.MergeFrom(before))
 }
 
@@ -254,6 +357,30 @@ func getTopologyName(podGang *groveschedulerv1alpha1.PodGang) string {
 	}
 	// Backward compatibility with KAI annotation key.
 	return podGang.Annotations["kai.scheduler/topology"]
+}
+
+// resolveTopologyName resolves the KAI-facing topology resource name for a ClusterTopologyBinding.
+// bindingName is the ClusterTopologyBinding's own resource name, as recorded on the PodGang's
+// topology-name annotation. When the binding declares an externally-managed SchedulerTopologyBinding
+// for this backend, that binding's TopologyReference is returned instead, since the externally-managed
+// KAI Topology resource may be named differently from the ClusterTopologyBinding itself. Otherwise
+// bindingName is returned unchanged. The admission webhook requires the referenced ClusterTopologyBinding
+// to exist, but it could have been deleted since admission; treat that as an error rather than silently
+// scheduling against an unresolved (and possibly wrong) topology name.
+func (b *schedulerBackend) resolveTopologyName(ctx context.Context, bindingName string) (string, error) {
+	if bindingName == "" {
+		return "", nil
+	}
+	ct := &grovecorev1beta1.ClusterTopologyBinding{}
+	if err := b.client.Get(ctx, client.ObjectKey{Name: bindingName}, ct); err != nil {
+		return "", fmt.Errorf("get ClusterTopologyBinding %s: %w", bindingName, err)
+	}
+	for _, ref := range ct.Spec.SchedulerTopologyBindings {
+		if ref.SchedulerName == b.name && ref.TopologyReference != "" {
+			return ref.TopologyReference, nil
+		}
+	}
+	return bindingName, nil
 }
 
 // toKAITopologyConstraint converts Grove topology constraint to KAI topology constraint.
@@ -276,34 +403,16 @@ func toKAITopologyConstraint(topologyConstraint *groveschedulerv1alpha1.Topology
 	return result, nil
 }
 
-// resolveQueueName returns the KAI queue configured by the PodGang's owning PodCliqueSet.
-func (b *schedulerBackend) resolveQueueName(ctx context.Context, podGang *groveschedulerv1alpha1.PodGang) (string, error) {
-	owner := metav1.GetControllerOf(podGang)
-	if owner == nil {
-		return "", fmt.Errorf("podgang %s/%s has no controlling PodCliqueSet", podGang.Namespace, podGang.Name)
-	}
-	if owner.APIVersion != grovecorev1alpha1.SchemeGroupVersion.String() || owner.Kind != "PodCliqueSet" {
-		return "", fmt.Errorf("podgang %s/%s is controlled by %s %q, expected PodCliqueSet", podGang.Namespace, podGang.Name, owner.APIVersion, owner.Kind)
-	}
-
-	pcs := &grovecorev1alpha1.PodCliqueSet{}
-	if err := b.client.Get(ctx, client.ObjectKey{Namespace: podGang.Namespace, Name: owner.Name}, pcs); err != nil {
-		return "", fmt.Errorf("get controlling PodCliqueSet %s/%s: %w", podGang.Namespace, owner.Name, err)
-	}
-
-	return resolveQueueNameForPodCliqueSet(pcs)
-}
-
 // resolveQueueNameForPodCliqueSet returns the KAI queue configured by a PodCliqueSet.
 // A queue set on the PodCliqueSet establishes the queue for the scheduling unit, so
 // every explicitly configured PodClique template queue must resolve to the same value.
-func resolveQueueNameForPodCliqueSet(pcs *grovecorev1alpha1.PodCliqueSet) (string, error) {
-	if queueName := resolveQueueNameFromMetadata(pcs.Labels, pcs.Annotations); queueName != "" {
+func resolveQueueNameForPodCliqueSet(pcs *grovecorev1beta1.PodCliqueSet, queueLabelKey string) (string, error) {
+	if queueName := resolveQueueNameFromMetadata(pcs.Labels, pcs.Annotations, queueLabelKey); queueName != "" {
 		for _, clique := range pcs.Spec.Template.Cliques {
 			if clique == nil {
 				continue
 			}
-			if templateQueueName := resolveQueueNameFromMetadata(clique.Labels, clique.Annotations); templateQueueName != "" && templateQueueName != queueName {
+			if templateQueueName := resolveQueueNameFromMetadata(clique.Labels, clique.Annotations, queueLabelKey); templateQueueName != "" && templateQueueName != queueName {
 				return "", fmt.Errorf("KAI queue on PodCliqueSet %s/%s is %q but PodClique template %q resolves to %q", pcs.Namespace, pcs.Name, queueName, clique.Name, templateQueueName)
 			}
 		}
@@ -315,7 +424,7 @@ func resolveQueueNameForPodCliqueSet(pcs *grovecorev1alpha1.PodCliqueSet) (strin
 		if clique == nil {
 			continue
 		}
-		if queueName := resolveQueueNameFromMetadata(clique.Labels, clique.Annotations); queueName != "" {
+		if queueName := resolveQueueNameFromMetadata(clique.Labels, clique.Annotations, queueLabelKey); queueName != "" {
 			queueNames[queueName] = struct{}{}
 		}
 	}
@@ -337,13 +446,24 @@ func resolveQueueNameForPodCliqueSet(pcs *grovecorev1alpha1.PodCliqueSet) (strin
 	return "", fmt.Errorf("conflicting KAI queues on PodCliqueSet %s/%s PodClique templates: %v", pcs.Namespace, pcs.Name, queueNamesList)
 }
 
+// resolvePreemptibilityForPodCliqueSet returns the KAI preemptibility set by the PodCliqueSet's
+// label, or "" when none is set, which leaves KAI to derive it from the priority class. Like KAI's
+// podgrouper, it reads labels only.
+func resolvePreemptibilityForPodCliqueSet(pcs *grovecorev1beta1.PodCliqueSet) (kaischedulingv2alpha2.Preemptibility, error) {
+	preemptibility, err := kaischedulingv2alpha2.ParsePreemptibility(pcs.Labels[labelKeyPreemptibility])
+	if err != nil {
+		return "", fmt.Errorf("KAI preemptibility on PodCliqueSet %s/%s: %w", pcs.Namespace, pcs.Name, err)
+	}
+	return preemptibility, nil
+}
+
 // resolveQueueNameFromMetadata returns queue from labels first, then falls back to annotations.
-func resolveQueueNameFromMetadata(labels, annotations map[string]string) string {
-	if labels != nil && labels[labelKeyQueueName] != "" {
-		return labels[labelKeyQueueName]
+func resolveQueueNameFromMetadata(labels, annotations map[string]string, queueLabelKey string) string {
+	if labels != nil && labels[queueLabelKey] != "" {
+		return labels[queueLabelKey]
 	}
 	if annotations != nil {
-		return annotations[labelKeyQueueName]
+		return annotations[queueLabelKey]
 	}
 	return ""
 }
@@ -359,11 +479,11 @@ func (b *schedulerBackend) inheritRuntimeManagedFields(oldPodGroup, newPodGroup 
 	if newPodGroupCopy.Labels == nil {
 		newPodGroupCopy.Labels = map[string]string{}
 	}
-	if nodePoolName := oldPodGroup.Labels[labelKeyNodePoolName]; nodePoolName != "" {
-		newPodGroupCopy.Labels[labelKeyNodePoolName] = nodePoolName
+	if nodePoolName := oldPodGroup.Labels[b.nodePoolLabelKey]; nodePoolName != "" {
+		newPodGroupCopy.Labels[b.nodePoolLabelKey] = nodePoolName
 	}
-	if queueName := oldPodGroup.Labels[labelKeyQueueName]; queueName != "" {
-		newPodGroupCopy.Labels[labelKeyQueueName] = queueName
+	if queueName := oldPodGroup.Labels[b.queueLabelKey]; queueName != "" {
+		newPodGroupCopy.Labels[b.queueLabelKey] = queueName
 	}
 	return newPodGroupCopy
 }
