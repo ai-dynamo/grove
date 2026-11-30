@@ -403,6 +403,13 @@ workload leader. Selecting only some cliques may leave gaps in the IDs; Grove
 preserves their index-label values. IDs must be unique and fit Snapshot's name
 limits.
 
+A member ID must name the same workload role at capture and at restore.
+Snapshot checks IDs and ranks, not roles. Grove records `cliqueNames` in order
+and each clique's size, including excluded cliques, in the compatibility data
+on its captures. Excluded cliques shift the index offsets. Grove compares this
+data before any reuse. A mismatch triggers a new capture in automatic mode, or
+a refusal with a status reason when the user supplies `snapshotRef`.
+
 #### Existing group snapshots
 
 By default, Grove expects the same member IDs when using an existing snapshot.
@@ -435,9 +442,10 @@ ID per Pod, that IDs are unique across cliques, and that every captured member
 is mapped exactly once. It never guesses the mapping from the snapshot's list
 order.
 
-Reuse also requires a matching workload configuration, such as images, container
-settings, and member counts. Checks compare the mapped members. Which settings
-to compare remains open below.
+For captures without Grove's compatibility data, the caller supplies the role
+mapping, using `memberIDs` if needed. Grove checks only that the IDs exist and
+the counts match. This covers captures made by hand, by another integration,
+or imported. Other compatibility inputs remain open below.
 
 ### Monitoring
 
@@ -478,12 +486,12 @@ that same decision.
 
 #### Checking whether a snapshot still matches
 
-Which workload changes require a new snapshot? Proposed: reuse Dynamo's versioned
-configuration hash, sharing generic code where possible. The hash is a
-fingerprint of the settings used for capture. It must include the mapping from
-members to clique and Pod positions: clique order and sizes, including excluded
-cliques, affect the native indices. The remaining inputs and storage of this hash
-are still open.
+The ordered clique names and their sizes, including excluded cliques, are part
+of the compatibility check described in [Member mapping and reuse](#member-mapping-and-reuse).
+Which other workload settings require a new snapshot? Proposed: reuse Dynamo's
+versioned configuration hash, sharing generic code where possible. The hash is
+a fingerprint of the settings used for capture. Its remaining inputs and where
+it is stored remain open.
 
 ### Test Plan
 
