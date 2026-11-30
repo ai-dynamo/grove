@@ -192,21 +192,22 @@ func computeMVUTemplate(pcs *grovecorev1beta1.PodCliqueSet) *mvuTemplate {
 //     the same way as a missing PodGangMap so the replica recovers instead of staying empty.
 //  3. A PodGangMap with entries. reconcileEntries re-authors them, advancing an under-update replica
 //     to the current generation hash first.
-func (r _resource) runSyncFlow(ctx context.Context, syncSnap *syncSnapshot) error {
+func (r _resource) runSyncFlow(ctx context.Context, syncSnap *syncSnapshot) (pcssync.Result, error) {
+	var result pcssync.Result
 	for _, pcsReplicaIndex := range syncSnap.expectedPCSReplicaIndices {
 		pgm := syncSnap.existingPGMsByPCSReplicaIndex[pcsReplicaIndex]
 
 		var (
-			entries []grovecorev1beta1.PodGangEntry
-			err     error
+			plan coherentUpdatePlan
+			err  error
 		)
 		// A coherent update advances an existing PodGangMap one sub-step per reconcile, and only for the
 		// replica the orchestrator has selected. Every other replica, and any replica whose PodGangMap is
 		// missing or empty, is authored through reconcileEntries so it stays frozen or bootstraps.
 		if componentutils.IsPCSReplicaUnderCoherentUpdate(syncSnap.pcs, pcsReplicaIndex) && pgm != nil && len(pgm.Spec.Entries) > 0 {
-			entries, err = r.buildCoherentUpdateEntries(ctx, syncSnap, pcsReplicaIndex, pgm)
+			plan, err = r.planCoherentUpdate(ctx, syncSnap, pcsReplicaIndex, pgm)
 		} else {
-			entries, err = reconcileEntries(r.clk,
+			plan.entries, err = reconcileEntries(r.clk,
 				syncSnap.pcs, pcsReplicaIndex,
 				pgm,
 				syncSnap.existingPodGangsByPCSReplicaIndex[pcsReplicaIndex],
@@ -214,15 +215,19 @@ func (r _resource) runSyncFlow(ctx context.Context, syncSnap *syncSnapshot) erro
 				syncSnap.existingPCSGsByPCSReplicaIndex[pcsReplicaIndex])
 		}
 		if err != nil {
-			return err
+			return pcssync.Result{}, err
 		}
 
 		pgmName := apicommon.GeneratePodGangMapName(apicommon.ResourceNameReplica{Name: syncSnap.pcs.Name, Replica: pcsReplicaIndex})
-		if err = r.createOrPatchPodGangMap(ctx, syncSnap.pcs, pgmName, pcsReplicaIndex, entries); err != nil {
-			return err
+		if err = r.createOrPatchPodGangMap(ctx, syncSnap.pcs, pgmName, pcsReplicaIndex, plan.entries, plan.batchAnnotation); err != nil {
+			return pcssync.Result{}, err
+		}
+		if plan.stabilizationWait > 0 {
+			result.StabilizationWait = plan.stabilizationWait
+			result.StabilizationMessage = plan.stabilizationMessage
 		}
 	}
-	return r.deleteOrphanedPodGangMaps(ctx, syncSnap)
+	return result, r.deleteOrphanedPodGangMaps(ctx, syncSnap)
 }
 
 // createOrPatchPodGangMap creates or patches the named PodGangMap with the given entries.
@@ -230,9 +235,17 @@ func (r _resource) createOrPatchPodGangMap(ctx context.Context,
 	pcs *grovecorev1beta1.PodCliqueSet,
 	pgmName string,
 	pcsReplicaIndex int,
-	entries []grovecorev1beta1.PodGangEntry) error {
+	entries []grovecorev1beta1.PodGangEntry, batchAnnotation string) error {
 	pgm := emptyPodGangMap(client.ObjectKey{Namespace: pcs.Namespace, Name: pgmName})
 	if _, err := k8sutils.CreateOrPatchSpec(ctx, r.client, pgm, func() error {
+		if batchAnnotation == "" {
+			delete(pgm.Annotations, componentutils.CoherentReplacementBatchAnnotation)
+		} else {
+			if pgm.Annotations == nil {
+				pgm.Annotations = make(map[string]string)
+			}
+			pgm.Annotations[componentutils.CoherentReplacementBatchAnnotation] = batchAnnotation
+		}
 		return r.buildResource(pgm, pcs, pcsReplicaIndex, entries)
 	}); err != nil {
 		return groveerr.WrapError(err, errCodeCreateOrPatchPodGangMap, component.OperationSync,

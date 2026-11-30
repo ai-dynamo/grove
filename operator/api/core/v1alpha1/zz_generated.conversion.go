@@ -1321,6 +1321,7 @@ func Convert_v1beta1_PodCliqueSetUpdateProgress_To_v1alpha1_PodCliqueSetUpdatePr
 
 func autoConvert_v1alpha1_PodCliqueSetUpdateStrategy_To_v1beta1_PodCliqueSetUpdateStrategy(in *PodCliqueSetUpdateStrategy, out *v1beta1.PodCliqueSetUpdateStrategy, s conversion.Scope) error {
 	out.Type = v1beta1.UpdateStrategyType(in.Type)
+	out.MinReadySeconds = in.MinReadySeconds
 	return nil
 }
 
@@ -1331,6 +1332,7 @@ func Convert_v1alpha1_PodCliqueSetUpdateStrategy_To_v1beta1_PodCliqueSetUpdateSt
 
 func autoConvert_v1beta1_PodCliqueSetUpdateStrategy_To_v1alpha1_PodCliqueSetUpdateStrategy(in *v1beta1.PodCliqueSetUpdateStrategy, out *PodCliqueSetUpdateStrategy, s conversion.Scope) error {
 	out.Type = UpdateStrategyType(in.Type)
+	out.MinReadySeconds = in.MinReadySeconds
 	return nil
 }
 

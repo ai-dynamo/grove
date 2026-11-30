@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	apiconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
@@ -190,8 +191,21 @@ func (r *Reconciler) syncPodCliqueSetResources(ctx context.Context, logger logr.
 			return *result
 		}
 	}
+	var requeueAfter time.Duration
+	var requeueReason string
 	if len(continueReconcileAndRequeueKinds) > 0 {
-		return ctrlcommon.ReconcileAfter(constants.ComponentSyncRetryInterval, fmt.Sprintf("requeueing sync due to components(s) %v after %s", continueReconcileAndRequeueKinds, constants.ComponentSyncRetryInterval))
+		requeueAfter = constants.ComponentSyncRetryInterval
+		requeueReason = fmt.Sprintf("requeueing sync due to components(s) %v after %s", continueReconcileAndRequeueKinds, requeueAfter)
+	}
+	if stabilization := syncResults[component.KindPodGangMap]; stabilization.StabilizationWait > 0 {
+		r.eventRecorder.Event(pcs, corev1.EventTypeNormal, componentutils.ReasonRolloutStabilizing, stabilization.StabilizationMessage)
+		if requeueAfter == 0 || stabilization.StabilizationWait < requeueAfter {
+			requeueAfter = stabilization.StabilizationWait
+			requeueReason = stabilization.StabilizationMessage
+		}
+	}
+	if requeueAfter > 0 {
+		return ctrlcommon.ReconcileAfter(requeueAfter, requeueReason)
 	}
 
 	scalingProgressChanged, err := r.removeCompletedScaleInPCSReplicaIndices(ctx, logger, pcs, syncResults)

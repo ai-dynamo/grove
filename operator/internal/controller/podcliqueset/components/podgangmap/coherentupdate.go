@@ -16,7 +16,9 @@ package podgangmap
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"time"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	"github.com/ai-dynamo/grove/operator/api/common/constants"
@@ -30,16 +32,23 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// buildCoherentUpdateEntries advances the PodGangMap of one PCS replica by at most one coherent update
+type coherentUpdatePlan struct {
+	entries              []grovecorev1beta1.PodGangEntry
+	batchAnnotation      string
+	stabilizationWait    time.Duration
+	stabilizationMessage string
+}
+
+// planCoherentUpdate advances the PodGangMap of one PCS replica by at most one coherent update
 // sub-step. It reconstructs the plan position from the committed current-hash entries and, when a sub-step
-// remains and the sub-step gate holds, emits the next one. It returns the entry set that should exist after
-// this reconcile, which is the current set unchanged when nothing remains to emit or the gate holds. It
+// remains and the sub-step gate holds, emits the next one. The plan contains the desired entries, the committed
+// batch to persist alongside them, and any wait for that batch. This method
 // does not report update completion, which the orchestrator determines from live child status.
-func (r _resource) buildCoherentUpdateEntries(ctx context.Context, syncSnap *syncSnapshot, pcsReplicaIndex int, pgm *grovecorev1beta1.PodGangMap) ([]grovecorev1beta1.PodGangEntry, error) {
+func (r _resource) planCoherentUpdate(ctx context.Context, syncSnap *syncSnapshot, pcsReplicaIndex int, pgm *grovecorev1beta1.PodGangMap) (coherentUpdatePlan, error) {
 	standalonePCLQByComponent := syncSnap.inScopeStandalonePCLQsByComponent(pcsReplicaIndex)
 	pcsgByComponent, err := syncSnap.inScopePCSGsByComponent(pcsReplicaIndex)
 	if err != nil {
-		return nil, err
+		return coherentUpdatePlan{}, err
 	}
 
 	desiredReplicas := syncSnap.computeDesiredReplicas(standalonePCLQByComponent, pcsgByComponent)
@@ -51,53 +60,79 @@ func (r _resource) buildCoherentUpdateEntries(ctx context.Context, syncSnap *syn
 	// new-not-ready counts feed the count-anchored MaxUnavailable budget.
 	pclqPodCounts, err := r.gatherStandalonePodCounts(ctx, syncSnap.pcs, pcsReplicaIndex, pgm.Spec.Entries, standalonePCLQByComponent)
 	if err != nil {
-		return nil, err
+		return coherentUpdatePlan{}, err
 	}
 	// pcsgReplicaInfos is derived from the member PodCliques of each in-scope PodCliqueScalingGroup under
 	// update. Its per-index health and roll state feed the count-anchored MaxUnavailable budget and the
 	// health-ordered drain selection.
 	pcsgReplicaInfos, err := r.gatherPCSGReplicaInfos(ctx, syncSnap.pcs, pgm.Spec.Entries, pcsgByComponent)
 	if err != nil {
-		return nil, err
+		return coherentUpdatePlan{}, err
 	}
 	planner := newSubStepPlanner(syncSnap, pcsReplicaIndex, pgm.Spec.Entries, r.clk, desiredReplicas, standalonePCLQByComponent, pcsgReplicaInfos, pclqPodCounts)
 
+	window := componentutils.RolloutMinReadyDuration(syncSnap.pcs)
+	var pendingBatch string
+	if window > 0 {
+		pendingBatch = pgm.Annotations[componentutils.CoherentReplacementBatchAnnotation]
+	}
+	if pendingBatch != "" {
+		wait, reason, err := r.waitForReplacementBatch(ctx, pgm, planner, window)
+		if err != nil {
+			return coherentUpdatePlan{}, err
+		}
+		if wait > 0 {
+			return coherentUpdatePlan{
+				entries: clonePodGangEntries(pgm.Spec.Entries), batchAnnotation: pendingBatch,
+				stabilizationWait: wait, stabilizationMessage: reason,
+			}, nil
+		}
+	}
+
 	planPos, err := planner.ascertainPlanPosition()
 	if err != nil {
-		return nil, err
+		return coherentUpdatePlan{}, err
 	}
 	syncSnap.logger.V(1).Info("Computed coherent step plan and position", "pcsReplicaIndex", pcsReplicaIndex, "plan", planner.plan.String(), "position", planPos.String())
 
 	headroom := planner.headroomByComponent()
 	ss, err := planner.next(planPos, headroom)
 	if err != nil {
-		return nil, err
+		return coherentUpdatePlan{}, err
 	}
 	// A nil sub-step means every in-scope component is committed to the current hash, so nothing remains to
 	// emit. Reconverge any entry drained of its in-scope content to the current generation before returning.
 	if ss == nil {
 		syncSnap.logger.V(1).Info("No coherent update sub-step to emit, in-scope components committed to the current generation", "pcsReplicaIndex", pcsReplicaIndex)
-		return planner.heldEntries(), nil
+		return coherentUpdatePlan{entries: planner.heldEntries()}, nil
 	}
 
 	// Hold the advance when the gate is not met, so the current sub-step keeps converging before the next
 	// one takes more Pods down.
 	canEmit, holdReason, err := r.canEmitNextSubStep(ctx, planner, planPos, ss)
 	if err != nil {
-		return nil, err
+		return coherentUpdatePlan{}, err
 	}
 	if !canEmit {
 		syncSnap.logger.Info("Holding coherent update sub-step", "pcsReplicaIndex", pcsReplicaIndex, "reason", holdReason)
-		return planner.heldEntries(), nil
+		return coherentUpdatePlan{entries: planner.heldEntries(), batchAnnotation: pendingBatch}, nil
 	}
 	syncSnap.logger.V(1).Info("Emitting coherent update sub-step", "pcsReplicaIndex", pcsReplicaIndex, "subStep", ss.String())
 	applied, err := planner.applySubStep(*ss)
 	if err != nil {
-		return nil, err
+		return coherentUpdatePlan{}, err
 	}
 	applied = advanceFullyDrainedEntries(applied, *syncSnap.pcs.Status.CurrentGenerationHash, planner.mvu)
+	plan := coherentUpdatePlan{entries: applied}
+	if window > 0 {
+		batch, err := json.Marshal(batchForSubStep(planner, ss, applied))
+		if err != nil {
+			return coherentUpdatePlan{}, fmt.Errorf("encode coherent replacement batch: %w", err)
+		}
+		plan.batchAnnotation = string(batch)
+	}
 	syncSnap.logger.V(1).Info("Applied coherent update sub-step", "pcsReplicaIndex", pcsReplicaIndex, "entries", formatPodGangEntries(applied))
-	return applied, nil
+	return plan, nil
 }
 
 // heldEntries returns the current entries for a reconcile that emits no sub-step, advancing any fully
@@ -491,7 +526,9 @@ type pcsgReplicaInfo struct {
 	// atCurrentHash is true when a current-hash entry commits this replica index, meaning the plan has
 	// moved it to the current generation. It does not imply the replica's Pods have rolled or are Ready, a
 	// committed-but-not-Ready index is exactly what the newNotReady budget term counts.
-	atCurrentHash bool
+	atCurrentHash   bool
+	members         []grovecorev1beta1.PodClique
+	expectedMembers int
 }
 
 // gatherPCSGReplicaInfos returns the pcsgReplicaInfo for each present replica index of every in-scope
@@ -503,6 +540,7 @@ type pcsgReplicaInfo struct {
 // MinAvailable replicas. atCurrentHash is set when a current-hash entry commits the index.
 func (r _resource) gatherPCSGReplicaInfos(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, entries []grovecorev1beta1.PodGangEntry, pcsgByComponent map[string]grovecorev1beta1.PodCliqueScalingGroup) (map[string][]pcsgReplicaInfo, error) {
 	currentHash := *pcs.Status.CurrentGenerationHash
+	trackReadiness := componentutils.RolloutMinReadyDuration(pcs) > 0
 	infosByComponent := make(map[string][]pcsgReplicaInfo, len(pcsgByComponent))
 	for componentName, pcsg := range pcsgByComponent {
 		pcsgObjKey := client.ObjectKey{Namespace: pcs.Namespace, Name: pcsg.Name}
@@ -521,11 +559,16 @@ func (r _resource) gatherPCSGReplicaInfos(ctx context.Context, pcs *grovecorev1b
 		infos := make([]pcsgReplicaInfo, 0, pcsg.Spec.Replicas)
 		for replicaIndex := 0; replicaIndex < int(pcsg.Spec.Replicas); replicaIndex++ {
 			members := membersByReplicaIndex[replicaIndex]
-			infos = append(infos, pcsgReplicaInfo{
+			info := pcsgReplicaInfo{
 				index:         replicaIndex,
 				state:         componentutils.ComputePCSGReplicaState(members, len(pcsg.Spec.CliqueNames)),
 				atCurrentHash: committedIndices.Has(replicaIndex),
-			})
+			}
+			if trackReadiness {
+				info.members = members
+				info.expectedMembers = len(pcsg.Spec.CliqueNames)
+			}
+			infos = append(infos, info)
 		}
 		infosByComponent[componentName] = infos
 	}

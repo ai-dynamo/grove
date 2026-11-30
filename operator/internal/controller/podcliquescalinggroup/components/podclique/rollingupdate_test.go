@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
@@ -31,6 +32,7 @@ import (
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
@@ -130,7 +132,7 @@ func TestComputePendingUpdateWork(t *testing.T) {
 		t.Run(tt.description, func(t *testing.T) {
 			sc := buildRollingUpdateSnapshot(tt.replicas, 1, 1, tt.reps)
 			r := _resource{expectationsStore: expect.NewExpectationsStore()}
-			uw, err := r.computePendingUpdateWork(sc)
+			uw, err := r.computePendingUpdateWork(t.Context(), sc)
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantOldInfos, uw.oldReplicaDisruptionInfos, "oldReplicaDisruptionInfos")
 			assert.Equal(t, tt.wantExisting, uw.existingReplicas, "existingReplicas")
@@ -138,6 +140,55 @@ func TestComputePendingUpdateWork(t *testing.T) {
 			assert.Equal(t, tt.wantNumUpdatedReady, uw.numUpdatedReadyReplicas, "numUpdatedReadyReplicas")
 		})
 	}
+}
+
+func TestStabilizingReplacementReplicaDoesNotReplenishDisruptionBudget(t *testing.T) {
+	sc := buildRollingUpdateSnapshot(2, 1, 1, []testReplica{updatedReadyReplica(0), oldReadyReplica(1)})
+	sc.pcs.Spec.UpdateStrategy.MinReadySeconds = 60
+	sc.pcsg.Spec.CliqueNames = []string{"c", "d"}
+	for i := range 2 {
+		member := sc.existingPCLQs[i].DeepCopy()
+		member.Name = fmt.Sprintf("%s-%d-d", testRollingUpdatePCSGName, i)
+		member.UID = types.UID(member.Name)
+		sc.existingPCLQs = append(sc.existingPCLQs, *member)
+		sc.expectedPCLQPodTemplateHashMap[member.Name] = testRollingUpdateNewHash
+		sc.expectedPCLQFQNsPerPCSGReplica[i] = append(sc.expectedPCLQFQNsPerPCSGReplica[i], member.Name)
+	}
+	member := &sc.existingPCLQs[0]
+	member.Spec.Replicas = 2
+	readyPod := func(member *grovecorev1beta1.PodClique, since metav1.Time) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: member.Name + "-0", Namespace: member.Namespace,
+				Labels:          map[string]string{apicommon.LabelPodTemplateHash: testRollingUpdateNewHash},
+				OwnerReferences: []metav1.OwnerReference{{UID: member.UID, Controller: ptr.To(true)}},
+			},
+			Status: corev1.PodStatus{Conditions: []corev1.PodCondition{
+				{Type: corev1.PodReady, Status: corev1.ConditionTrue, LastTransitionTime: since},
+			}},
+		}
+	}
+	stableTime := metav1.NewTime(time.Now().Add(-2 * time.Minute))
+	pod := readyPod(member, metav1.Now())
+	stablePod := readyPod(&sc.existingPCLQs[2], stableTime)
+	clientForPod := func() client.Client {
+		return testutils.NewTestClientBuilder().WithPodControllerUIDIndex().WithObjects(pod, stablePod).Build()
+	}
+	r := _resource{client: clientForPod(), expectationsStore: expect.NewExpectationsStore()}
+	work, err := r.computePendingUpdateWork(t.Context(), sc)
+	require.NoError(t, err)
+	assert.Positive(t, work.stabilizationWait)
+	_, err = selectReplicasToUpdate(sc, work)
+	assert.True(t, groveerr.IsContinueReconcileAndRequeue(err))
+
+	// One Ready Pod satisfies this member's MinAvailable even though it wants two.
+	pod.Status.Conditions[0].LastTransitionTime = stableTime
+	r.client = clientForPod()
+	work, err = r.computePendingUpdateWork(t.Context(), sc)
+	require.NoError(t, err)
+	indices, err := selectReplicasToUpdate(sc, work)
+	require.NoError(t, err)
+	assert.Equal(t, []int{1}, indices)
 }
 
 func TestComputePendingUpdateWorkSkipsReplicaWithDeleteExpectation(t *testing.T) {
@@ -153,7 +204,7 @@ func TestComputePendingUpdateWorkSkipsReplicaWithDeleteExpectation(t *testing.T)
 	require.NoError(t, store.ExpectDeletions(logr.Discard(), sc.expectationsStoreKey, replica0UIDs...))
 	r := _resource{expectationsStore: store}
 
-	uw, err := r.computePendingUpdateWork(sc)
+	uw, err := r.computePendingUpdateWork(t.Context(), sc)
 	require.NoError(t, err)
 	assert.Equal(t, []componentutils.PCSGReplicaDisruptionInfo{{Index: 1, State: componentutils.PCSGReplicaStateReady}, {Index: 2, State: componentutils.PCSGReplicaStateReady}}, uw.oldReplicaDisruptionInfos, "replica 0 with a pending delete expectation must not be a disruption candidate")
 	assert.Equal(t, 2, uw.existingReplicas, "replica 0 with a pending delete expectation must not be counted as an existing replica")
