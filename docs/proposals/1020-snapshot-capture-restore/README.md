@@ -503,10 +503,16 @@ Extend the PodClique and PCSG controller tests and add end-to-end coverage for:
 - Container selection, helpers, and member mapping into new Pod identities.
 - Native index labels and explicit member mappings, including excluded cliques,
   separate PCSG replicas, and missing, extra, duplicate, or incorrectly sized IDs.
-- Snapshot creating a restore attempt from prepared Pods, with no request from
-  Grove; a replacement before the attempt joins, a loss during it fails it, and
-  a loss after it succeeds leaves it successful.
+- Snapshot creating an attempt from the group's first Pod, with no request from
+  Grove. A replacement before formation joins it; a loss after formation fails
+  an unfinished attempt, while a loss after success leaves it successful.
+- Formation timing out with `FormationTimeout` when the last member never
+  schedules, and Grove retiring the replica.
 - Finding and watching attempts by their PCSG name and replica-index labels.
+- With `memberIDs`, every selected Pod carrying `grove.io/snapshot-member-id`
+  and `restore-member-label` naming that label.
+- Reordering `cliqueNames`, or resizing an excluded clique, causing automatic
+  recapture or refusal with a status reason for an explicit `snapshotRef`.
 - Skipping internal restore-group waits, keeping outside dependencies, refusing
   cycles across cliques and replicas, and preserving capture and cold startup
   order.
@@ -516,12 +522,17 @@ Extend the PodClique and PCSG controller tests and add end-to-end coverage for:
 - Capture retries that wait for cleanup and stop at the limit across restarts.
 - Deleting the whole failed restore replica before any retry; an old attempt's
   failure must not delete newer Pods.
+- Whole-replica retirement taking precedence over individual terminal-Pod
+  replacement under both `restartPolicy: Never` and `Always`.
+- A member released before a peer fails continuing to run until Grove retires
+  the replica.
 - Generations under one group key: scaling a restore replica that is still
   waiting for its group in and quickly out again, and deleting and recreating the
   workload under the same name. No Pod of the new generation is created until
-  every Pod of the old one is deleted, so old and new Pods are never grouped. A
-  Pod lost after the attempt exists retires the whole replica, rather than being
-  replaced alone.
+  every Pod of the old one is deleted, including a Pod whose termination is
+  delayed by a long grace period. Old and new Pods are never grouped. A Pod
+  lost after formation retires the whole replica, rather than being replaced
+  alone.
 - API errors causing no cold start, and external snapshots never being deleted.
 - Workloads without snapshot support keeping their existing behavior.
 
