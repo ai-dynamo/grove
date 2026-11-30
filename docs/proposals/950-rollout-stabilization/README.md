@@ -58,7 +58,9 @@ The policy requires sufficient remaining capacity. A 1P1D deployment without spa
 
 Add an optional non-negative stabilization duration to rolling-update configuration. The exact API placement is open for discussion. Unset or zero disables the additional gate; OnDelete is unaffected.
 
-For a multi-node logical replica, readiness must cover its required member Pods, not only its leader. Reset the relevant interval when readiness is lost or a tracked Pod is replaced. Timing evidence must be tied to the replacement revision and Pod identities, and remain correct across controller restarts. Requeue when the remaining window expires so progress does not depend on another Pod event.
+Use Grove's existing readiness criteria for each replacement unit. A standalone replacement Pod must be Ready. A PodCliqueScalingGroup (PCSG) replica is ready when every expected member PodClique has at least its own `MinAvailable` Pods Ready. Pods above that threshold may be unready while the replica continues to stabilize.
+
+Start the interval when the replacement unit meets its readiness criteria. Reset it if the unit is recreated or stops meeting those criteria. For a PCSG replica, this includes a member PodClique disappearing or falling below its `MinAvailable` threshold. Keep the timing evidence scoped to the replacement revision and unit identity across controller restarts. Requeue at expiry and recheck readiness before advancing.
 
 ### Monitoring
 
@@ -66,7 +68,7 @@ Expose the stabilization wait and remaining duration through rollout status or e
 
 ### Test Plan
 
-Cover zero-duration compatibility, continuous-readiness timing, readiness loss, Pod replacement, controller restart, and multi-node replica boundaries for both automatic strategies. Verify that Coherent cannot advance while a participating replacement P or D unit is still stabilizing.
+Cover zero-duration compatibility, continuous-readiness timing, readiness loss, Pod replacement, controller restart, and multi-node replica boundaries for both automatic strategies. Verify that Coherent cannot advance while a participating replacement P or D unit is still stabilizing. For PCSG replicas, cover a member PodClique with more desired Pods than `MinAvailable`: the interval can elapse at the threshold and resets if that member falls below it.
 
 Validate with continuous Dynamo traffic during aggregated and 2P3D Coherent rollouts. Measure errors and rollout duration with the setting disabled and enabled. A 1P1D case should document the unavoidable capacity gap without surge.
 
