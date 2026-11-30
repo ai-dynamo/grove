@@ -215,8 +215,9 @@ formation timeout and restore deadline. Grove exposes neither setting.
 Before creating a Pod, Grove uses Snapshot's shared library to prepare its normal
 template for capture or restore. The library adds the required volumes, probes,
 and other settings. Grove supplies the container selection and workload settings.
-Group targets also declare which snapshot and replica they belong to, and which
-label carries their member ID.
+Group restore Pods name the `PodGroupSnapshot`, the labels that identify their
+replica, and the label that carries their member ID. Snapshot's `BuildGroupTarget`
+writes these annotations and shapes the destination container.
 
 ### Capture
 
@@ -249,8 +250,8 @@ sequenceDiagram
 The diagrams show the multi-Pod flow. Kubernetes covers the API, scheduler, and
 kubelet; Snapshot covers its operator, coordinator, and agents. Excluded cliques
 and helpers run alongside capture. Snapshot creates `PodGroupSnapshotContent` to
-record the captured members and owns their individual contents. Grove observes
-the namespaced snapshot's status.
+record the captured members and binds each member's content to it. Grove
+observes the namespaced snapshot's status.
 
 While replica 0 is capturing, Grove waits for the snapshot result before starting
 replacement Pods and lets the other capture members finish. Capture preparation
@@ -439,7 +440,7 @@ the group labels: Snapshot refuses a declaration whose member label is also a
 group label. Snapshot reports an ID absent from the capture as `Formed=False`
 with reason `MemberNotCaptured`.
 
-Before creating restore targets, Grove checks that each selected clique has one
+Before creating restore Pods, Grove checks that each selected clique has one
 ID per Pod, that IDs are unique across cliques, and that every captured member
 is mapped exactly once. It never guesses the mapping from the snapshot's list
 order.
