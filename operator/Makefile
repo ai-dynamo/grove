@@ -26,7 +26,6 @@ K3S_IMAGE       ?= rancher/k3s:v1.35.5-k3s1
 E2E_REGISTRY_PORT ?= 5001
 E2E_CREATE_FLAGS  ?=
 E2E_GO_TEST_FLAGS ?=
-E2E_UPGRADE_KAI_ENABLED ?= false
 ifndef DIAG_DIR
 DIAG_DIR := $(if $(GROVE_E2E_DIAG_DIR),$(GROVE_E2E_DIAG_DIR),$(MODULE_ROOT)/e2e-diagnostics)
 endif
@@ -161,8 +160,9 @@ run-downgrade-e2e:
 
 # Run the KAI backend migration scenario in its own KAI-enabled cluster.
 .PHONY: run-kai-backend-upgrade-e2e
+run-kai-backend-upgrade-e2e: export E2E_SCHEDULER__KAI__ENABLED = true
 run-kai-backend-upgrade-e2e:
-	@$(MAKE) run-upgrade-e2e E2E_UPGRADE_KAI_ENABLED=true TEST_PATTERN='^Test_VUPG3_KAIBackendReplicaPodGroupMigration$$'
+	@$(MAKE) run-upgrade-e2e TEST_PATTERN='^Test_VUPG3_KAIBackendReplicaPodGroupMigration$$'
 
 # Create a k3d cluster for e2e testing (with Grove and Kai scheduler deployed)
 # This is optional - tests work with any Kubernetes cluster that has the required components
