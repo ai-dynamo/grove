@@ -431,11 +431,13 @@ snapshot:
 Each `memberIDs` entry names a captured member for the corresponding Pod index
 within that clique: `saved-head` goes to leader Pod 0; `saved-worker-a` and
 `saved-worker-b` go to worker Pods 0 and 1. When any clique uses this override,
-Grove puts a separate member label on every selected Pod in that group and names
-it in `restore-member-label`. Cliques without an override put their default IDs
-in that label. The label key is the same across the group, and Grove's native
-index labels stay unchanged. Snapshot builds the restore target list from these
-values.
+Grove puts `grove.io/snapshot-member-id` on every selected Pod in that group and
+names it in `restore-member-label`. Cliques without an override put their
+default IDs in that label. The label key is the same across the group, and
+Grove's native index labels stay unchanged. The override label is never one of
+the group labels: Snapshot refuses a declaration whose member label is also a
+group label. Snapshot reports an ID absent from the capture as `Formed=False`
+with reason `MemberNotCaptured`.
 
 Before creating restore targets, Grove checks that each selected clique has one
 ID per Pod, that IDs are unique across cliques, and that every captured member
