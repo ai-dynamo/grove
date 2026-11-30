@@ -331,8 +331,9 @@ losing a Pod requires retiring the whole replica.
 Snapshot creates `PodGroupRestore` when the group's first Pod appears. The
 attempt carries the PCSG name and replica-index labels as copies of the group
 key. Its `Formed` condition says why the group is waiting. Grove finds the
-attempt by those labels and `spec.snapshotRef.uid`, and watches it. Normal
-workload probes determine serving readiness.
+attempt by those labels and `spec.snapshotRef.uid`, and watches it. Grove needs
+`get`, `list` and `watch` on `podgrouprestores`. Normal workload probes determine
+serving readiness.
 
 #### Startup dependencies
 
@@ -359,10 +360,18 @@ not run again; the restored process resumes from its saved state.
 
 #### Failure
 
-Grove watches `PodGroupRestore` failures and retires the whole failed replica,
-including any members already running, under the rule above. It first checks the
-target Pod UIDs so an old failure cannot delete a newer replica. The restore
-retry policy remains open.
+Grove watches the attempt's `Failed=True`, including `FormationTimeout` before
+formation. Before retiring the whole failed replica, including any running
+members, it checks the recorded Pod UIDs against the replica's current Pods so
+an old failure cannot delete a newer replica. Snapshot deletes a finished
+attempt once none of its recorded Pods exists, so the next generation gets a
+new attempt. The restore retry policy remains open.
+
+For a restore replica, whole-replica retirement takes precedence over replacing
+individual terminal Pods. Under `restartPolicy: Never`, replacing only ended
+Pods leaves released members claimed by the old attempt, so replacements cannot
+form a group. Under `Always`, ended destinations keep restarting and never
+trigger terminal-Pod replacement.
 
 After the group forms, its Pod membership is fixed. While the attempt is
 unfinished, losing a Pod fails it, and Grove retires the whole replica. After a
