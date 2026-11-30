@@ -26,7 +26,6 @@
   - [Open Questions](#open-questions)
     - [Capture retries](#capture-retries)
     - [Restore retries](#restore-retries)
-    - [Waiting for a complete restore group](#waiting-for-a-complete-restore-group)
     - [Passing Snapshot settings through](#passing-snapshot-settings-through)
     - [Recording the captured snapshot](#recording-the-captured-snapshot)
     - [Choosing how each replica starts](#choosing-how-each-replica-starts)
@@ -209,7 +208,7 @@ start fresh. Grove does not stop helpers while they are still doing capture work
 Startup commands, readiness and resume actions, storage options, and the capture
 deadline come from the API. Grove forwards Snapshot settings without defining a
 second version of each setting. Snapshot's operator configuration sets the group
-restore attempt deadline; Grove has no `restoreDeadlineSeconds` field.
+formation timeout and restore deadline. Grove exposes neither setting.
 
 ### Pod preparation
 
@@ -282,10 +281,11 @@ sequenceDiagram
     G->>K: Read snapshot and check it is Ready and matches
     Note over G: Morph target Pods with Snapshot's library
     G->>K: Create Pods with restore annotations and labels
+    S->>K: Create PodGroupRestore at the group's first Pod
+    S->>K: Record and claim each Pod
     Note over K,W: Schedule Pods and start waiting destination containers
-    S->>K: Find a complete group of restore Pods
-    S->>K: Create PodGroupRestore with group labels
-    S->>K: Claim Pods and pin identities
+    S->>K: Form group once every member runs
+    S->>K: Pin identities
     S->>W: Restore selected containers and signal resume
     S->>K: Report restore result
     K-->>G: PodGroupRestore status and failures
@@ -294,13 +294,14 @@ sequenceDiagram
     K-->>G: Pod readiness updates
 ```
 
-Grove prepares and creates the selected Pods. Their destination command waits
-without starting the workload cold, and their startup probe holds readiness until
-restore completes. Grove's normal gang scheduling applies; Snapshot adds no
-scheduling gate. Other containers and excluded cliques start normally.
+Grove prepares and creates the selected Pods only for a Ready snapshot. Their
+destination command waits without starting the workload cold, and their startup
+probe holds readiness until restore completes. Grove's normal gang scheduling
+applies; Snapshot adds no scheduling gate. Other containers and excluded cliques
+start normally.
 
-Each group target carries the same three annotations. With the default member
-IDs, Grove supplies:
+Each group target carries the three annotations. Grove writes them through
+Snapshot's `BuildGroupTarget`. With the default member IDs, Grove supplies:
 
 ```yaml
 annotations:
@@ -323,15 +324,15 @@ deletion. Grove checks this per replica before creating any of its PodCliques:
 deleting each PodClique in the foreground would not cover the Pods of the
 replica's other cliques.
 
-Replacing an individual lost Pod before Snapshot creates a restore attempt does
-not retire the replica: the replacement joins the same generation. Once an
-attempt exists, losing a Pod requires retiring the whole replica.
+Replacing an individual lost Pod before the group forms does not retire the
+replica: the replacement joins the same generation. Once the group has formed,
+losing a Pod requires retiring the whole replica.
 
-Snapshot waits until every member has a scheduled, running destination container
-on a group-capable node. It then creates `PodGroupRestore` and records the target
-Pod names and UIDs itself. The attempt carries the same PCSG name and
-replica-index labels as its targets. Grove uses those labels to find and watch
-the attempt. Normal workload probes determine serving readiness.
+Snapshot creates `PodGroupRestore` when the group's first Pod appears. The
+attempt carries the PCSG name and replica-index labels as copies of the group
+key. Its `Formed` condition says why the group is waiting. Grove finds the
+attempt by those labels and `spec.snapshotRef.uid`, and watches it. Normal
+workload probes determine serving readiness.
 
 #### Startup dependencies
 
@@ -363,11 +364,16 @@ including any members already running, under the rule above. It first checks the
 target Pod UIDs so an old failure cannot delete a newer replica. The restore
 retry policy remains open.
 
-After an attempt exists, its Pod membership is fixed. While the attempt is
+After the group forms, its Pod membership is fixed. While the attempt is
 unfinished, losing a Pod fails it, and Grove retires the whole replica. After a
 successful restore, losing a Pod still requires retiring the whole replica, but
-leaves the attempt's outcome successful. Snapshot bounds the attempt, but not
-the earlier wait for a complete group; Grove owns that wait.
+leaves the attempt's outcome successful.
+
+Snapshot bounds formation from its first observation of a recorded Pod on a
+node. Partial placement uses this budget while peers wait. If the group does
+not form in time, the attempt fails with `FormationTimeout`. The restore
+deadline starts at formation. Grove acts on the attempt's `Failed` condition,
+whatever the reason, and needs no formation timer of its own.
 
 ### Member mapping and reuse
 
@@ -440,12 +446,6 @@ attempts? How does a user request another attempt after reaching the limit?
 
 Should Grove retry a failed restore automatically? If so, how many times and with
 what delay?
-
-#### Waiting for a complete restore group
-
-How long should Grove allow a restore replica to wait for all its member Pods,
-and what should it do if the group never becomes complete? This wait ends before
-Snapshot creates an attempt, so Snapshot's restore deadline does not bound it.
 
 #### Passing Snapshot settings through
 
