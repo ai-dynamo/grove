@@ -8,6 +8,7 @@
 - [Proposal](#proposal)
   - [Limitations/Risks &amp; Mitigations](#limitationsrisks--mitigations)
 - [Design Details](#design-details)
+  - [Prerequisites](#prerequisites)
   - [Configuration](#configuration)
     - [PCSG](#pcsg)
     - [Standalone PodClique](#standalone-podclique)
@@ -24,6 +25,7 @@
     - [Existing group snapshots](#existing-group-snapshots)
   - [Monitoring](#monitoring)
   - [Open Questions](#open-questions)
+    - [Snapshot availability](#snapshot-availability)
     - [Capture retries](#capture-retries)
     - [Restore retries](#restore-retries)
     - [Passing Snapshot settings through](#passing-snapshot-settings-through)
@@ -58,6 +60,7 @@ replacement, so it can manage this flow too.
 
 - Implement checkpointing, artifact storage, or distributed coordination in Grove.
 - Infer which application processes are safe to capture together.
+- Capture a replica that is already serving.
 - Move a workload without stopping it, or restore with a different set of members.
 
 ## Proposal
@@ -75,36 +78,53 @@ APIs, following [SNEP-324](https://github.com/ai-dynamo/snapshot/pull/325):
 | Standalone PodClique | `PodSnapshot` | Pods prepared for standalone restore. |
 | PCSG | `PodGroupSnapshot` | Pods prepared for group restore; Snapshot creates `PodGroupRestore`. |
 
-Without an explicit snapshot reference, Grove manages capture automatically.
-When no matching snapshot exists, replica index 0 runs the capture workload.
-Grove waits until capture succeeds, fails, or times out. On success, it recreates
-replica 0 with new Pods that restore from the snapshot. Later replicas reuse it.
+Without an explicit snapshot reference, Grove uses the next replica it needs to
+create for capture when no matching snapshot exists. Each PCSG or standalone
+PodClique has at most one capture in progress per workload revision. After
+capture succeeds, Grove recreates that replica in restore mode. If a snapshot
+is lost later, the next new replica can capture while existing replicas keep
+serving.
 
-The startup policy defaults to `Immediate`:
+The startup policy defaults to `Immediate`. It applies to new replicas that
+Grove has not selected for capture.
 
 | Snapshot state | Policy | Action |
 | --- | --- | --- |
-| Ready | Either | Restore new replicas. |
-| Capture pending | `WaitForCheckpoint` | Replica 0 captures; other replicas wait. |
-| Capture pending | `Immediate` | Replica 0 captures; other replicas may start cold. |
+| Ready | Either | Create restore Pods. |
+| Capture assigned or snapshot pending | `WaitForCheckpoint` | Wait before creating Pods. |
+| Capture assigned or snapshot pending | `Immediate` | Create cold Pods from the normal template. |
 | Cannot be checked | Either | Report the error and retry the check. |
 
-With `snapshotRef`, Grove uses the named snapshot and never captures. While that
-snapshot is pending, every replica, including index 0, may start cold under
-`Immediate` or wait under `WaitForCheckpoint`. A missing, failed, or incompatible
-snapshot produces an error.
+With `snapshotRef`, Grove uses the named snapshot and never captures. The same
+startup policies apply while that snapshot is pending. A missing, failed, or
+incompatible reference produces an error.
 
 Grove chooses capture, cold start, or restore once for each new replica before
-creating any member Pod. A restore never switches to cold start. Existing cold
-replicas keep running when the snapshot becomes Ready.
+creating any member Pod. Existing cold replicas keep running when the snapshot
+becomes Ready.
 
 ### Limitations/Risks & Mitigations
 
-Capture occupies replica index 0. With `Immediate` and one requested replica,
-serving starts only after capture and restore. Request at least two replicas to
-allow serving during capture.
+- Capture uses one requested replica. With only one replica, the initial capture
+  delays serving. With `Immediate`, request at least two replicas to allow
+  serving during capture.
+- Artifacts can disappear, and full or unavailable storage can prevent capture
+  or restore. For automatically managed snapshots, `Immediate` starts a fresh
+  cold replica after an unrecoverable Snapshot failure or after retries run out.
+  Grove cleans up the whole failed replica before recreating it from the normal
+  Pod templates. `WaitForCheckpoint` reports the failure and waits for a usable
+  snapshot.
 
 ## Design Details
+
+### Prerequisites
+
+- The cluster admin installs Snapshot and configures artifact storage. PCSG
+  capture and restore require an operator and node agents that support groups.
+- The workload author supplies an image that supports Snapshot. The application
+  prepares for capture, signals when capture is safe, and resumes after restore.
+  On mixed GPU clusters, use Grove's placement settings to run capture and
+  restore Pods on compatible nodes.
 
 ### Configuration
 
@@ -115,19 +135,22 @@ Grove exposes those types is still open.
 
 #### PCSG
 
-Entry under `spec.template.podCliqueScalingGroups`:
+Entries under `spec.template`:
 
 ```yaml
-- name: model
-  cliqueNames: [leader, worker, metrics]
-  replicas: 2
-  minAvailable: 1
-  snapshot:
-    startupPolicy: Immediate
-    # snapshotRef: prepared-model  # Use an existing PodGroupSnapshot instead.
-    captureDeadlineSeconds: 600
-    cliques:
-      - name: leader
+podCliqueScalingGroups:
+  - name: model
+    cliqueNames: [leader, worker, metrics]
+    replicas: 2
+    minAvailable: 1
+    snapshot:
+      startupPolicy: Immediate
+      # snapshotRef: prepared-model  # Use an existing PodGroupSnapshot instead.
+      captureDeadlineSeconds: 600
+cliques:
+  - name: leader
+    spec:
+      snapshot:
         containers: [engine]
         additionalContainers: [helper]
         podSnapshotTemplate:
@@ -138,7 +161,9 @@ Entry under `spec.template.podCliqueScalingGroups`:
               lifecycle:
                 postRestore:
                   file: {path: /tmp/restore-complete}
-      - name: worker
+  - name: worker
+    spec:
+      snapshot:
         containers: [engine]
         additionalContainers: [helper]
         podSnapshotTemplate:
@@ -149,10 +174,14 @@ Entry under `spec.template.podCliqueScalingGroups`:
               lifecycle:
                 postRestore:
                   file: {path: /tmp/restore-complete}
+  - name: metrics
+    # spec: the ordinary metrics Pod template.
 ```
 
-Each selected clique supplies the Snapshot settings for its members. The metrics
-clique starts normally and is not captured.
+The PCSG sets the startup policy, snapshot reference, and capture deadline.
+Each member clique with `spec.snapshot` supplies container selection and other
+settings for its Pods. The metrics clique has no snapshot settings and starts
+normally.
 
 #### Standalone PodClique
 
@@ -180,8 +209,7 @@ Entry under `spec.template.cliques`, not named by any PCSG:
     # podSpec: the ordinary engine and helper container specifications.
 ```
 
-This uses the same settings without a clique selection list. Storage settings and
-capture-only startup overrides are not shown; their API shape remains open.
+A standalone clique sets both startup and container settings.
 
 #### Shared rules
 
@@ -190,8 +218,9 @@ capture-only startup overrides are not shown; their API shape remains open.
 above. Snapshot resolves and pins the snapshot and target identities for a group
 restore attempt. Grove does not own or delete externally supplied snapshots.
 
-Each `snapshot.cliques` entry selects all Pods of that clique within one PCSG
-replica. Omitted cliques stay in the replica but do not join capture or restore.
+In a PCSG with snapshot support enabled, setting `spec.snapshot` on a member
+clique selects all its Pods in a replica for capture and restore. The group
+settings apply to the entire replica.
 
 Grove builds capture Pods from the normal Pod templates:
 
@@ -212,9 +241,11 @@ formation timeout and restore deadline. Grove exposes neither setting.
 
 ### Pod preparation
 
-Before creating a Pod, Grove uses Snapshot's shared library to prepare its normal
-template for capture or restore. The library adds the required volumes, probes,
-and other settings. Grove supplies the container selection and workload settings.
+A cold start uses the normal Pod template. For capture, the workload author
+supplies any capture-specific startup settings. Grove uses Snapshot's shared
+library to prepare the Pods for capture or restore, including adding volumes,
+probes, and annotations.
+
 Group restore Pods name the `PodGroupSnapshot`, the labels that identify their
 replica, and the label that carries their member ID. Snapshot's `BuildGroupTarget`
 writes these annotations and shapes the destination container.
@@ -223,13 +254,18 @@ writes these annotations and shapes the destination container.
 
 #### Normal flow
 
+Grove records the capture replica in PCS status before creating its Pods.
+Other replicas follow the startup policy as soon as capture is assigned.
+The assignment survives controller restarts.
+
 ```mermaid
 sequenceDiagram
     participant G as Grove
     participant K as Kubernetes
     participant S as Snapshot
     participant W as Capture workload
-    Note over G: Morph replica 0 Pods with Snapshot's library
+    G->>K: Record the selected capture replica
+    Note over G: Prepare its Pods with Snapshot's library
     G->>K: Create capture Pods
     K-->>G: Source Pod names and UIDs
     Note over W: Pods start and prepare their state
@@ -243,8 +279,8 @@ sequenceDiagram
     S->>K: Mark snapshot Ready
     K-->>G: Snapshot status update
     G->>K: Delete any remaining capture replica Pods
-    K-->>G: All source Pods terminated
-    Note over G: Recreate replica 0 using the restore flow
+    K-->>G: All source Pods deleted
+    Note over G: Recreate the replica using the restore flow
 ```
 
 The diagrams show the multi-Pod flow. Kubernetes covers the API, scheduler, and
@@ -253,21 +289,21 @@ and helpers run alongside capture. Snapshot creates `PodGroupSnapshotContent` to
 record the captured members and binds each member's content to it. Grove
 observes the namespaced snapshot's status.
 
-While replica 0 is capturing, Grove waits for the snapshot result before starting
-replacement Pods and lets the other capture members finish. Capture preparation
-must allow every member to start and reach capture readiness.
+Grove lets peers finish when a captured container exits as expected. Per-Pod
+replacement and gang cleanup for those exits wait for the capture result.
+Capture preparation must allow every member to start and reach capture readiness.
 
-After Snapshot reports success, Grove deletes any remaining source Pods and waits
-for them all to terminate. It then recreates replica 0 in restore mode with new
-Pod UIDs.
+After Snapshot reports success, Grove deletes the source Pods and waits for
+them to be gone before recreating the replica in restore mode.
 
 #### Failure and retries
 
 On failure, Grove records the reason and deletes the whole capture replica.
-After all its Pods terminate and a retry delay passes, Grove creates new capture
-Pods at index 0 and a new snapshot request. The failed request stays failed.
-Retries stop at a limit, after which a user must request another attempt. A
-controller restart does not reset the count. Existing cold replicas keep running.
+Each retry creates fresh Pods and a new snapshot request after cleanup and a
+delay. Grove stops automatic capture for the revision when it reaches the
+retry limit. A new replica or controller restart does not reset the count.
+If the capture replica is scaled in, Grove cleans up its attempt and Pods
+before assigning another replica.
 
 ### Restore
 
@@ -362,11 +398,11 @@ not run again; the restored process resumes from its saved state.
 #### Failure
 
 Grove watches the attempt's `Failed=True`, including `FormationTimeout` before
-formation. Before retiring the whole failed replica, including any running
-members, it checks the recorded Pod UIDs against the replica's current Pods so
-an old failure cannot delete a newer replica. Snapshot deletes a finished
-attempt once none of its recorded Pods exists, so the next generation gets a
-new attempt. The restore retry policy remains open.
+formation. It also watches the selected snapshot while waiting for an attempt.
+If the snapshot disappears before Snapshot creates an attempt, Grove retires
+the waiting replica. Before retiring a replica, Grove checks the failure
+against the current Pod UIDs. Snapshot deletes a finished attempt once none
+of its recorded Pods exists.
 
 For a restore replica, whole-replica retirement takes precedence over replacing
 individual terminal Pods. Under `restartPolicy: Never`, replacing only ended
@@ -383,7 +419,7 @@ Snapshot bounds formation from its first observation of a recorded Pod on a
 node. Partial placement uses this budget while peers wait. If the group does
 not form in time, the attempt fails with `FormationTimeout`. The restore
 deadline starts at formation. Grove acts on the attempt's `Failed` condition,
-whatever the reason, and needs no formation timer of its own.
+whatever the reason.
 
 ### Member mapping and reuse
 
@@ -397,7 +433,7 @@ workers in the PCSG's clique order:
 | `"1"` | Original worker 0 | New worker 0 |
 | `"2"` | Original worker 1 | New worker 1 |
 
-Grove lists capture members in `snapshot.cliques` order, then Pod index order.
+Grove lists capture members in `cliqueNames` order, then Pod index order.
 Snapshot records that order, but restore matches by member ID. New Pod names,
 UIDs, and nodes do not change the mapping. The first member need not be the
 workload leader. Selecting only some cliques may leave gaps in the IDs; Grove
@@ -414,19 +450,26 @@ a refusal with a status reason when the user supplies `snapshotRef`.
 #### Existing group snapshots
 
 By default, Grove expects the same member IDs when using an existing snapshot.
-If that snapshot uses different IDs, users can set `memberIDs` on each selected
-clique. For example, with one leader Pod and two worker Pods:
+If that snapshot uses different IDs, users can set `spec.snapshot.memberIDs`
+on each selected clique. For example, with one leader Pod and two worker Pods:
 
 ```yaml
-snapshot:
-  snapshotRef: existing-capture
-  cliques:
-    - name: leader
-      containers: [engine]
-      memberIDs: [saved-head]
-    - name: worker
-      containers: [engine]
-      memberIDs: [saved-worker-a, saved-worker-b]
+podCliqueScalingGroups:
+  - name: model
+    cliqueNames: [leader, worker]
+    snapshot:
+      snapshotRef: existing-capture
+cliques:
+  - name: leader
+    spec:
+      snapshot:
+        containers: [engine]
+        memberIDs: [saved-head]
+  - name: worker
+    spec:
+      snapshot:
+        containers: [engine]
+        memberIDs: [saved-worker-a, saved-worker-b]
 ```
 
 Each `memberIDs` entry names a captured member for the corresponding Pod index
@@ -452,10 +495,17 @@ or imported. Other compatibility inputs remain open below.
 
 ### Monitoring
 
-Grove status shows capture progress, the selected snapshot, and Snapshot's failure
-reason. Exact status fields and events remain open.
+PCS status shows capture progress, the selected snapshot, and failures such as
+missing Snapshot APIs or unavailable artifacts. It records the reason for a
+cold fallback. Exact status fields and events remain open.
 
 ### Open Questions
+
+#### Snapshot availability
+
+How long should Grove wait if the Snapshot APIs exist but the operator never
+processes a capture request or creates a restore attempt? Before the operator
+acts, there may be no Snapshot deadline.
 
 #### Capture retries
 
@@ -474,11 +524,12 @@ forwards unchanged? Reusing types gives typed validation, but exposing new field
 requires updating Grove's Snapshot dependency and CRDs. Forwarding settings can
 avoid that update only when Grove does not need to act on the new fields itself.
 
+How should a workload supply a different command or arguments for capture?
+
 #### Recording the captured snapshot
 
-Where should Grove record the snapshot produced by automatic capture? Proposed:
-PCS status, with an entry per PCSG or standalone clique and workload revision.
-Choose one controller to own that record.
+Which Grove controller owns the PCS status entry that records the capture
+replica and its resulting snapshot?
 
 #### Choosing how each replica starts
 
@@ -516,10 +567,16 @@ Extend the PodClique and PCSG controller tests and add end-to-end coverage for:
 - Skipping internal restore-group waits, keeping outside dependencies, refusing
   cycles across cliques and replicas, and preserving capture and cold startup
   order.
-- Both startup policies, with automatic capture and existing snapshots.
-- One startup decision per replica across reconciles and controller restarts.
-- Waiting for the capture result before replacing replica 0 in restore mode.
+- Both startup policies with automatic and explicit snapshots. A pending
+  snapshot triggers no new capture.
+- At most one capture in flight per revision, including during scale-up and
+  after snapshot loss while existing replicas serve.
+- One startup decision per replica across controller restarts. Expected
+  container exits leave capture peers running until the result is known.
 - Capture retries that wait for cleanup and stop at the limit across restarts.
+- Snapshot loss before a restore attempt appears. Automatic snapshots fall
+  back under `Immediate` on terminal capture or restore failures after applicable
+  retries, and `WaitForCheckpoint` reports the failure and waits.
 - Deleting the whole failed restore replica before any retry; an old attempt's
   failure must not delete newer Pods.
 - Whole-replica retirement taking precedence over individual terminal-Pod
@@ -533,7 +590,8 @@ Extend the PodClique and PCSG controller tests and add end-to-end coverage for:
   delayed by a long grace period. Old and new Pods are never grouped. A Pod
   lost after formation retires the whole replica, rather than being replaced
   alone.
-- API errors causing no cold start, and external snapshots never being deleted.
+- Missing Snapshot APIs reported in PCS status, API read errors causing no
+  cold start, and external snapshots never being deleted.
 - Workloads without snapshot support keeping their existing behavior.
 
 ### Graduation Criteria
