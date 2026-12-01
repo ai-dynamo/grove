@@ -60,7 +60,7 @@ func (r *Reconciler) reconcileStatus(ctx context.Context, logger logr.Logger, pc
 		return ctrlcommon.ReconcileWithErrors("failed to get owner PodCliqueSet", err)
 	}
 
-	pclqsPerPCSGReplica, err := r.getPodCliquesPerPCSGReplica(ctx, pcs.Name, client.ObjectKeyFromObject(pcsg))
+	pclqsPerPCSGReplica, err := r.getPodCliquesPerPCSGReplica(ctx, pcs.Name, pcsg.ObjectMeta)
 	if err != nil {
 		logger.Error(err, "failed to list PodCliques for PodCliqueScalingGroup")
 		return ctrlcommon.ReconcileWithErrors(fmt.Sprintf("failed to list PodCliques for PodCliqueScalingGroup: %q", client.ObjectKeyFromObject(pcsg)), err)
@@ -342,21 +342,17 @@ func computeNotInBreachReplicas(logger logr.Logger, pcsg *grovecorev1beta1.PodCl
 	return notInBreachReplicas
 }
 
-// getPodCliquesPerPCSGReplica retrieves and groups PodCliques by their PCSG replica index
-func (r *Reconciler) getPodCliquesPerPCSGReplica(ctx context.Context, pcsName string, pcsgObjKey client.ObjectKey) (map[int][]grovecorev1beta1.PodClique, error) {
+// getPodCliquesPerPCSGReplica retrieves controlled PodCliques and groups them by PCSG replica index.
+func (r *Reconciler) getPodCliquesPerPCSGReplica(ctx context.Context, pcsName string, pcsgObjectMeta metav1.ObjectMeta) (map[int][]grovecorev1beta1.PodClique, error) {
 	selectorLabels := lo.Assign(
 		apicommon.GetDefaultLabelsForPodCliqueSetManagedResources(pcsName),
 		map[string]string{
-			apicommon.LabelPodCliqueScalingGroup: pcsgObjKey.Name,
+			apicommon.LabelPodCliqueScalingGroup: pcsgObjectMeta.Name,
 			apicommon.LabelComponentKey:          apicommon.LabelComponentNamePodCliqueScalingGroupPodClique,
 		},
 	)
-	pclqs, err := componentutils.GetPCLQsByOwner(ctx,
-		r.client,
-		constants.KindPodCliqueScalingGroup,
-		pcsgObjKey,
-		selectorLabels,
-	)
+
+	pclqs, err := componentutils.GetPCLQsByOwner(ctx, r.client, pcsgObjectMeta, selectorLabels)
 	if err != nil {
 		return nil, err
 	}

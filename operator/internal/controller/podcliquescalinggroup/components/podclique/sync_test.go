@@ -17,6 +17,7 @@ package podclique
 import (
 	"testing"
 
+	"github.com/ai-dynamo/grove/operator/api/common/constants"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	groveclientscheme "github.com/ai-dynamo/grove/operator/internal/client"
 	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
@@ -35,4 +36,20 @@ func TestPrepareSyncContextWaitsForPCSGenerationInitialization(t *testing.T) {
 	require.Error(t, err)
 	assert.True(t, groveerr.IsRequeueAfter(err), "initialization must request a control-flow requeue, not a failure")
 	assert.Nil(t, snapshot)
+}
+
+func TestGetExistingPCLQsExcludesPreviousOwnerUID(t *testing.T) {
+	pcsg := testutils.NewPodCliqueScalingGroupBuilder("pcs-0-sg", "default", "pcs", 0).
+		WithOptions(func(group *grovecorev1beta1.PodCliqueScalingGroup) { group.UID = "current-pcsg-uid" }).Build()
+	oldMember := testutils.NewPCSGPodCliqueBuilder("pcs-0-sg-0-worker", "default", "pcs", pcsg.Name, 0, 0).
+		WithOwnerReference(constants.KindPodCliqueScalingGroup, pcsg.Name, "previous-pcsg-uid").Build()
+	currentMember := testutils.NewPCSGPodCliqueBuilder("pcs-0-sg-1-worker", "default", "pcs", pcsg.Name, 0, 1).
+		WithOwnerReference(constants.KindPodCliqueScalingGroup, pcsg.Name, pcsg.UID).Build()
+	r := _resource{client: testutils.SetupFakeClient(pcsg, oldMember, currentMember)}
+
+	pclqs, err := r.getExistingPCLQs(t.Context(), pcsg)
+
+	require.NoError(t, err)
+	require.Len(t, pclqs, 1)
+	assert.Equal(t, currentMember.Name, pclqs[0].Name)
 }

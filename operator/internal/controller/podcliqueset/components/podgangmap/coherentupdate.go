@@ -19,7 +19,6 @@ import (
 	"fmt"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
-	"github.com/ai-dynamo/grove/operator/api/common/constants"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/internal/controller/common/component"
 	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
@@ -529,8 +528,7 @@ func (r _resource) gatherPCSGReplicaInfos(ctx context.Context, pcs *grovecorev1b
 	currentHash := *pcs.Status.CurrentGenerationHash
 	infosByComponent := make(map[string][]pcsgReplicaInfo, len(pcsgByComponent))
 	for componentName, pcsg := range pcsgByComponent {
-		pcsgObjKey := client.ObjectKey{Namespace: pcs.Namespace, Name: pcsg.Name}
-		memberPCLQs, err := componentutils.GetPCLQsByOwner(ctx, r.client, constants.KindPodCliqueScalingGroup, pcsgObjKey,
+		memberPCLQs, err := componentutils.GetPCLQsByOwner(ctx, r.client, pcsg.ObjectMeta,
 			map[string]string{apicommon.LabelPodCliqueScalingGroup: pcsg.Name})
 		if err != nil {
 			return nil, groveerr.WrapError(err, errCodeListPods, component.OperationSync,
