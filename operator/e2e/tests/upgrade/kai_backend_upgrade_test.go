@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"sort"
 	"strconv"
@@ -54,6 +55,7 @@ const (
 	kaiSubGroupLabel            = "kai.scheduler/subgroup-name"
 	kaiSkipPodGrouperAnnotation = "kai.scheduler/skip-podgrouper"
 	kaiNonAnchorCollection      = "non-anchors"
+	kaiEnabledEnv               = "E2E_SCHEDULER__KAI__ENABLED"
 )
 
 var kaiUpgradeTopologyLevels = []corev1alpha1.TopologyLevel{
@@ -78,9 +80,13 @@ type kaiUpgradeState struct {
 }
 
 // Test_VUPG3_KAIBackendReplicaPodGroupMigration verifies both pre-epoch and epoch-based
-// per-PodGang KAI PodGroups migrate in place to PCS-owned replica PodGroups.
+// per-PodGang KAI PodGroups migrate in place to PCS-owned replica PodGroups. It needs a cluster with
+// KAI installed, so it runs only when the cluster setup enables KAI.
 func Test_VUPG3_KAIBackendReplicaPodGroupMigration(t *testing.T) {
 	for _, fromVersion := range []string{"v0.1.0-alpha.12-rc2", "v0.1.0-alpha.13"} {
+	if os.Getenv(kaiEnabledEnv) != "true" {
+		t.Skipf("KAI backend upgrade test needs a KAI-enabled cluster, set %s=true", kaiEnabledEnv)
+	}
 		t.Run(fromVersion, func(t *testing.T) {
 			state := &kaiUpgradeState{}
 			runUpgradeTest(t, upgradeTest{
@@ -146,7 +152,7 @@ func (s *kaiUpgradeState) verify(t *testing.T, tc *testctx.TestContext) {
 	t.Helper()
 	pcs := waitForKAIUpgradeMigration(t, tc, s.pods)
 	s.monitorCancel()
-	require.NoError(t, <-s.monitorResult, "replica PodGroup must exist before Pod membership changes")
+	require.NoError(t, <-s.monitorResult, "sampled Pods must not reference a missing replica PodGroup")
 	waitForLegacyKAIPodGroupsToFollowPodGangs(t, tc, s.legacyPodGroups)
 
 	revertOnePodToLegacyMembership(t, tc, s.pods)
@@ -373,6 +379,8 @@ func monitorReplicaPodGroupBeforePodMigration(tc *testctx.TestContext) (context.
 	result := make(chan error, 1)
 	go func() {
 		defer close(result)
+// monitorReplicaPodGroupBeforePodMigration samples the Pods every 100ms and reports a Pod that references
+// a replica PodGroup that does not exist. A gap shorter than one sample is not detected.
 		ticker := time.NewTicker(100 * time.Millisecond)
 		defer ticker.Stop()
 		for {
@@ -380,9 +388,14 @@ func monitorReplicaPodGroupBeforePodMigration(tc *testctx.TestContext) (context.
 			case <-ctx.Done():
 				result <- nil
 				return
+		samples := 0
 			case <-ticker.C:
 				podList, err := tc.ListPods()
 				if err != nil {
+				if samples == 0 {
+					result <- errors.New("replica PodGroup monitor could not list Pods even once")
+					return
+				}
 					continue
 				}
 				for i := range podList.Items {
@@ -390,6 +403,7 @@ func monitorReplicaPodGroupBeforePodMigration(tc *testctx.TestContext) (context.
 					if !strings.HasPrefix(name, "grove-"+kaiUpgradePCSName+"-") {
 						continue
 					}
+				samples++
 					err = tc.Client.Get(ctx, client.ObjectKey{Namespace: tc.Namespace, Name: name}, &kaischedulingv2alpha2.PodGroup{})
 					if apierrors.IsNotFound(err) {
 						result <- fmt.Errorf("Pod %s referenced replica PodGroup %s before it existed", podList.Items[i].Name, name)

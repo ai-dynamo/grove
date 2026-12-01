@@ -148,7 +148,7 @@ jobs:
           - test_name: podgangmap_reconstruct
             test_pattern: "^Test_PGMR"
           - test_name: version_upgrade
-            test_pattern: "^Test_VUPG[12]_"
+            test_pattern: "^Test_VUPG"
             make_target: "run-upgrade-e2e"
           - test_name: version_downgrade
             test_pattern: "^Test_VDGR"
