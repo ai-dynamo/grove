@@ -18,11 +18,13 @@ package kueue
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	configv1beta1 "github.com/ai-dynamo/grove/operator/api/config/v1beta1"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
+	"github.com/ai-dynamo/grove/operator/internal/scheduler"
 	testutils "github.com/ai-dynamo/grove/operator/test/utils"
 
 	groveschedulerv1alpha1 "github.com/ai-dynamo/grove/scheduler/api/core/v1alpha1"
@@ -155,8 +157,9 @@ func TestTopologyGroup_MemberConstraintEqualToGroup(t *testing.T) {
 	}
 }
 
-// With only a PodGang-wide constraint, the PodGang's PodGroups form one group named after the PodGang.
-func TestTopologyGroup_PodGangWideConstraint(t *testing.T) {
+// PodGroups covered only by the PodGang-wide constraint are not grouped: Kueue places at most two PodSets together, so
+// grouping a whole PodGang is left until Kueue supports it (ai-dynamo/grove#867).
+func TestTopologyGroup_PodGangWideConstraintNotGrouped(t *testing.T) {
 	cliques, podGang := leaderAndWorkers(1, 2)
 	podGang.Spec.TopologyConstraintGroupConfigs = nil
 	podGang.Spec.TopologyConstraint = rackPack()
@@ -165,7 +168,7 @@ func TestTopologyGroup_PodGangWideConstraint(t *testing.T) {
 	for _, ps := range got.Spec.PodSets {
 		require.NotNil(t, ps.TopologyRequest, ps.Name)
 		assert.Equal(t, rackKey, ptr.Deref(ps.TopologyRequest.Required, ""), ps.Name)
-		assert.Equal(t, "demo-0", ptr.Deref(ps.TopologyRequest.PodSetGroupName, ""), ps.Name)
+		assert.Nil(t, ps.TopologyRequest.PodSetGroupName, ps.Name)
 	}
 }
 
@@ -281,4 +284,132 @@ func TestTopologyGroup_UnconstrainedClique(t *testing.T) {
 	assert.True(t, ptr.Deref(got.Spec.PodSets[0].TopologyRequest.Unconstrained, false))
 	assert.Nil(t, got.Spec.PodSets[0].TopologyRequest.PodSetGroupName)
 	assert.Equal(t, "true", got.Spec.PodSets[0].Template.Annotations[podSetUnconstrainedAnnotation])
+}
+
+func domainPack(required, preferred grovecorev1beta1.TopologyDomain) *grovecorev1beta1.TopologyConstraint {
+	return &grovecorev1beta1.TopologyConstraint{Pack: &grovecorev1beta1.TopologyPackConstraint{RequiredDomain: required, PreferredDomain: preferred}}
+}
+
+// scalingGroupPCS returns a PodCliqueSet whose PodCliqueScalingGroup "w" has the given constraint and one clique per
+// entry of podCounts, named c0, c1, ... with that many replicas.
+func scalingGroupPCS(constraint *grovecorev1beta1.TopologyConstraint, podCounts ...int32) *grovecorev1beta1.PodCliqueSet {
+	pcs := &grovecorev1beta1.PodCliqueSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "default", Labels: map[string]string{queueNameLabel: "q"}},
+	}
+	config := grovecorev1beta1.PodCliqueScalingGroupConfig{Name: "w", TopologyConstraint: constraint}
+	for i, count := range podCounts {
+		name := fmt.Sprintf("c%d", i)
+		pcs.Spec.Template.Cliques = append(pcs.Spec.Template.Cliques, &grovecorev1beta1.PodCliqueTemplateSpec{Name: name, Spec: grovecorev1beta1.PodCliqueSpec{Replicas: count}})
+		config.CliqueNames = append(config.CliqueNames, name)
+	}
+	pcs.Spec.Template.PodCliqueScalingGroupConfigs = []grovecorev1beta1.PodCliqueScalingGroupConfig{config}
+	return pcs
+}
+
+// With enablePodSetGroupTopology, the webhook rejects a required scaling-group constraint that Kueue cannot place as
+// one group, and warns about a preferred one, which falls back to independent placement.
+func TestTopologyGroup_Validation(t *testing.T) {
+	withCliqueConstraint := func(pcs *grovecorev1beta1.PodCliqueSet, i int, constraint *grovecorev1beta1.TopologyConstraint) *grovecorev1beta1.PodCliqueSet {
+		pcs.Spec.Template.Cliques[i].TopologyConstraint = constraint
+		return pcs
+	}
+	withPCSConstraint := func(pcs *grovecorev1beta1.PodCliqueSet, constraint *grovecorev1beta1.TopologyConstraint) *grovecorev1beta1.PodCliqueSet {
+		pcs.Spec.Template.TopologyConstraint = constraint
+		return pcs
+	}
+	tests := []struct {
+		name         string
+		enableGroups bool
+		pcs          *grovecorev1beta1.PodCliqueSet
+		oldPCS       *grovecorev1beta1.PodCliqueSet
+		wantErr      string
+		wantWarning  string
+	}{
+		{
+			name: "option disabled leaves an unplaceable required group alone",
+			pcs:  scalingGroupPCS(domainPack("rack", ""), 1, 1, 1),
+		},
+		{
+			name:         "single-Pod leader and its workers",
+			enableGroups: true,
+			pcs:          scalingGroupPCS(domainPack("rack", ""), 1, 2),
+		},
+		{
+			name:         "member constraint equal to the group's",
+			enableGroups: true,
+			pcs:          withCliqueConstraint(scalingGroupPCS(domainPack("rack", ""), 1, 2), 1, domainPack("rack", "")),
+		},
+		{
+			name:         "required group with more than two cliques",
+			enableGroups: true,
+			pcs:          scalingGroupPCS(domainPack("rack", ""), 1, 1, 1),
+			wantErr:      `PodCliqueScalingGroup "w" requires each replica to be packed into one "rack" domain, but Kueue cannot place it as one group because it has 3 members`,
+		},
+		{
+			name:         "required group without a single-Pod leader",
+			enableGroups: true,
+			pcs:          scalingGroupPCS(domainPack("rack", ""), 2, 4),
+			wantErr:      `neither "c0" nor "c1" has exactly 1 Pod`,
+		},
+		{
+			name:         "required group whose workers pack more narrowly",
+			enableGroups: true,
+			pcs:          withCliqueConstraint(scalingGroupPCS(domainPack("rack", ""), 1, 2), 1, domainPack("host", "")),
+			wantErr:      `"c1" packs into required "host", preferred "" rather than the group's required "rack"`,
+		},
+		{
+			name:         "required group whose leader and workers both pack more narrowly",
+			enableGroups: true,
+			pcs: withCliqueConstraint(withCliqueConstraint(scalingGroupPCS(domainPack("rack", ""), 1, 2),
+				0, domainPack("host", "")), 1, domainPack("host", "")),
+			wantErr: `"c0" packs into required "host"`,
+		},
+		{
+			name:         "preferred group without a single-Pod leader",
+			enableGroups: true,
+			pcs:          scalingGroupPCS(domainPack("", "rack"), 2, 4),
+			wantWarning:  `PodCliqueScalingGroup "w" prefers to pack each replica into one "rack" domain, but Kueue cannot place it as one group because neither "c0" nor "c1" has exactly 1 Pod`,
+		},
+		{
+			name:         "PodCliqueSet-wide constraint is not grouped",
+			enableGroups: true,
+			pcs:          withPCSConstraint(scalingGroupPCS(nil, 1, 1, 1), domainPack("rack", "")),
+		},
+		{
+			name:         "update of a PodCliqueSet admitted with an unplaceable required group",
+			enableGroups: true,
+			oldPCS:       scalingGroupPCS(domainPack("rack", ""), 2, 4),
+			pcs:          scalingGroupPCS(domainPack("rack", ""), 2, 4),
+			wantWarning:  `it was admitted while enablePodSetGroupTopology was disabled`,
+		},
+		{
+			name:         "update that makes a required group unplaceable",
+			enableGroups: true,
+			oldPCS:       scalingGroupPCS(domainPack("rack", ""), 1, 4),
+			pcs:          scalingGroupPCS(domainPack("rack", ""), 2, 4),
+			wantErr:      `neither "c0" nor "c1" has exactly 1 Pod`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTopologyGroupBackend(t, testutils.NewTestClientBuilder().Build(), tt.enableGroups)
+			var opts []scheduler.ValidateOption
+			if tt.oldPCS != nil {
+				opts = append(opts, scheduler.WithOldPodCliqueSet(tt.oldPCS))
+			}
+			err := b.ValidatePodCliqueSet(context.Background(), tt.pcs, opts...)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			warnings := b.WarnPodCliqueSet(context.Background(), tt.pcs, opts...)
+			if tt.wantWarning != "" {
+				require.Len(t, warnings, 1)
+				assert.Contains(t, warnings[0], tt.wantWarning)
+			} else {
+				assert.Empty(t, warnings)
+			}
+		})
+	}
 }

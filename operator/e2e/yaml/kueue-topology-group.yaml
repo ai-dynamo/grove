@@ -2,12 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Workload for Test_Kueue14_TopologyGroupPlacesLeaderAndWorkersTogether, submitted through the
-# TAS-bound grove-e2e-topology queue (kueue-queues-topology.yaml). Each PodCliqueScalingGroup packs
-# its replica into one rack:
-#   - tp: a 1-Pod leader and 2 workers, the shape Kueue TAS can place as one group, so the backend
-#     sets podSetGroupName on both PodSets.
-#   - tp-wide: 2 leaders and 4 workers. Kueue TAS places only one Pod of a group's leader, so the
-#     backend leaves this group's PodSets without podSetGroupName.
+# TAS-bound grove-e2e-topology queue (kueue-queues-topology.yaml), with enablePodSetGroupTopology
+# enabled:
+#   - tp: a 1-Pod leader and 2 workers that require one rack, the shape Kueue TAS can place as one
+#     group, so the backend sets podSetGroupName on both PodSets.
+#   - tp-wide: 2 leaders and 4 workers that prefer one rack. Kueue TAS places only one Pod of a
+#     group's leader, so the webhook admits it with a warning and the backend leaves its PodSets
+#     without podSetGroupName. The test checks that requiring the rack instead is rejected.
 # No clique name ends with another, which would hit ai-dynamo/grove#906.
 apiVersion: grove.io/v1beta1
 kind: PodCliqueSet
@@ -145,7 +146,7 @@ spec:
         topologyConstraint:
           topologyName: grove-topology
           pack:
-            required: rack
+            preferred: rack
         cliqueNames:
           - wide-leader
           - wide-worker

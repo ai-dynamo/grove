@@ -647,6 +647,11 @@ func (b *schedulerBackend) ValidatePodCliqueSet(_ context.Context, pcs *grovecor
 	if len(bothRequiredAndPreferredCliques) > 0 {
 		return fmt.Errorf("kueue backend does not support a PodClique resolving both a required and a preferred topology domain because Kueue rejects a pod with more than one topology annotation, but the following resolve both: %s", strings.Join(bothRequiredAndPreferredCliques, ", "))
 	}
+
+	// With enablePodSetGroupTopology, a required group constraint is honoured as one group or rejected.
+	if errs, _ := b.checkTopologyGroups(pcs, opts...); len(errs) > 0 {
+		return fmt.Errorf("kueue backend with enablePodSetGroupTopology enabled cannot honour a required PodCliqueScalingGroup topology constraint: %s", strings.Join(errs, "; "))
+	}
 	return nil
 }
 

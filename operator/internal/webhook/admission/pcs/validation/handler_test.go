@@ -240,12 +240,44 @@ func TestValidatePodCliqueSetWithLPXBackend(t *testing.T) {
 		).
 		Build()
 
-	require.NoError(t, handler.validatePodCliqueSetWithBackend(context.Background(), pcs))
+	_, err := handler.validatePodCliqueSetWithBackend(context.Background(), pcs)
+	require.NoError(t, err)
 
 	pcs.Spec.Template.TopologyConstraint = &grovecorev1beta1.TopologyConstraint{}
-	err := handler.validatePodCliqueSetWithBackend(context.Background(), pcs)
+	_, err = handler.validatePodCliqueSetWithBackend(context.Background(), pcs)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "does not support Grove topology constraints")
+}
+
+// warningBackend is a scheduler backend that returns fixed admission warnings and records the old PodCliqueSet it saw.
+type warningBackend struct {
+	scheduler.Backend
+	warnings []string
+	gotOld   *grovecorev1beta1.PodCliqueSet
+}
+
+func (b *warningBackend) WarnPodCliqueSet(_ context.Context, _ *grovecorev1beta1.PodCliqueSet, opts ...scheduler.ValidateOption) []string {
+	b.gotOld = scheduler.NewValidateOptions(opts...).OldPCS
+	return b.warnings
+}
+
+// TestValidatePodCliqueSetWithBackendReturnsWarnings tests that the warnings of a backend implementing
+// scheduler.PodCliqueSetWarner are returned with the backend's options, alongside its validation result.
+func TestValidatePodCliqueSetWithBackendReturnsWarnings(t *testing.T) {
+	backend := &warningBackend{Backend: testutils.NewFakeSchedulerBackend("warner"), warnings: []string{"placed independently"}}
+	handler := &Handler{schedRegistry: &testutils.FakeSchedulerRegistry{
+		Backends:       map[string]scheduler.Backend{"warner": backend},
+		DefaultBackend: "warner",
+	}}
+	pcs := testutils.NewPodCliqueSetBuilder("test-pcs", "default", uuid.NewUUID()).
+		WithPodCliqueTemplateSpec(testutils.NewPodCliqueTemplateSpecBuilder("worker").WithReplicas(1).Build()).
+		Build()
+	oldPCS := pcs.DeepCopy()
+
+	warnings, err := handler.validatePodCliqueSetWithBackend(context.Background(), pcs, scheduler.WithOldPodCliqueSet(oldPCS))
+	require.NoError(t, err)
+	assert.Equal(t, admission.Warnings{"placed independently"}, warnings)
+	assert.Same(t, oldPCS, backend.gotOld)
 }
 
 // TestValidateUpdatePassesOldPodCliqueSetToBackend tests that the scheduler backend sees the PodCliqueSet before an update.

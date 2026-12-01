@@ -133,12 +133,26 @@ type KueueSchedulerConfiguration struct {
 	// UnderlyingSchedulerName is the schedulerName used after Kueue admits the Pods.
 	// +optional
 	UnderlyingSchedulerName string `json:"underlyingSchedulerName,omitempty"`
-	// EnablePodSetGroupTopology sets podSetGroupName on the PodSets of a topology group, such as a
-	// PodCliqueScalingGroup replica with a required or preferred pack constraint, so that Kueue topology-aware
-	// scheduling places them in one topology domain. Kueue supports this only for a group of at most two PodSets,
-	// one of which has a single Pod (a leader and its workers), so other groups keep per-PodSet placement.
-	// Defaults to false: each PodSet is placed in its own domain.
-	// +optional
+	// EnablePodSetGroupTopology makes Kueue topology-aware scheduling pack each replica of a PodCliqueScalingGroup that
+	// has a pack constraint into one topology domain as a group, for example a leader and its workers into one rack.
+	// Grove does this by setting the same podSetGroupName on the Workload PodSets of each replica. Without it, each
+	// PodClique of the replica is packed into a domain of its own, so a leader and its workers can land in different
+	// racks. Each replica of the scaling group is its own group, so different replicas may land in different domains.
+	//
+	// Kueue can place a group only when (ai-dynamo/grove#867):
+	//   - the group has at most two PodCliques;
+	//   - if it has two, one of them has exactly one replica (the leader);
+	//   - every PodClique resolves the same constraint as the group, that is, none sets a constraint of its own that
+	//     differs from the scaling group's.
+	//
+	// When the option is enabled, a PodCliqueSet whose scaling group requires a domain (pack.required) but does not
+	// meet these conditions is rejected, so a required constraint is never silently weakened. A scaling group that
+	// only prefers a domain (pack.preferred) is admitted with a warning, and its PodCliques are placed independently.
+	// An existing PodCliqueSet admitted while the option was disabled can still be updated, with a warning, as long as
+	// the update does not introduce the violation. The PodCliqueSet-wide topology constraint is not affected: each
+	// PodClique it covers is placed independently.
+	//
+	// Defaults to false.
 	EnablePodSetGroupTopology *bool `json:"enablePodSetGroupTopology,omitempty"`
 }
 
