@@ -37,8 +37,20 @@ const (
 )
 
 // topologyGroup is a set of PodSets that a PodGang asks to be packed into one topology domain, together with that
-// domain. It is either a TopologyConstraintGroupConfig (one PodCliqueScalingGroup replica, such as a leader and its
-// workers) or the PodGroups that only the PodGang-wide constraint covers.
+// domain. Membership comes from the PodGang's explicit group configs, not from PodSets that happen to share a topology
+// request. A group is either a TopologyConstraintGroupConfig (one PodCliqueScalingGroup replica, such as a leader and
+// its workers) or the PodGroups that only the PodGang-wide constraint covers.
+//
+// For example, a PodCliqueScalingGroup "w" with a rack pack constraint, cliques "leader" (1 Pod) and "worker" (2 Pods),
+// and minAvailable 2 produces one Workload with two leader/worker pairs:
+//
+//	PodSets:       demo-0-w-0-leader, demo-0-w-0-worker, demo-0-w-1-leader, demo-0-w-1-worker
+//	group configs: demo-0-w-0 = {demo-0-w-0-leader, demo-0-w-0-worker}
+//	               demo-0-w-1 = {demo-0-w-1-leader, demo-0-w-1-worker}
+//
+// Each pair forms its own topology group, so each pair is packed into one rack, but the two pairs may occupy different
+// racks. Kueue compatibility is checked per group (see unsupportedReason). A group Kueue cannot place as asked falls
+// back to independent per-PodSet placement, without affecting the other groups.
 type topologyGroup struct {
 	name      string
 	required  string
@@ -70,15 +82,6 @@ func resolveTopologyGroups(podGang *groveschedulerv1alpha1.PodGang, podSets []ku
 	for i := range podSets {
 		podSetByName[podSets[i].Name] = &podSets[i]
 	}
-	memberPodSets := func(podGroupNames []string) []*kueuev1beta2.PodSet {
-		members := make([]*kueuev1beta2.PodSet, 0, len(podGroupNames))
-		for _, name := range podGroupNames {
-			if podSet := podSetByName[kueuev1beta2.NewPodSetReference(name)]; podSet != nil {
-				members = append(members, podSet)
-			}
-		}
-		return members
-	}
 
 	var groups []topologyGroup
 	inGroupConfig := sets.New[string]()
@@ -86,23 +89,44 @@ func resolveTopologyGroups(podGang *groveschedulerv1alpha1.PodGang, podSets []ku
 		if config.TopologyConstraint == nil || config.TopologyConstraint.PackConstraint == nil {
 			continue
 		}
-		groups = append(groups, newTopologyGroup(config.Name, config.TopologyConstraint.PackConstraint, memberPodSets(config.PodGroupNames)))
+		groups = append(groups, newTopologyGroup(config.Name, config.TopologyConstraint.PackConstraint, podSetsForPodGroups(podSetByName, config.PodGroupNames)))
 		inGroupConfig.Insert(config.PodGroupNames...)
 	}
-
-	if constraint := podGang.Spec.TopologyConstraint; constraint != nil && constraint.PackConstraint != nil &&
-		ptr.Deref(constraint.PackConstraint.Required, "") != "" {
-		var rest []string
-		for _, podGroup := range podGang.Spec.PodGroups {
-			if !inGroupConfig.Has(podGroup.Name) {
-				rest = append(rest, podGroup.Name)
-			}
-		}
-		if len(rest) > 0 {
-			groups = append(groups, newTopologyGroup(podGang.Name, constraint.PackConstraint, memberPodSets(rest)))
-		}
+	if group, ok := podGangWideTopologyGroup(podGang, podSetByName, inGroupConfig); ok {
+		groups = append(groups, group)
 	}
 	return groups
+}
+
+// podGangWideTopologyGroup returns the group of podGang's PodGroups that are in no TopologyConstraintGroupConfig, packed
+// by the PodGang-wide constraint. It reports false when the PodGang requires no domain or every PodGroup is in a group
+// config.
+func podGangWideTopologyGroup(podGang *groveschedulerv1alpha1.PodGang, podSetByName map[kueuev1beta2.PodSetReference]*kueuev1beta2.PodSet, inGroupConfig sets.Set[string]) (topologyGroup, bool) {
+	constraint := podGang.Spec.TopologyConstraint
+	if constraint == nil || constraint.PackConstraint == nil || ptr.Deref(constraint.PackConstraint.Required, "") == "" {
+		return topologyGroup{}, false
+	}
+	var podGroupNames []string
+	for _, podGroup := range podGang.Spec.PodGroups {
+		if !inGroupConfig.Has(podGroup.Name) {
+			podGroupNames = append(podGroupNames, podGroup.Name)
+		}
+	}
+	if len(podGroupNames) == 0 {
+		return topologyGroup{}, false
+	}
+	return newTopologyGroup(podGang.Name, constraint.PackConstraint, podSetsForPodGroups(podSetByName, podGroupNames)), true
+}
+
+// podSetsForPodGroups returns the PodSets of the named PodGroups, skipping any that has no PodSet.
+func podSetsForPodGroups(podSetByName map[kueuev1beta2.PodSetReference]*kueuev1beta2.PodSet, podGroupNames []string) []*kueuev1beta2.PodSet {
+	podSets := make([]*kueuev1beta2.PodSet, 0, len(podGroupNames))
+	for _, name := range podGroupNames {
+		if podSet := podSetByName[kueuev1beta2.NewPodSetReference(name)]; podSet != nil {
+			podSets = append(podSets, podSet)
+		}
+	}
+	return podSets
 }
 
 func newTopologyGroup(name string, constraint *groveschedulerv1alpha1.TopologyPackConstraint, members []*kueuev1beta2.PodSet) topologyGroup {
