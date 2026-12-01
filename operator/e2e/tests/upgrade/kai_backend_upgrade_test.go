@@ -83,10 +83,10 @@ type kaiUpgradeState struct {
 // per-PodGang KAI PodGroups migrate in place to PCS-owned replica PodGroups. It needs a cluster with
 // KAI installed, so it runs only when the cluster setup enables KAI.
 func Test_VUPG3_KAIBackendReplicaPodGroupMigration(t *testing.T) {
-	for _, fromVersion := range []string{"v0.1.0-alpha.12-rc2", "v0.1.0-alpha.13"} {
 	if os.Getenv(kaiEnabledEnv) != "true" {
 		t.Skipf("KAI backend upgrade test needs a KAI-enabled cluster, set %s=true", kaiEnabledEnv)
 	}
+	for _, fromVersion := range []string{"v0.1.0-alpha.12-rc2", "v0.1.0-alpha.13"} {
 		t.Run(fromVersion, func(t *testing.T) {
 			state := &kaiUpgradeState{}
 			runUpgradeTest(t, upgradeTest{
@@ -150,17 +150,22 @@ func (s *kaiUpgradeState) prepare(t *testing.T, tc *testctx.TestContext) {
 
 func (s *kaiUpgradeState) verify(t *testing.T, tc *testctx.TestContext) {
 	t.Helper()
-	pcs := waitForKAIUpgradeMigration(t, tc, s.pods)
+	waitForKAIUpgradeMigration(t, tc, s.pods)
 	s.monitorCancel()
 	require.NoError(t, <-s.monitorResult, "sampled Pods must not reference a missing replica PodGroup")
 	waitForLegacyKAIPodGroupsToFollowPodGangs(t, tc, s.legacyPodGroups)
+	waitForReplicaPodGroupTrees(t, tc, 2)
 
 	revertOnePodToLegacyMembership(t, tc, s.pods)
 	restartGroveOperator(t, tc)
 	waitForKAIUpgradeMigration(t, tc, s.pods)
+	waitForReplicaPodGroupTrees(t, tc, 2)
+
+	tc.ScalePCSGAcrossAllReplicasAndWait(kaiUpgradePCSName, "workers", 2, 3, 8, 0)
+	waitForReplicaPodGroupTrees(t, tc, 3)
 
 	tc.ScalePCSGAcrossAllReplicasAndWait(kaiUpgradePCSName, "workers", 2, 1, 4, 0)
-	waitForScaledReplicaPodGroups(t, tc, pcs)
+	waitForReplicaPodGroupTrees(t, tc, 1)
 
 	manager := workload.NewWorkloadManager(tc.Client, testctx.Logger)
 	require.NoError(t, manager.DeletePCSAndWait(tc.Ctx, tc.Namespace, kaiUpgradePCSName, tc.Timeout, tc.Interval))
@@ -274,7 +279,7 @@ func waitForKAIUpgradeMigration(
 	t *testing.T,
 	tc *testctx.TestContext,
 	snapshots map[string]kaiUpgradePodSnapshot,
-) *corev1beta1.PodCliqueSet {
+) {
 	t.Helper()
 
 	pcs := &corev1beta1.PodCliqueSet{}
@@ -345,7 +350,6 @@ func waitForKAIUpgradeMigration(
 		return nil
 	})
 	assertNoActivePodReferencesLegacyOrMissingPodGroup(t, tc, snapshots)
-	return pcs
 }
 
 func assertNoActivePodReferencesLegacyOrMissingPodGroup(
@@ -374,36 +378,36 @@ func assertNoActivePodReferencesLegacyOrMissingPodGroup(
 	}
 }
 
+// monitorReplicaPodGroupBeforePodMigration samples the Pods every 100ms and reports a Pod that references
+// a replica PodGroup that does not exist. A gap shorter than one sample is not detected.
 func monitorReplicaPodGroupBeforePodMigration(tc *testctx.TestContext) (context.CancelFunc, <-chan error) {
 	ctx, cancel := context.WithCancel(tc.Ctx)
 	result := make(chan error, 1)
 	go func() {
 		defer close(result)
-// monitorReplicaPodGroupBeforePodMigration samples the Pods every 100ms and reports a Pod that references
-// a replica PodGroup that does not exist. A gap shorter than one sample is not detected.
 		ticker := time.NewTicker(100 * time.Millisecond)
 		defer ticker.Stop()
+		samples := 0
 		for {
 			select {
 			case <-ctx.Done():
-				result <- nil
-				return
-		samples := 0
-			case <-ticker.C:
-				podList, err := tc.ListPods()
-				if err != nil {
 				if samples == 0 {
 					result <- errors.New("replica PodGroup monitor could not list Pods even once")
 					return
 				}
+				result <- nil
+				return
+			case <-ticker.C:
+				podList, err := tc.ListPods()
+				if err != nil {
 					continue
 				}
+				samples++
 				for i := range podList.Items {
 					name := podList.Items[i].Annotations[kaiPodGroupAnnotation]
 					if !strings.HasPrefix(name, "grove-"+kaiUpgradePCSName+"-") {
 						continue
 					}
-				samples++
 					err = tc.Client.Get(ctx, client.ObjectKey{Namespace: tc.Namespace, Name: name}, &kaischedulingv2alpha2.PodGroup{})
 					if apierrors.IsNotFound(err) {
 						result <- fmt.Errorf("Pod %s referenced replica PodGroup %s before it existed", podList.Items[i].Name, name)
@@ -465,12 +469,11 @@ func restartGroveOperator(t *testing.T, tc *testctx.TestContext) {
 	})
 }
 
-func waitForScaledReplicaPodGroups(
-	t *testing.T,
-	tc *testctx.TestContext,
-	pcs *corev1beta1.PodCliqueSet,
-) {
+// waitForReplicaPodGroupTrees verifies the exact subgroup tree of both replica PodGroups for the given
+// number of "workers" replicas, and that every Pod runs under the leaf of its own PodClique.
+func waitForReplicaPodGroupTrees(t *testing.T, tc *testctx.TestContext, workersReplicas int) {
 	t.Helper()
+	verifier := podgroup.NewPodGroupVerifier(tc.Client, testctx.Logger)
 	waitForKAIUpgradeCondition(t, tc, func(ctx context.Context) error {
 		podGroups := &kaischedulingv2alpha2.PodGroupList{}
 		if err := tc.Client.List(ctx, podGroups, client.InNamespace(tc.Namespace), client.MatchingLabels{
@@ -478,22 +481,104 @@ func waitForScaledReplicaPodGroups(
 		}); err != nil {
 			return err
 		}
+		podList, err := tc.ListPods()
+		if err != nil {
+			return err
+		}
+		if expected := 2 * (1 + workersReplicas); len(podList.Items) != expected {
+			return fmt.Errorf("found %d Pods, expected %d", len(podList.Items), expected)
+		}
+
 		for replica := range 2 {
-			replicaPodGroup, err := podgroup.FilterReplicaPodGroupForPCSReplica(podGroups.Items, pcs.Name, replica)
+			replicaPodGroup, err := podgroup.FilterReplicaPodGroupForPCSReplica(podGroups.Items, kaiUpgradePCSName, replica)
 			if err != nil {
 				return err
 			}
-			if replicaPodGroup.Spec.MinSubGroup == nil || *replicaPodGroup.Spec.MinSubGroup != 1 {
-				return fmt.Errorf("replica PodGroup %s has root minSubGroup %v after scale-in, expected 1", replicaPodGroup.Name, replicaPodGroup.Spec.MinSubGroup)
+			baseSubGroups := []podgroup.ExpectedSubGroup{
+				podgroup.CreateExpectedStandalonePCLQSubGroup(kaiUpgradePCSName, replica, "router", 1, setup.TopologyLabelHostname),
+				podgroup.CreateExpectedPCSGParentSubGroup(kaiUpgradePCSName, replica, "workers", 0, setup.TopologyLabelRack),
+				podgroup.CreateExpectedPCLQInPCSGSubGroup(kaiUpgradePCSName, replica, "workers", 0, "worker", 1, setup.TopologyLabelHostname),
 			}
-			for _, subGroup := range replicaPodGroup.Spec.SubGroups {
-				if subGroup.Name == kaiNonAnchorCollection {
-					return fmt.Errorf("replica PodGroup %s still contains non-Anchor collection after scale-in", replicaPodGroup.Name)
-				}
+			scaledPCSGs := make([]podgroup.ScaledPCSGConfig, 0, workersReplicas-1)
+			for workersReplica := 1; workersReplica < workersReplicas; workersReplica++ {
+				scaledPCSGs = append(scaledPCSGs, podgroup.ScaledPCSGConfig{
+					PCSGName:    "workers",
+					PCSGReplica: workersReplica,
+					CliqueConfigs: []podgroup.PCSGCliqueConfig{
+						{Name: "worker", PodCount: 1, Constraint: setup.TopologyLabelHostname},
+					},
+					Constraint: setup.TopologyLabelRack,
+				})
+			}
+			if err = verifier.VerifyReplicaPodGroupTopology(
+				replicaPodGroup, kaiUpgradePCSName, replica, setup.TopologyLabelBlock, "", baseSubGroups, scaledPCSGs,
+			); err != nil {
+				return err
+			}
+			if err = verifyPodsOnOwnLeaves(podList.Items, replicaPodGroup, replica, workersReplicas); err != nil {
+				return err
 			}
 		}
 		return nil
 	})
+}
+
+func verifyPodsOnOwnLeaves(pods []corev1.Pod, replicaPodGroup *kaischedulingv2alpha2.PodGroup, replica, workersReplicas int) error {
+	nonAnchorPodCliques := map[string]bool{
+		fmt.Sprintf("%s-%d-router", kaiUpgradePCSName, replica): false,
+	}
+	for workersReplica := range workersReplicas {
+		name := fmt.Sprintf("%s-%d-workers-%d-worker", kaiUpgradePCSName, replica, workersReplica)
+		nonAnchorPodCliques[name] = workersReplica > 0
+	}
+	subGroups := make(map[string]kaischedulingv2alpha2.SubGroup, len(replicaPodGroup.Spec.SubGroups))
+	for _, subGroup := range replicaPodGroup.Spec.SubGroups {
+		subGroups[subGroup.Name] = subGroup
+	}
+
+	found := 0
+	for i := range pods {
+		pod := &pods[i]
+		if pod.Labels[apicommon.LabelPodCliqueSetReplicaIndex] != strconv.Itoa(replica) {
+			continue
+		}
+		found++
+		if pod.Status.Phase != corev1.PodRunning {
+			return fmt.Errorf("Pod %s is in phase %s, expected Running", pod.Name, pod.Status.Phase)
+		}
+		if pod.Annotations[kaiPodGroupAnnotation] != replicaPodGroup.Name {
+			return fmt.Errorf("Pod %s references PodGroup %q, expected %q", pod.Name, pod.Annotations[kaiPodGroupAnnotation], replicaPodGroup.Name)
+		}
+		podClique := pod.Labels[apicommon.LabelPodClique]
+		nonAnchor, known := nonAnchorPodCliques[podClique]
+		if !known {
+			return fmt.Errorf("Pod %s belongs to unexpected PodClique %q", pod.Name, podClique)
+		}
+		leafName := pod.Labels[kaiSubGroupLabel]
+		leaf, ok := subGroups[leafName]
+		if !ok || leaf.MinMember == nil || !strings.HasPrefix(leafName, podClique+"-") {
+			return fmt.Errorf("Pod %s of PodClique %s is on subgroup %q, which is not the leaf of its PodClique", pod.Name, podClique, leafName)
+		}
+
+		top := leaf
+		for top.Parent != nil {
+			parent, ok := subGroups[*top.Parent]
+			if !ok {
+				return fmt.Errorf("subgroup %s references missing parent %q", top.Name, *top.Parent)
+			}
+			top = parent
+		}
+		if nonAnchor && top.Name != kaiNonAnchorCollection {
+			return fmt.Errorf("Pod %s is under top-level subgroup %q, expected %q", pod.Name, top.Name, kaiNonAnchorCollection)
+		}
+		if !nonAnchor && !strings.HasPrefix(top.Name, "podgang-") {
+			return fmt.Errorf("Pod %s is under top-level subgroup %q, expected the Anchor branch", pod.Name, top.Name)
+		}
+	}
+	if expected := 1 + workersReplicas; found != expected {
+		return fmt.Errorf("found %d Pods in replica %d, expected %d", found, replica, expected)
+	}
+	return nil
 }
 
 func containsLeaf(podGroup *kaischedulingv2alpha2.PodGroup, name string) bool {
