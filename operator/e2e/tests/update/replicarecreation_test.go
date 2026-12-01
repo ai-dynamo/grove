@@ -2326,11 +2326,13 @@ func Test_RR22_OnDeleteMinAvailableChangeRecreatesLiveReplica(t *testing.T) {
 	require.Equal(t, grovev1beta1.OnDeleteStrategy, before.PCS.Spec.UpdateStrategy.Type)
 	require.Nil(t, before.PCS.Status.UpdateProgress)
 	require.Equal(t, new(int32(1)), before.PCSG.Spec.MinAvailable)
+	oldDescendants := captureReplicaDescendants(t, tc)
 
 	workers := cordonSchedulableTestWorkers(t, tc)
 	require.NoError(t, triggerPCSGMinAvailableChange(tc, "sg-x", 2))
 	cleanupPCS, err := waitForSameIndexReplacementCleanup(tc, 0)
 	require.NoError(t, err, "OnDelete must recreate the source without manual deletion")
+	require.NoError(t, sourceDescendantsGone(tc, oldDescendants), "cleanup acknowledgement must follow descendant deletion")
 	target := requireSchedulingTargetChanged(t, before.PCS, cleanupPCS)
 	want := expectedReplicaConfiguration{
 		StandaloneMinAvailable: 1, PCSGMinAvailable: 2, PCSGReplicas: 2,
@@ -2349,6 +2351,7 @@ func Test_RR22_OnDeleteMinAvailableChangeRecreatesLiveReplica(t *testing.T) {
 	})
 	final := requireReplicaSnapshot(t, tc)
 	assertReplicaResourceUIDsUnchanged(t, recreated, final)
+	requireRecreatedPodCliquesAndPods(t, tc, oldDescendants)
 	require.Equal(t, grovev1beta1.OnDeleteStrategy, final.PCS.Spec.UpdateStrategy.Type)
 }
 
@@ -2356,7 +2359,7 @@ func Test_RR22_OnDeleteMinAvailableChangeRecreatesLiveReplica(t *testing.T) {
 // minimum recreates the PCS replica and updates the member's actual PodGang scheduling requirement.
 //
 // Scenario:
-//  1. Deploy workload2 under RollingRecreate or Coherent with ten Ready pods. Capture the two pc-c
+//  1. Deploy workload2 under each update strategy with ten Ready pods. Capture the two pc-c
 //     member PodCliques, each with three replicas and MinAvailable one, and the actual PodGang minima.
 //  2. Cordon the schedulable test workers and change only pc-c MinAvailable from one to two in the PCS
 //     template. Leave the standalone and scaling-group minima unchanged.
@@ -2366,7 +2369,7 @@ func Test_RR22_OnDeleteMinAvailableChangeRecreatesLiveReplica(t *testing.T) {
 //  4. Uncordon the workers and require ten Ready pods, generation convergence, the applied target,
 //     stable replacement UIDs, and the same member specs and actual scheduling minima.
 func Test_RR23_PCSGMemberMinAvailableChangeRecreatesReplica(t *testing.T) {
-	for _, strategy := range []grovev1beta1.UpdateStrategyType{grovev1beta1.RollingRecreateStrategy, grovev1beta1.CoherentStrategy} {
+	for _, strategy := range []grovev1beta1.UpdateStrategyType{grovev1beta1.RollingRecreateStrategy, grovev1beta1.CoherentStrategy, grovev1beta1.OnDeleteStrategy} {
 		t.Run(string(strategy), func(t *testing.T) {
 			tc, cleanup, _ := setupTest(t, testConfig{
 				workloadName: "workload2", workloadYAML: "../../yaml/workload2.yaml", workerNodes: 10, expectedPods: 10,
@@ -2375,6 +2378,7 @@ func Test_RR23_PCSGMemberMinAvailableChangeRecreatesReplica(t *testing.T) {
 			require.NoError(t, updateutils.UpdatePCSUpdateStrategy(tc, strategy))
 			before := requireReplicaSnapshot(t, tc)
 			require.Nil(t, before.PCS.Status.UpdateProgress)
+			oldDescendants := captureReplicaDescendants(t, tc)
 			beforeMembers := make([]grovev1beta1.PodClique, 2)
 			wantMinima := map[string]int32{before.PCLQ.Name: 1}
 			for i := range beforeMembers {
@@ -2396,6 +2400,7 @@ func Test_RR23_PCSGMemberMinAvailableChangeRecreatesReplica(t *testing.T) {
 			require.NoError(t, tc.Client.Patch(tc.Ctx, changed, client.MergeFrom(before.PCS)))
 			cleanupPCS, err := waitForSameIndexReplacementCleanup(tc, 0)
 			require.NoError(t, err)
+			require.NoError(t, sourceDescendantsGone(tc, oldDescendants), "cleanup acknowledgement must follow descendant deletion")
 			target := requireSchedulingTargetChanged(t, before.PCS, cleanupPCS)
 			want := expectedReplicaConfiguration{
 				StandaloneMinAvailable: 1, PCSGMinAvailable: 1, PCSGReplicas: 2,
@@ -2423,6 +2428,7 @@ func Test_RR23_PCSGMemberMinAvailableChangeRecreatesReplica(t *testing.T) {
 				Replicas: 1, Pods: 10, PCSReplicaIndices: []int{0}, Configuration: want,
 			})
 			assertReplicaResourceUIDsUnchanged(t, recreated, requireReplicaSnapshot(t, tc))
+			requireRecreatedPodCliquesAndPods(t, tc, oldDescendants)
 			for _, member := range recreatedMembers {
 				var final grovev1beta1.PodClique
 				require.NoError(t, tc.Client.Get(tc.Ctx, client.ObjectKeyFromObject(member), &final))
@@ -2500,6 +2506,63 @@ func Test_RR24_MinAvailableDecreaseAfterCompletedRecreation(t *testing.T) {
 		Replicas: 1, Pods: 10, PCSReplicaIndices: []int{0}, Configuration: want,
 	})
 	assertReplicaResourceUIDsUnchanged(t, recreated, requireReplicaSnapshot(t, tc))
+}
+
+// Test_RR25_SameIndexReplacementWaitsForDescendants holds a source PCSG member or its Pod,
+// not a directly PCS-owned resource. The cleanup marker, target creation, and applied scheduling
+// hash must remain blocked while that old descendant exists. This exercises the parent-gone,
+// descendant-present interval deterministically rather than relying on normal GC timing.
+// The fixture uses default-scheduler so KAI's extra PodGang cleanup cannot mask the missing barrier.
+func Test_RR25_SameIndexReplacementWaitsForDescendants(t *testing.T) {
+	for _, strategy := range []grovev1beta1.UpdateStrategyType{
+		grovev1beta1.RollingRecreateStrategy, grovev1beta1.CoherentStrategy, grovev1beta1.OnDeleteStrategy,
+	} {
+		for _, heldKind := range []string{"member-podclique", "member-pod"} {
+			t.Run(string(strategy)+"/"+heldKind, func(t *testing.T) {
+				tc, cleanup, _ := setupTest(t, testConfig{
+					workloadName: "workload-recreation-cleanup", workloadYAML: "../../yaml/workload-recreation-cleanup.yaml",
+					workerNodes: 3, expectedPods: 3,
+				})
+				t.Cleanup(cleanup)
+				require.NoError(t, updateutils.UpdatePCSUpdateStrategy(tc, strategy))
+				before := requireReplicaSnapshot(t, tc)
+				oldDescendants := captureReplicaDescendants(t, tc)
+				require.Len(t, oldDescendants, 5, "baseline must include both PodCliques and all three Pods")
+
+				memberName := apicommon.GeneratePodCliqueName(apicommon.ResourceNameReplica{Name: before.PCSG.Name, Replica: 0}, "pc-c")
+				var member grovev1beta1.PodClique
+				require.NoError(t, tc.Client.Get(tc.Ctx, client.ObjectKey{Namespace: tc.Namespace, Name: memberName}, &member))
+				require.True(t, metav1.IsControlledBy(&member, before.PCSG), "held member must belong to the source PCSG UID")
+				var held client.Object = &member
+				if heldKind == "member-pod" {
+					pod := requireMemberPod(t, oldDescendants, &member)
+					preserveHeldPodFinalizers(t, tc, pod)
+					held = pod
+				}
+				release, err := holdReplicaSourceCleanup(tc, held)
+				require.NoError(t, err)
+				t.Cleanup(func() { assert.NoError(t, release()) })
+
+				changed := before.PCS.DeepCopy()
+				memberTemplate := componentutils.FindPodCliqueTemplateSpecByName(changed, "pc-c")
+				require.NotNil(t, memberTemplate)
+				memberTemplate.Spec.MinAvailable = new(int32(2))
+				require.NoError(t, tc.Client.Patch(tc.Ctx, changed, client.MergeFrom(before.PCS)))
+				require.NoError(t, waitForHeldDescendantDeletion(tc, held), "source teardown must reach the held descendant")
+				require.NoError(t, checkRecreationBlockedByDescendant(tc, before, held),
+					"same-index recreation must not cross the source-cleanup barrier while an old descendant exists")
+
+				require.NoError(t, release())
+				require.NoError(t, waitForReplicaRecreationComplete(tc, 1))
+				// Check immediately at completion, before an eventual pod-count wait can hide late GC.
+				require.NoError(t, sourceDescendantsGone(tc, oldDescendants))
+				require.NoError(t, tc.WaitForPods(3))
+				requireReplicaResourceUIDsChanged(t, before, requireReplicaSnapshot(t, tc))
+				requireRecreatedPodCliquesAndPods(t, tc, oldDescendants)
+				updateutils.AssertGenerationHashConverged(tc)
+			})
+		}
+	}
 }
 
 // cordonSchedulableTestWorkers prevents fresh pods from scheduling and restores only the workers it changed.
@@ -3096,7 +3159,8 @@ func waitForRecreatedPodGangMap(
 		WaitFor(tc.Ctx, fetchPGM, predicate)
 }
 
-// requireReplicaResourceUIDsChanged checks that structural recreation replaced every replica-scoped resource.
+// requireReplicaResourceUIDsChanged checks the standalone PodClique, PCSG, and PodGangMap roots.
+// PCSG member PodCliques and Pods require separate descendant identity checks.
 func requireReplicaResourceUIDsChanged(t *testing.T, before, after replicaRecreationSnapshot) {
 	t.Helper()
 	require.NotEqual(t, before.PCLQ.UID, after.PCLQ.UID, "%s UID must change", before.PCLQ.Name)
@@ -4293,6 +4357,195 @@ func waitForWorkload2ReplicaAtGeneration(tc *testctx.TestContext, pcsReplicaInde
 		}
 		return true, nil
 	})
+}
+
+// captureReplicaDescendants captures standalone and PCSG-owned PodCliques and their Pods for PCS
+// replica 0. It excludes PCSGs and PodGangMaps, which are captured by requireReplicaSnapshot.
+func captureReplicaDescendants(t *testing.T, tc *testctx.TestContext) []client.Object {
+	t.Helper()
+	selector := client.MatchingLabels{
+		apicommon.LabelPartOfKey: tc.Workload.Name, apicommon.LabelPodCliqueSetReplicaIndex: "0",
+	}
+	var cliques grovev1beta1.PodCliqueList
+	var pods corev1.PodList
+	require.NoError(t, tc.Client.List(tc.Ctx, &cliques, client.InNamespace(tc.Namespace), selector))
+	require.NoError(t, tc.Client.List(tc.Ctx, &pods, client.InNamespace(tc.Namespace), selector))
+	require.NotEmpty(t, cliques.Items)
+	require.NotEmpty(t, pods.Items)
+	objects := make([]client.Object, 0, len(cliques.Items)+len(pods.Items))
+	for i := range cliques.Items {
+		objects = append(objects, cliques.Items[i].DeepCopy())
+	}
+	for i := range pods.Items {
+		objects = append(objects, pods.Items[i].DeepCopy())
+	}
+	return objects
+}
+
+func requireMemberPod(t *testing.T, descendants []client.Object, member *grovev1beta1.PodClique) *corev1.Pod {
+	t.Helper()
+	for _, descendant := range descendants {
+		if pod, ok := descendant.(*corev1.Pod); ok && metav1.IsControlledBy(pod, member) {
+			return pod.DeepCopy()
+		}
+	}
+	t.Fatalf("no Pod is controlled by source member %s UID %s", member.Name, member.UID)
+	return nil
+}
+
+// preserveHeldPodFinalizers prevents KWOK's fast deletion stage from stripping the test finalizer.
+// Real kubelets already preserve finalizers; only KWOK nodes need the scoped override.
+func preserveHeldPodFinalizers(t *testing.T, tc *testctx.TestContext, pod *corev1.Pod) {
+	t.Helper()
+	var node corev1.Node
+	require.NoError(t, tc.Client.Get(tc.Ctx, client.ObjectKey{Name: pod.Spec.NodeName}, &node))
+	if node.Labels["type"] != "kwok" {
+		return
+	}
+	const stageName = "pod-delete-preserve-recreation-finalizers"
+	require.NoError(t, kwok.ApplyStage(tc.Ctx, tc.Client, "../../yaml/kwok/pod-delete-preserve-recreation-finalizers.yaml"))
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(tc.Ctx), tc.Timeout)
+		defer cancel()
+		assert.NoError(t, kwok.DeleteStage(ctx, tc.Client, stageName))
+	})
+	base := pod.DeepCopy()
+	if pod.Labels == nil {
+		pod.Labels = make(map[string]string)
+	}
+	pod.Labels["e2e.grove.io/preserve-recreation-finalizers"] = "true"
+	require.NoError(t, tc.Client.Patch(tc.Ctx, pod, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})))
+}
+
+func waitForHeldDescendantDeletion(tc *testctx.TestContext, held client.Object) error {
+	return wait.PollUntilContextTimeout(tc.Ctx, 100*time.Millisecond, tc.Timeout, true, func(ctx context.Context) (bool, error) {
+		current := held.DeepCopyObject().(client.Object)
+		if err := tc.Client.Get(ctx, client.ObjectKeyFromObject(held), current); err != nil {
+			return false, fmt.Errorf("get held %T %s UID %s: %w", held, held.GetName(), held.GetUID(), err)
+		}
+		if current.GetUID() != held.GetUID() {
+			return false, fmt.Errorf("held %T %s was replaced before its deletion hold was released", held, held.GetName())
+		}
+		if !sameControllerOwner(held, current) {
+			return false, fmt.Errorf("old descendant %T %s UID %s was adopted before GC could delete it", held, held.GetName(), held.GetUID())
+		}
+		return current.GetDeletionTimestamp() != nil, nil
+	})
+}
+
+// checkRecreationBlockedByDescendant checks safety throughout several normal reconcile retries.
+// The finalizer keeps the violation observable regardless of how quickly GC deletes other resources.
+// Releasing it and requiring convergence afterwards ensures this cannot pass via a permanently stuck controller.
+func checkRecreationBlockedByDescendant(tc *testctx.TestContext, before replicaRecreationSnapshot, held client.Object) error {
+	observeUntil := time.Now().Add(15 * time.Second)
+	return wait.PollUntilContextTimeout(tc.Ctx, 100*time.Millisecond, tc.Timeout, true, func(ctx context.Context) (bool, error) {
+		current := held.DeepCopyObject().(client.Object)
+		if err := tc.Client.Get(ctx, client.ObjectKeyFromObject(held), current); err != nil {
+			return false, fmt.Errorf("get held descendant: %w", err)
+		}
+		if current.GetUID() != held.GetUID() || current.GetDeletionTimestamp() == nil {
+			return false, fmt.Errorf("deletion hold lost for %T %s UID %s", held, held.GetName(), held.GetUID())
+		}
+		if !sameControllerOwner(held, current) {
+			return false, fmt.Errorf("old descendant %T %s UID %s was reparented: owners %v -> %v", held, held.GetName(), held.GetUID(), held.GetOwnerReferences(), current.GetOwnerReferences())
+		}
+		var pcs grovev1beta1.PodCliqueSet
+		if err := tc.Client.Get(ctx, client.ObjectKeyFromObject(before.PCS), &pcs); err != nil {
+			return false, err
+		}
+		progress := findPCSReplicaUpdateSelection(pcs.Status.UpdateProgress, 0)
+		if progress == nil || progress.Replacement == nil {
+			return false, fmt.Errorf("replacement progress disappeared while old %T %s UID %s still exists", held, held.GetName(), held.GetUID())
+		}
+		if progress.Replacement.SourceCleanupCompletedAt != nil {
+			return false, fmt.Errorf("sourceCleanupCompletedAt=%s while old %T %s UID %s still exists (deletionTimestamp=%s)",
+				progress.Replacement.SourceCleanupCompletedAt, held, held.GetName(), held.GetUID(), current.GetDeletionTimestamp())
+		}
+		if progress.UpdateEndedAt != nil || pcs.Status.UpdateProgress.UpdateEndedAt != nil {
+			return false, fmt.Errorf("recreation completed while old %T %s UID %s still exists", held, held.GetName(), held.GetUID())
+		}
+		if pcs.Status.AppliedSchedulingConfigurationHash == nil || *pcs.Status.AppliedSchedulingConfigurationHash != *before.PCS.Status.AppliedSchedulingConfigurationHash {
+			return false, fmt.Errorf("applied scheduling hash advanced while old %T %s UID %s still exists", held, held.GetName(), held.GetUID())
+		}
+		for _, root := range []client.Object{before.PCLQ, before.PCSG, before.PGM} {
+			target := root.DeepCopyObject().(client.Object)
+			err := tc.Client.Get(ctx, client.ObjectKeyFromObject(root), target)
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			if err != nil {
+				return false, err
+			}
+			if target.GetUID() != root.GetUID() {
+				return false, fmt.Errorf("replacement %T %s UID %s created while old %T %s UID %s still exists",
+					target, target.GetName(), target.GetUID(), held, held.GetName(), held.GetUID())
+			}
+		}
+		return time.Now().After(observeUntil), nil
+	})
+}
+
+func sameControllerOwner(a, b client.Object) bool {
+	oldOwner, newOwner := metav1.GetControllerOf(a), metav1.GetControllerOf(b)
+	return oldOwner != nil && newOwner != nil && oldOwner.UID == newOwner.UID &&
+		oldOwner.Name == newOwner.Name && oldOwner.Kind == newOwner.Kind && oldOwner.APIVersion == newOwner.APIVersion
+}
+
+// sourceDescendantsGone deliberately does not retry: a cleanup/completion assertion must fail
+// if any old UID survives at that milestone, even if GC would eventually remove it.
+func sourceDescendantsGone(tc *testctx.TestContext, previous []client.Object) error {
+	for _, old := range previous {
+		current := old.DeepCopyObject().(client.Object)
+		err := tc.Client.Get(tc.Ctx, client.ObjectKeyFromObject(old), current)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if current.GetUID() == old.GetUID() {
+			return fmt.Errorf("old source %T %s UID %s survives cleanup (deletionTimestamp=%v)", old, old.GetName(), old.GetUID(), current.GetDeletionTimestamp())
+		}
+	}
+	return nil
+}
+
+// requireRecreatedPodCliquesAndPods rejects surviving PodClique and Pod UIDs from the pre-recreation
+// snapshot of PCS replica 0, including old objects adopted by a replacement owner. This identity check
+// covers only objects captured in previous, not source objects created after that snapshot.
+// It also checks the combined PodClique/Pod count, current controller owner UIDs, and that Pods reference
+// existing, non-terminating PodGangs. It does not check PCSG or PodGangMap recreation; callers check
+// those root UIDs separately with requireReplicaResourceUIDsChanged.
+func requireRecreatedPodCliquesAndPods(t *testing.T, tc *testctx.TestContext, previous []client.Object) {
+	t.Helper()
+	require.NoError(t, sourceDescendantsGone(tc, previous))
+	current := captureReplicaDescendants(t, tc)
+	require.Len(t, current, len(previous), "combined PodClique and Pod count must match the pre-recreation snapshot")
+	for _, obj := range current {
+		ownerRef := metav1.GetControllerOf(obj)
+		require.NotNil(t, ownerRef, "%T %s must have a controller owner", obj, obj.GetName())
+		var owner client.Object
+		switch ownerRef.Kind {
+		case apiconstants.KindPodCliqueSet:
+			owner = &grovev1beta1.PodCliqueSet{}
+		case apiconstants.KindPodCliqueScalingGroup:
+			owner = &grovev1beta1.PodCliqueScalingGroup{}
+		case apiconstants.KindPodClique:
+			owner = &grovev1beta1.PodClique{}
+		default:
+			t.Fatalf("unexpected owner kind %q for %T %s", ownerRef.Kind, obj, obj.GetName())
+		}
+		require.NoError(t, tc.Client.Get(tc.Ctx, client.ObjectKey{Namespace: obj.GetNamespace(), Name: ownerRef.Name}, owner))
+		require.Equal(t, owner.GetUID(), ownerRef.UID, "%T %s must reference the current owner incarnation", obj, obj.GetName())
+		if pod, ok := obj.(*corev1.Pod); ok {
+			podGangName := pod.Labels[apicommon.LabelPodGang]
+			require.NotEmpty(t, podGangName, "replacement Pod %s must belong to a PodGang", pod.Name)
+			var podGang groveschedulerv1alpha1.PodGang
+			require.NoError(t, tc.Client.Get(tc.Ctx, client.ObjectKey{Namespace: tc.Namespace, Name: podGangName}, &podGang),
+				"replacement Pod %s must not reference a deleted source PodGang", pod.Name)
+			require.Nil(t, podGang.DeletionTimestamp, "replacement Pod %s must not reference a terminating PodGang", pod.Name)
+		}
+	}
 }
 
 // waitForReplicaResourcesDeleted waits until no resources in the requested lists match the replica labels.
