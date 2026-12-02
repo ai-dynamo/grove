@@ -2,8 +2,7 @@
 
 ## Kubernetes compatibility
 
-The minimum tested Kubernetes version is 1.34. See the
-[compatibility matrix](../README.md#kubernetes-compatibility).
+See the [compatibility matrix](../README.md#kubernetes-compatibility) for the Kubernetes versions tested with Grove.
 
 To install Grove, you can choose one of the following options:
 - Install Grove from the published Helm charts under the [GitHub packages section](https://github.com/orgs/ai-dynamo/packages?repo_name=grove).
