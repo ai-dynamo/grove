@@ -20,9 +20,15 @@ import (
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
+	"github.com/ai-dynamo/grove/operator/internal/expect"
+	testutils "github.com/ai-dynamo/grove/operator/test/utils"
 
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/record"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 func pclqAtIndex(name, replicaIndex string, terminating bool) grovecorev1beta1.PodClique {
@@ -103,4 +109,28 @@ func TestComputeExcessPCSGReplicaIndices(t *testing.T) {
 			assert.ElementsMatch(t, tc.wantIndices, got)
 		})
 	}
+}
+
+func TestTriggerDeletionOfExcessPCSGReplicasWithTerminatingLowerReplica(t *testing.T) {
+	// Replicas 0, 2 and 3 are live and replica 1 is terminating. Scaling down to 2 must delete the PodCliques of
+	// replicas 2 and 3; counting live replicas instead of reading their indices would leave replica 3 behind.
+	sc := buildRollingUpdateSnapshot(2, 1, 1, []testReplica{
+		oldReadyReplica(0), terminatingReplica(1), oldReadyReplica(2), oldReadyReplica(3),
+	})
+	objs := []client.Object{sc.pcsg}
+	for i := range sc.existingPCLQs {
+		objs = append(objs, &sc.existingPCLQs[i])
+	}
+	cl := testutils.NewTestClientBuilder().WithObjects(objs...).Build()
+	r := _resource{client: cl, eventRecorder: record.NewFakeRecorder(64), expectationsStore: expect.NewExpectationsStore()}
+
+	require.NoError(t, r.triggerDeletionOfExcessPCSGReplicas(t.Context(), logr.Discard(), sc))
+
+	var list grovecorev1beta1.PodCliqueList
+	require.NoError(t, cl.List(t.Context(), &list, client.InNamespace(testRollingUpdateNamespace)))
+	remaining := make([]string, 0, len(list.Items))
+	for _, pclq := range list.Items {
+		remaining = append(remaining, pclq.Labels[apicommon.LabelPodCliqueScalingGroupReplicaIndex])
+	}
+	assert.ElementsMatch(t, []string{"0", "1"}, remaining, "the PodCliques of replicas 2 and 3 must be deleted")
 }
