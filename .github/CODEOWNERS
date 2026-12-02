@@ -1,5 +1,5 @@
 # Specify the default code owners for the entire repository
-*       @sanjaychatterjee @unmarshall @danbar2 @oleg-kushniriov @renormalize @shayasoolin @Ronkahn21 @kangclzjc
+*       @sanjaychatterjee @unmarshall @danbar2 @oleg-kushniriov @renormalize @shayasoolin @Ronkahn21 @kangclzjc @enoodle
 
 # API definitions and design proposals
 /operator/api/      @sanjaychatterjee @unmarshall @danbar2
