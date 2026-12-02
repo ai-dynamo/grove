@@ -8,7 +8,7 @@ require (
 	github.com/go-logr/logr v1.4.4
 	github.com/go-logr/zapr v1.3.0
 	github.com/google/go-github/v86 v86.0.0
-	github.com/kai-scheduler/KAI-scheduler v0.18.8
+	github.com/kai-scheduler/api v0.3.0
 	github.com/moby/moby/api v1.56.1
 	github.com/moby/moby/client v0.6.1
 	github.com/open-policy-agent/cert-controller v0.16.0
