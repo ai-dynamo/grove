@@ -5,3 +5,6 @@
 /operator/api/      @sanjaychatterjee @unmarshall @danbar2
 /scheduler/api/     @sanjaychatterjee @unmarshall @danbar2
 /docs/proposals/    @sanjaychatterjee @unmarshall @danbar2
+
+# Ownership rules
+/.github/CODEOWNERS @sanjaychatterjee @unmarshall @danbar2
