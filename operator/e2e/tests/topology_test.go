@@ -1745,7 +1745,7 @@ func Test_TAS21_TopologyValidationWebhooks(t *testing.T) {
 				{SchedulerName: string(configv1beta1.SchedulerNameKai), TopologyReference: "kai-topology-a"},
 				{SchedulerName: string(configv1beta1.SchedulerNameKai), TopologyReference: "kai-topology-b"},
 			},
-			errContains: []string{"spec.schedulerTopologyReferences[1].schedulerName", "Duplicate value"},
+			errContains: []string{"spec.schedulerTopologyBindings[1].schedulerName", "Duplicate value"},
 		},
 		{
 			name:   "non topology aware scheduler backend reference",
@@ -1757,7 +1757,7 @@ func Test_TAS21_TopologyValidationWebhooks(t *testing.T) {
 			refs: []corev1beta1.SchedulerTopologyBinding{
 				{SchedulerName: string(configv1beta1.SchedulerNameKube), TopologyReference: "default-topology"},
 			},
-			errContains: []string{"spec.schedulerTopologyReferences[0].schedulerName", "scheduler backend does not implement topology-aware scheduling"},
+			errContains: []string{"spec.schedulerTopologyBindings[0].schedulerName", "scheduler backend does not implement topology-aware scheduling"},
 		},
 	}
 
