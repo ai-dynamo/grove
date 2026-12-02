@@ -1,2 +1,10 @@
 # Specify the default code owners for the entire repository
-*       @unmarshall @sanjaychatterjee @gflarity @shayasoolin @Ronkahn21 @danbar2
+*       @sanjaychatterjee @unmarshall @danbar2 @oleg-kushniriov @renormalize @shayasoolin @Ronkahn21 @kangclzjc @enoodle
+
+# API definitions and design proposals
+/operator/api/      @sanjaychatterjee @unmarshall @danbar2
+/scheduler/api/     @sanjaychatterjee @unmarshall @danbar2
+/docs/proposals/    @sanjaychatterjee @unmarshall @danbar2
+
+# Ownership rules
+/.github/CODEOWNERS @sanjaychatterjee @unmarshall @danbar2
