@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
+	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 
 	groveschedulerv1alpha1 "github.com/ai-dynamo/grove/scheduler/api/core/v1alpha1"
 	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
@@ -29,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	workloadbuilder "k8s.io/component-helpers/scheduling/schedulingv1/workloadbuilder"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -36,8 +38,12 @@ import (
 
 // A clique can span several anchor epochs. Runtime membership must identify
 // both the gang and the clique; template names are only local to a Workload.
-func runtimeLeafName(gangName, cliqueName string) string {
-	return workloadTemplateName("pg", gangName+"\x00"+cliqueName)
+// Pods bind to a leaf when they are created, and the PodGroup protection
+// finalizer keeps a leaf while any non-terminal Pod references it. Keying the
+// leaf by PodClique UID gives a recreated clique a fresh leaf instead of
+// binding its Pods to the terminating leaf of its same-name predecessor.
+func runtimeLeafName(gangName, cliqueName string, cliqueUID types.UID) string {
+	return workloadTemplateName("pg", gangName+"\x00"+cliqueName+"\x00"+string(cliqueUID))
 }
 
 func runtimeCompositeName(gangName, templateName string) string {
@@ -81,11 +87,55 @@ func (b *schedulerBackend) syncWorkloadHierarchy(ctx context.Context, gang *grov
 			return fmt.Errorf("patch WAS %T %s: %w", object.existing, client.ObjectKeyFromObject(object.existing), err)
 		}
 	}
+	return b.deleteStaleLeaves(ctx, gang, objects)
+}
+
+// A PodClique recreated under a surviving PodGang gets a new leaf. Delete the
+// leaves of earlier incarnations so they stop counting toward the hierarchy;
+// the protection finalizer still keeps each one until its Pods terminate.
+func (b *schedulerBackend) deleteStaleLeaves(ctx context.Context, gang *groveschedulerv1alpha1.PodGang, objects []hierarchyObject) error {
+	desired := make(map[string]bool, len(objects))
+	for _, object := range objects {
+		if _, leaf := object.desired.(*schedulingv1beta1.PodGroup); leaf {
+			desired[object.desired.GetName()] = true
+		}
+	}
+	leaves := &schedulingv1beta1.PodGroupList{}
+	if err := b.client.List(ctx, leaves, client.InNamespace(gang.Namespace), client.MatchingLabels{apicommon.LabelPodGang: gang.Name}); err != nil {
+		return fmt.Errorf("list WAS leaves of PodGang %s: %w", client.ObjectKeyFromObject(gang), err)
+	}
+	for i := range leaves.Items {
+		leaf := &leaves.Items[i]
+		if desired[leaf.Name] || !metav1.IsControlledBy(leaf, gang) || !leaf.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if err := b.client.Delete(ctx, leaf, client.Preconditions{UID: &leaf.UID}); client.IgnoreNotFound(err) != nil {
+			return fmt.Errorf("delete stale WAS leaf %s: %w", client.ObjectKeyFromObject(leaf), err)
+		}
+	}
 	return nil
 }
 
+// cliqueUIDs maps each Grove PodGroup to the UID of its PodClique, which
+// PreparePod reads from the Pod's controller reference.
+func (b *schedulerBackend) cliqueUIDs(ctx context.Context, gang *groveschedulerv1alpha1.PodGang) (map[string]types.UID, error) {
+	uids := make(map[string]types.UID, len(gang.Spec.PodGroups))
+	for _, group := range gang.Spec.PodGroups {
+		pclq := &grovecorev1beta1.PodClique{}
+		if err := b.client.Get(ctx, client.ObjectKey{Namespace: gang.Namespace, Name: group.Name}, pclq); err != nil {
+			return nil, fmt.Errorf("get PodClique %s/%s of PodGang %s: %w", gang.Namespace, group.Name, gang.Name, err)
+		}
+		uids[group.Name] = pclq.UID
+	}
+	return uids, nil
+}
+
 func (b *schedulerBackend) readHierarchy(ctx context.Context, gang *groveschedulerv1alpha1.PodGang) ([]hierarchyObject, error) {
-	effective, err := b.withPersistedMinimums(ctx, gang)
+	uids, err := b.cliqueUIDs(ctx, gang)
+	if err != nil {
+		return nil, err
+	}
+	effective, err := b.withPersistedMinimums(ctx, gang, uids)
 	if err != nil {
 		return nil, err
 	}
@@ -93,7 +143,7 @@ func (b *schedulerBackend) readHierarchy(ctx context.Context, gang *groveschedul
 	if err != nil {
 		return nil, err
 	}
-	desired, err := materializeHierarchy(gang, workload)
+	desired, err := materializeHierarchy(gang, workload, uids)
 	if err != nil {
 		return nil, err
 	}
@@ -126,7 +176,7 @@ func (b *schedulerBackend) readHierarchy(ctx context.Context, gang *groveschedul
 
 // A released minimum is not a new zero-minimum gang. Recover only from objects
 // owned by this gang, and keep the pure mapper independent of persisted state.
-func (b *schedulerBackend) withPersistedMinimums(ctx context.Context, gang *groveschedulerv1alpha1.PodGang) (*groveschedulerv1alpha1.PodGang, error) {
+func (b *schedulerBackend) withPersistedMinimums(ctx context.Context, gang *groveschedulerv1alpha1.PodGang, uids map[string]types.UID) (*groveschedulerv1alpha1.PodGang, error) {
 	if gang == nil {
 		return nil, fmt.Errorf("PodGang must not be nil")
 	}
@@ -155,7 +205,7 @@ func (b *schedulerBackend) withPersistedMinimums(ctx context.Context, gang *grov
 			continue
 		}
 		leaf := &schedulingv1beta1.PodGroup{}
-		key := client.ObjectKey{Namespace: gang.Namespace, Name: runtimeLeafName(gang.Name, group.Name)}
+		key := client.ObjectKey{Namespace: gang.Namespace, Name: runtimeLeafName(gang.Name, group.Name, uids[group.Name])}
 		if err := b.client.Get(ctx, key, leaf); err != nil {
 			if !apierrors.IsNotFound(err) {
 				return nil, err
@@ -169,7 +219,7 @@ func (b *schedulerBackend) withPersistedMinimums(ctx context.Context, gang *grov
 	return effective, nil
 }
 
-func materializeHierarchy(gang *groveschedulerv1alpha1.PodGang, workload *schedulingv1beta1.Workload) ([]client.Object, error) {
+func materializeHierarchy(gang *groveschedulerv1alpha1.PodGang, workload *schedulingv1beta1.Workload, uids map[string]types.UID) ([]client.Object, error) {
 	cliqueNames := make(map[string]string, len(gang.Spec.PodGroups))
 	for _, group := range gang.Spec.PodGroups {
 		cliqueNames[leafTemplateName(group.Name)] = group.Name
@@ -203,7 +253,7 @@ func materializeHierarchy(gang *groveschedulerv1alpha1.PodGang, workload *schedu
 			labels[apicommon.LabelPodClique] = cliqueName
 			objects = append(objects, &schedulingv1beta1.PodGroup{
 				ObjectMeta: metav1.ObjectMeta{
-					Name: runtimeLeafName(gang.Name, cliqueName), Namespace: gang.Namespace,
+					Name: runtimeLeafName(gang.Name, cliqueName, uids[cliqueName]), Namespace: gang.Namespace,
 					OwnerReferences: []metav1.OwnerReference{*owner}, Labels: labels,
 				},
 				Spec: schedulingv1beta1.PodGroupSpec{

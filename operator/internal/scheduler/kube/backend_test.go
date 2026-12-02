@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -238,9 +239,11 @@ func TestBackend_InitWithWorkloadAPIs(t *testing.T) {
 
 func TestSyncPodGang_TemplateListLimitsWithWorkloadAPIs(t *testing.T) {
 	const testNamespace = "test-ns"
-	config := schedulertest.StartWorkloadEnvtest(t, "GenericWorkload=true,CompositePodGroup=true,TopologyAwareWorkloadScheduling=true")
+	config := schedulertest.StartWorkloadEnvtest(t, "GenericWorkload=true,CompositePodGroup=true,TopologyAwareWorkloadScheduling=true",
+		filepath.Join("..", "..", "..", "api", "core", "crds"))
 	scheme := runtime.NewScheme()
 	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, grovecorev1beta1.AddToScheme(scheme))
 	directClient, err := client.New(config, client.Options{Scheme: scheme})
 	require.NoError(t, err)
 	require.NoError(t, directClient.Create(t.Context(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testNamespace}}))
@@ -258,6 +261,14 @@ func TestSyncPodGang_TemplateListLimitsWithWorkloadAPIs(t *testing.T) {
 			groveschedulerv1alpha1.PodGroup{Name: grouped, MinReplicas: 1})
 		podGang.Spec.TopologyConstraintGroupConfigs = append(podGang.Spec.TopologyConstraintGroupConfigs,
 			groveschedulerv1alpha1.TopologyConstraintGroupConfig{Name: fmt.Sprintf("group-%d", i), PodGroupNames: []string{grouped}})
+	}
+	for _, group := range podGang.Spec.PodGroups {
+		require.NoError(t, directClient.Create(t.Context(), &grovecorev1beta1.PodClique{
+			ObjectMeta: metav1.ObjectMeta{Name: group.Name, Namespace: testNamespace},
+			Spec: grovecorev1beta1.PodCliqueSpec{RoleName: group.Name, Replicas: 1, PodSpec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "main", Image: "busybox"}},
+			}},
+		}))
 	}
 	require.NoError(t, backend.SyncPodGang(t.Context(), podGang))
 	composites := &schedulingv1alpha3.CompositePodGroupList{}

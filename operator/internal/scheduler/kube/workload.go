@@ -90,6 +90,10 @@ func workloadItemTreeForPodGang(podGang *groveschedulerv1alpha1.PodGang) (*workl
 		if podGroup.MinReplicas < 1 {
 			return nil, field.Invalid(groupPath.Child("minReplicas"), podGroup.MinReplicas, "WAS gang scheduling requires minCount >= 1")
 		}
+		// TODO: DisruptionMode defaults to Single, so preemption can leave a gang
+		// below minReplicas until TerminationDelay; All would also evict pods above
+		// it. Revisit when upstream supports both (KEP-5710 future work,
+		// https://github.com/kubernetes/kubernetes/issues/144569).
 		leafItems[podGroup.Name] = &workloadbuilder.WorkloadItem{
 			Name: leafTemplateName(podGroup.Name),
 			DefaultConfig: &workloadbuilder.SchedulingConfig{

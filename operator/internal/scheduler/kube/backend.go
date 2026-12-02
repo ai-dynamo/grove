@@ -21,6 +21,7 @@ import (
 	"time"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
+	apiconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
 	configv1beta1 "github.com/ai-dynamo/grove/operator/api/config/v1beta1"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/internal/scheduler"
@@ -30,6 +31,7 @@ import (
 	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	apivalidation "k8s.io/apimachinery/pkg/api/validation"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/tools/record"
@@ -171,7 +173,12 @@ func (b *schedulerBackend) PreparePod(pod *corev1.Pod) error {
 	if podGangName == "" {
 		return fmt.Errorf("default-scheduler gang scheduling requires pod label %q", apicommon.LabelPodGang)
 	}
-	leafName := runtimeLeafName(podGangName, podCliqueName)
+	// Membership is keyed by the PodClique incarnation; see runtimeLeafName.
+	owner := metav1.GetControllerOf(pod)
+	if owner == nil || owner.Kind != apiconstants.KindPodClique || owner.Name != podCliqueName || owner.UID == "" {
+		return fmt.Errorf("default-scheduler gang scheduling requires a controller reference to PodClique %q", podCliqueName)
+	}
+	leafName := runtimeLeafName(podGangName, podCliqueName, owner.UID)
 	pod.Spec.SchedulerName = b.name
 	pod.Spec.SchedulingGroup = &corev1.PodSchedulingGroup{
 		PodGroupName: &leafName,
