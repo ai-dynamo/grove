@@ -80,6 +80,7 @@ make kind-down
 | `No rule to make target 'deploy'` | Run the command from the `operator/` directory |
 | `unable to connect to Kubernetes` | `KUBECONFIG` is not set. Repeat the `export` line in step 3 |
 | `make kind-up` fails | Check that Docker is running |
+| `make kind-up` fails because the cluster already exists | Run `make kind-down`, then `make kind-up` again |
 
 See the [installation guide](../installation.md#troubleshooting) for more.
 
