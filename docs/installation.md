@@ -309,3 +309,6 @@ Currently the following schedulers support gang scheduling of `PodGang`s created
   - With an older KAI version, disable stale-gang eviction for the whole cluster with
     `--set-string scheduler.args.default-staleness-grace-period=-1s`.
   - See the [KAI Scheduler user guide](user-guide/kai-scheduler.md) for the KAI metadata Grove reads from a PodCliqueSet.
+- [Kueue](https://kueue.sigs.k8s.io/) v0.20.1
+  - Kueue reserves quota for a whole PodGang at admission. The scheduler then binds each Pod on its own.
+  - See the [Kueue integration user guide](user-guide/kueue-integration.md).

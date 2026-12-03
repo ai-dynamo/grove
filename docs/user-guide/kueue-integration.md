@@ -120,7 +120,7 @@ helm upgrade -i grove oci://ghcr.io/ai-dynamo/grove/grove-charts --version <vers
 
 For installation details and version selection, see the [installation guide](../installation.md).
 
-When the `kueue` profile is listed, the chart also grants the Grove operator access to Kueue Workloads and Topologies.
+When the `kueue` profile is listed, the chart also grants the Grove operator access to Kueue Workloads, Topologies, and WorkloadPriorityClasses.
 
 ### Selecting the Backend
 
@@ -146,6 +146,10 @@ config:
 
 Use a scheduler that honors [Pod scheduling gates](https://kubernetes.io/docs/concepts/scheduling-eviction/pod-scheduling-readiness/). Kueue uses a scheduling gate to hold Pods back until admission.
 
+### Allowing Kueue Through the Grove Authorizer
+
+If the Grove authorizer is enabled (`config.authorizer.enabled`), it rejects updates to Grove-managed Pods from users that are not in `config.authorizer.exemptServiceAccountUserNames`. Kueue updates the Pods to remove its scheduling gates and set node selectors, so add the Kueue controller's service account to the list. For a Kueue Helm release in `kueue-system`, it is `system:serviceaccount:kueue-system:kueue-controller-manager`. Your list replaces the chart's default list, so keep the default entries.
+
 ### Validation Behavior
 
 If the `kueue` profile is not enabled, a PCS that sets `schedulerName: kueue` is rejected at admission time.
@@ -161,6 +165,14 @@ If a ClusterTopologyBinding exists but Kueue is not installed, the Grove operato
 A PCS selects its LocalQueue with the `kueue.x-k8s.io/queue-name` label. Every PCS that uses the Kueue backend must set this label. Grove submits every Workload of the PCS to that LocalQueue.
 
 Grove rejects a PCS that does not set the label. It also rejects an update that changes or removes the label. Neither Grove nor Kueue moves an existing Workload to another queue, so a changed label would split the PCS across two queues. To move a PCS to another queue, delete and recreate it.
+
+### Workload Priority
+
+A PCS sets the priority of its Workloads with the `kueue.x-k8s.io/priority-class` label, which names a Kueue [WorkloadPriorityClass](https://kueue.sigs.k8s.io/docs/concepts/workload_priority_class/). Kueue orders and preempts Workloads by this priority, according to the ClusterQueue's `preemption` settings.
+
+Create the WorkloadPriorityClass before the PCS. Until it exists, Grove creates neither the Workloads nor the Pods of the PCS, and the operator logs `Failed to SyncPodGang`.
+
+Changing the label to another class updates the priority of the existing Workloads in place, without restarting their Pods. Kueue does not allow adding or removing the class of a Workload that has reserved quota, so adding or removing the label affects only Workloads that Grove creates later.
 
 ### Workloads and PodSets
 
@@ -200,6 +212,8 @@ Grove adds the following Kueue metadata to each Pod:
 
 A standalone PodClique, which is not part of a PCSG, can set `minAvailable` lower than `replicas`. Grove then sets the PodSet's `minCount` to `minAvailable`. If the full count does not fit, Kueue can admit the Workload with a lower count for that PodSet, down to `minAvailable`. Kueue still releases every Pod of the PodClique. The ClusterQueue then reports less usage than the Pods consume.
 
+This holds only for a ResourceFlavor without a Topology. With topology-aware placement, Kueue assigns a topology only to the admitted Pods. The other Pods stay gated on `kueue.x-k8s.io/topology` and do not start.
+
 ### Readiness and Eviction
 
 Kueue v0.20.1 enables [`waitForPodsReady`](https://kueue.sigs.k8s.io/docs/tasks/manage/setup_wait_for_pods_ready/) by default. Kueue considers a Workload ready only when all of its Pods are ready. Kueue evicts an admitted Workload in the following cases:
@@ -217,9 +231,9 @@ waitForPodsReady:
   recoveryTimeout: 15m
 ```
 
-Kueue evicts a whole Workload, not a single Pod. When one Pod stays unready past `recoveryTimeout`, Kueue deletes every Pod of the PodGang, including the healthy ones. The whole PCS replica restarts. Set `recoveryTimeout` high enough that a slow recovery of one Pod does not restart the replica.
+Kueue evicts a whole Workload, not a single Pod. When one Pod stays unready past `recoveryTimeout`, Kueue deletes every Pod of the PodGang, including the healthy ones. The whole PCS replica restarts. Set `recoveryTimeout` high enough that a slow recovery of one Pod does not restart the replica. A rolling update also makes the Workload not ready while Pods are replaced, so set `recoveryTimeout` above the time an update takes.
 
-Grove marks the Pods of each PodGang as a Kueue serving group. Kueue does not finish a serving group's Workload when its Pods complete. When Kueue evicts or preempts the Workload, it deletes the Pods. Grove then creates new Pods, and the same Workload waits in the queue for readmission.
+Grove marks the Pods of each PodGang as a Kueue serving group. Kueue does not finish a serving group's Workload when its Pods complete. When Kueue evicts or preempts the Workload, it deletes the Pods. Grove then creates new Pods, and the same Workload waits in the queue for readmission. The new Pods stay `SchedulingGated` for Kueue's requeue backoff, which starts at 60 seconds by default.
 
 Grove replaces a Workload that Kueue finishes, for example after an error, or that is deactivated (`spec.active: false`). It deletes the Workload and creates a new one with the same name, which is queued again. The new Workload starts with no requeue history. Hence deactivating a Workload, or reaching Kueue's `requeuingStrategy.backoffLimitCount`, does not stop a PCS replica. To release its quota, reduce the PCS `replicas` or delete the PCS.
 
@@ -232,6 +246,8 @@ Each Workload is owned by its PodGang. When you delete a PCS, Kubernetes garbage
 ### Topology-Aware Placement
 
 Grove creates a Kueue Topology for each ClusterTopologyBinding and recreates it when the binding's levels change. To use a Kueue Topology that is managed outside Grove instead, reference it in `schedulerTopologyBindings` with `schedulerName: kueue`. See the [topology-aware scheduling guide](topology-aware-scheduling.md#scheduler-backend-topology-binding).
+
+While a ResourceFlavor references the Kueue Topology, Kueue blocks its deletion, and a flavor's `topologyName` cannot be changed. Before you change the binding's levels, remove the flavor from every ClusterQueue and delete it. Recreate it after Grove has recreated the Topology.
 
 Grove resolves the topology request of each PodClique separately for `required` and `preferred`. For each, it uses the PodClique's own `topologyConstraint`, else its PCSG's, else the PCS's. Grove translates the domain to the node label key from the ClusterTopologyBinding. The key becomes the PodSet's `topologyRequest.required` or `topologyRequest.preferred`. Grove also adds it to the Pods as the `kueue.x-k8s.io/podset-required-topology` or `kueue.x-k8s.io/podset-preferred-topology` annotation.
 
@@ -248,7 +264,7 @@ The examples follow the shapes of the Grove [core concepts](01_core-concepts/01_
 The following PCS runs `prefill` and `decode` as standalone PodCliques in the `user-queue` LocalQueue from [Setting Up Kueue Queues](#setting-up-kueue-queues). Each PodClique sets `minAvailable` equal to `replicas`. Kueue therefore admits each PCS replica only when quota for all five Pods is free.
 
 ```yaml
-apiVersion: grove.io/v1alpha1
+apiVersion: grove.io/v1beta1
 kind: PodCliqueSet
 metadata:
   name: my-inference
@@ -300,7 +316,7 @@ kubectl apply -f my-inference.yaml
 The following PCS runs a standalone `frontend` with multi-node `prefill` and `decode` PCSGs. Each PCSG runs a leader and workers. The PodCliques of the PCSGs set `minAvailable` equal to `replicas`, as the Kueue backend requires.
 
 ```yaml
-apiVersion: grove.io/v1alpha1
+apiVersion: grove.io/v1beta1
 kind: PodCliqueSet
 metadata:
   name: my-multinode-inference
@@ -457,7 +473,7 @@ Kueue requires at least one entry in `nodeLabels` when `topologyName` is set. Se
 The following PCS runs two model instances, each with a leader and three workers. The `worker` PodClique requires its Pods to share a rack. Kueue places each `leader` Pod independently, as described in [Topology-Aware Placement](#topology-aware-placement).
 
 ```yaml
-apiVersion: grove.io/v1alpha1
+apiVersion: grove.io/v1beta1
 kind: PodCliqueSet
 metadata:
   name: my-packed-inference
@@ -661,7 +677,7 @@ The Kueue backend rejects a PCS that breaks any of the following rules when you 
 
 ### Other Limitations
 
-- **The `Coherent` update strategy is not supported.** A Coherent update splits the Pods of a PodClique across PodGroups in several PodGangs, but Grove sizes each of their PodSets for the full PodClique. Grove does not reject the strategy at admission. Use the default `RollingRecreate` strategy or `OnDelete`.
+- **The `Coherent` update strategy is not supported.** A Coherent update splits the Pods of a PodClique across PodGroups in several PodGangs, but Grove sizes each of their PodSets for the full PodClique. Grove does not reject the strategy at admission. If an update changes only some PodCliques, the old Workload keeps counting the Pods that moved and never becomes ready, so `waitForPodsReady` evicts it repeatedly and restarts the PodCliques that did not change. Use the default `RollingRecreate` strategy or `OnDelete`.
 - **Do not change PodClique `replicas` in the PCS template.** Grove does not apply the change to existing PodCliques. The Kueue backend still uses the new value for the Workloads and Pods that Grove creates later, so they no longer match the running PodCliques.
 - **An existing PCS cannot move to the Kueue backend.** `schedulerName` is immutable on a PCS. Recreate the PCS to move it to Kueue.
 - **Kueue places each PodClique independently.** A topology constraint cannot keep the PodCliques of a PodGang in one domain. See [Topology-Aware Placement](#topology-aware-placement).
