@@ -480,6 +480,10 @@ type PodCliqueScalingGroupConfig struct {
 	ResourceSharing []PCSGResourceSharingSpec `json:"resourceSharing,omitempty"`
 	// TopologyConstraint defines topology placement requirements for PodCliqueScalingGroup.
 	// Must be equal to or stricter than parent PodCliqueSet constraints.
+	// With the kueue scheduler backend, each PodClique of a replica is packed into a domain on its own, unless the
+	// backend's enablePodSetGroupTopology option is enabled. Then the replica's PodCliques are packed into one domain
+	// together, and a required constraint that Kueue cannot place as one group is rejected. See
+	// KueueSchedulerConfiguration.EnablePodSetGroupTopology for the supported shapes.
 	// +optional
 	TopologyConstraint *TopologyConstraint `json:"topologyConstraint,omitempty"`
 }
