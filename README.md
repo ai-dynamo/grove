@@ -101,7 +101,7 @@ You pick the backend per PodCliqueSet with `podSpec.schedulerName`, and Grove tr
 | [Kueue](docs/proposals/704-kueue-tas-integration/README.md) | `kueue` | one Workload per PodGang | label `kueue.x-k8s.io/queue-name` (required) | `autoScalingConfig` on a PodClique |
 | Kubernetes default scheduler | `default-scheduler` (by default, also used when unset) | none yet | none | all-or-nothing gang placement and topology constraints ([in progress](docs/installation.md#default-kubernetes-scheduler)) |
 
-With the default scheduler, Grove still manages the hierarchy, startup order, and scaling, but pods are placed one at a time. [Supported Schedulers](docs/installation.md#supported-schedulers) covers setup and the specialized `lpx-scheduler` profile, and more backends are on the [roadmap](#roadmap). You can scale each level on its own: `kubectl scale pcs` copies the whole system, `kubectl scale pcsg` adds prefill instances, and `kubectl scale pclq` adds pods to one role.
+With the default scheduler, Grove still manages the hierarchy, startup order, and scaling, but pods are placed one at a time. More backends are on the [roadmap](#roadmap). You can scale each level on its own: `kubectl scale pcs` copies the whole system, `kubectl scale pcsg` adds prefill instances, and `kubectl scale pclq` adds pods to one role.
 
 **→ [How Grove schedules a multi-node workload](docs/user-guide/01_core-concepts/how-grove-schedules.md)** builds the full spec one requirement at a time.
 
