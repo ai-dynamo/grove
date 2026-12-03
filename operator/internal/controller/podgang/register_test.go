@@ -16,6 +16,7 @@ package podgang
 
 import (
 	"context"
+	"maps"
 	"testing"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
@@ -173,9 +174,7 @@ func TestPodGangChangePredicate(t *testing.T) {
 			}
 			if tc.labelsChanged {
 				newPG.SetLabels(map[string]string{"example.com/mirrored-from-pcs": "changed"})
-				for k, v := range oldPG.GetLabels() {
-					newPG.Labels[k] = v
-				}
+				maps.Copy(newPG.Labels, oldPG.GetLabels())
 			}
 			if tc.alreadyTerminating {
 				now := metav1.Now()

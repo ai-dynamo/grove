@@ -58,7 +58,7 @@ func TestUserLabelsOverrideChartLabels(t *testing.T) {
 	for _, tt := range tests {
 		set = append(set, tt.values+".labels.release="+tt.values)
 	}
-	values := map[string]interface{}{}
+	values := map[string]any{}
 	require.NoError(t, strvals.ParseInto(strings.Join(set, ","), values))
 	manifests := renderChart(t, values)
 

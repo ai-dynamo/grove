@@ -1067,9 +1067,7 @@ func TestBackend_SyncPodGang_SetsPreemptibilityFromPodCliqueSet(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			pcs := newPodCliqueSet("preemptibility-pcs", "team-a", podCliqueTemplateWithQueue("worker", ""))
-			for k, v := range tt.labels {
-				pcs.Labels[k] = v
-			}
+			maps.Copy(pcs.Labels, tt.labels)
 			pcs.Annotations = tt.annotations
 			podGang := testutils.NewPodGangBuilder("preemptibility-podgang", "default").
 				WithPodGroup("worker", 1).
