@@ -97,21 +97,25 @@ Each item links to its Grove Enhancement Proposal (GREP) or tracking issue, whic
 
 ### In Progress
 
-- Training and RL workloads: terminal states, termination, and restart policies ([#397](https://github.com/ai-dynamo/grove/issues/397), [GREP-0877](https://github.com/ai-dynamo/grove/pull/878))
+- Split `minAvailable` into separate admission, update, and termination minimums, and make it mutable ([#836](https://github.com/ai-dynamo/grove/issues/836), [#889](https://github.com/ai-dynamo/grove/issues/889))
+- PodCliqueSet replica `maxSurge` and `maxUnavailable` ([#890](https://github.com/ai-dynamo/grove/issues/890), [#888](https://github.com/ai-dynamo/grove/issues/888)), which build on the `minAvailable` split
+- Hierarchical topology constraints
+- Terminal states, termination, and restart policies for training and RL workloads ([#397](https://github.com/ai-dynamo/grove/issues/397), [GREP-0877](https://github.com/ai-dynamo/grove/pull/878))
 - Kueue integration hardening and user guide ([#911](https://github.com/ai-dynamo/grove/issues/911))
 - Workload-aware scheduling ([#854](https://github.com/ai-dynamo/grove/issues/854))
 - `kubectl-grove` CLI and agent skills ([GREP-373](https://github.com/ai-dynamo/grove/issues/373))
 - Scale-to-zero component hibernation ([GREP-0677](https://github.com/ai-dynamo/grove/pull/686)) and steerable scale-in ([GREP-970](https://github.com/ai-dynamo/grove/pull/971))
 - Observability: gated-pod reasons, workload metrics, dashboards ([#904](https://github.com/ai-dynamo/grove/issues/904))
 - Larger-scale deployments ([#940](https://github.com/ai-dynamo/grove/issues/940))
+- Version-pinned routing for llm-d ([GREP-0947](https://github.com/ai-dynamo/grove/pull/1001))
 
 ### Exploring
 
 - Snapshot capture and restore ([GREP-1020](https://github.com/ai-dynamo/grove/issues/1020))
-- Version-pinned routing ([GREP-0947](https://github.com/ai-dynamo/grove/pull/1001))
 - External scheduler integration ([GREP-787](https://github.com/ai-dynamo/grove/pull/794))
 - Rollout stabilization window ([#950](https://github.com/ai-dynamo/grove/issues/950))
 - Third-party CRD support
+- Framework integrations such as Ray, Kubeflow Trainer, and RL frameworks
 
 Have a use case that isn't covered? Open a [GitHub Issue](https://github.com/ai-dynamo/grove/issues) or start a [discussion](https://github.com/ai-dynamo/grove/discussions).
 
