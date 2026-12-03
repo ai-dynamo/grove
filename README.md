@@ -136,41 +136,56 @@ Grove turns this into `PodGang` resources that tell the configured scheduler whi
 
 ## Roadmap
 
-Each item links to its Grove Enhancement Proposal (GREP) or tracking issue, which hold the current status.
+✅ Shipped · 🚧 In progress · 🔭 Exploring. Each item links to its Grove Enhancement Proposal (GREP) or tracking issue, which hold the current status.
 
-### Shipped
+### Scheduling and placement
 
-- Hierarchical gang scheduling, multi-level horizontal autoscaling, startup ordering, rolling updates
-- Topology-aware scheduling ([GREP-244](docs/proposals/244-topology-aware-scheduling/README.md), [guide](docs/user-guide/topology-aware-scheduling.md)), preferred topology packing ([GREP-0368](docs/proposals/0368-preferred-topology-constraint/README.md)), and multiple cluster topologies ([#369](https://github.com/ai-dynamo/grove/issues/369))
-- Beta API: `grove.io/v1beta1` in v0.2.0-beta1 ([release notes](docs/release-notes/v0.2.0-beta1.md), [upgrade guide](docs/user-guide/upgrading-to-v1beta1-v0.2.0-beta1.md))
-- Scheduler backend framework ([GREP-375](docs/proposals/375-scheduler-backend-framework/README.md)) with KAI ([GREP-525](docs/proposals/525-KAI-Scheduler-Backend/README.md), [guide](docs/user-guide/kai-scheduler.md)), Volcano ([GREP-376](docs/proposals/376-volcano-scheduler-backend/README.md)), and Kueue ([GREP-704](docs/proposals/704-kueue-tas-integration/README.md)) backends
-- Automatic MNNVL ([GREP-417](docs/proposals/417-auto-mnnvl/README.md), [guide](docs/user-guide/auto-mnnvl.md))
-- Hierarchical resource sharing ([GREP-390](docs/proposals/390-hierarchical-resource-sharing/README.md))
-- `OnDelete` and coherent update strategies ([GREP-291](docs/proposals/291-ondelete-update/README.md), [GREP-393](docs/proposals/393-coherent-rolling-updates/README.md))
-- Automated CRD upgrades ([GREP-436](docs/proposals/436-crd-upgrader/README.md))
+Place every part of a workload together, on the right hardware, with the scheduler you already run.
 
-### In Progress
+- ✅ Hierarchical gang scheduling and startup ordering
+- ✅ Topology-aware scheduling ([GREP-244](docs/proposals/244-topology-aware-scheduling/README.md), [guide](docs/user-guide/topology-aware-scheduling.md)), preferred topology packing ([GREP-0368](docs/proposals/0368-preferred-topology-constraint/README.md)), and multiple cluster topologies ([#369](https://github.com/ai-dynamo/grove/issues/369))
+- ✅ Automatic MNNVL ([GREP-417](docs/proposals/417-auto-mnnvl/README.md), [guide](docs/user-guide/auto-mnnvl.md)) and hierarchical resource sharing ([GREP-390](docs/proposals/390-hierarchical-resource-sharing/README.md))
+- ✅ Scheduler backend framework ([GREP-375](docs/proposals/375-scheduler-backend-framework/README.md)) with KAI ([GREP-525](docs/proposals/525-KAI-Scheduler-Backend/README.md), [guide](docs/user-guide/kai-scheduler.md)), Volcano ([GREP-376](docs/proposals/376-volcano-scheduler-backend/README.md)), and Kueue ([GREP-704](docs/proposals/704-kueue-tas-integration/README.md)) backends
+- 🚧 Hierarchical topology constraints ([#756](https://github.com/ai-dynamo/grove/issues/756))
+- 🚧 Kueue integration hardening and user guide ([#911](https://github.com/ai-dynamo/grove/issues/911))
+- 🚧 Gang scheduling with the default Kubernetes scheduler through workload-aware scheduling ([GREP-531](docs/proposals/531-default-scheduler-hierarchical-scheduling/README.md), [#854](https://github.com/ai-dynamo/grove/issues/854))
+- 🔭 Koordinator backend ([GREP-537](https://github.com/ai-dynamo/grove/pull/562)) and external scheduler integration ([GREP-787](https://github.com/ai-dynamo/grove/pull/794))
 
-- Split `minAvailable` into separate admission, update, and termination minimums, and make it mutable ([#836](https://github.com/ai-dynamo/grove/issues/836), [#889](https://github.com/ai-dynamo/grove/issues/889))
-- PodCliqueSet replica `maxSurge` and `maxUnavailable` ([#890](https://github.com/ai-dynamo/grove/issues/890), [#888](https://github.com/ai-dynamo/grove/issues/888)), which build on the `minAvailable` split
-- Hierarchical topology constraints ([#756](https://github.com/ai-dynamo/grove/issues/756))
-- Terminal states, termination, and restart policies for training and RL workloads ([#397](https://github.com/ai-dynamo/grove/issues/397), [GREP-0877](https://github.com/ai-dynamo/grove/pull/878))
-- Kueue integration hardening and user guide ([#911](https://github.com/ai-dynamo/grove/issues/911))
-- Gang scheduling with the default Kubernetes scheduler through workload-aware scheduling ([GREP-531](docs/proposals/531-default-scheduler-hierarchical-scheduling/README.md), [#854](https://github.com/ai-dynamo/grove/issues/854))
-- `kubectl-grove` CLI and agent skills ([GREP-373](https://github.com/ai-dynamo/grove/issues/373))
-- Scale-to-zero component hibernation ([GREP-0677](https://github.com/ai-dynamo/grove/pull/686)) and steerable scale-in ([GREP-970](https://github.com/ai-dynamo/grove/pull/971))
-- Observability: gated-pod reasons, workload metrics, dashboards ([#904](https://github.com/ai-dynamo/grove/issues/904))
-- Larger-scale deployments ([#940](https://github.com/ai-dynamo/grove/issues/940))
-- Version-pinned routing for llm-d ([GREP-0947](https://github.com/ai-dynamo/grove/pull/1001))
+### Updates and scaling
 
-### Exploring
+Change and resize running workloads without breaking the gangs they depend on.
 
-- Snapshot capture and restore ([GREP-1020](https://github.com/ai-dynamo/grove/issues/1020))
-- Koordinator scheduler backend ([GREP-537](https://github.com/ai-dynamo/grove/pull/562))
-- External scheduler integration ([GREP-787](https://github.com/ai-dynamo/grove/pull/794))
-- Rollout stabilization window ([#950](https://github.com/ai-dynamo/grove/issues/950))
-- Third-party CRD support
-- Framework integrations such as Ray, Kubeflow Trainer, and RL frameworks
+- ✅ Multi-level horizontal autoscaling
+- ✅ Rolling, `OnDelete`, and coherent update strategies ([GREP-291](docs/proposals/291-ondelete-update/README.md), [GREP-393](docs/proposals/393-coherent-rolling-updates/README.md))
+- 🚧 Split `minAvailable` into separate admission, update, and termination minimums, and make it mutable ([#836](https://github.com/ai-dynamo/grove/issues/836), [#889](https://github.com/ai-dynamo/grove/issues/889))
+- 🚧 PodCliqueSet replica `maxSurge` and `maxUnavailable` ([#890](https://github.com/ai-dynamo/grove/issues/890), [#888](https://github.com/ai-dynamo/grove/issues/888)), which build on the `minAvailable` split
+- 🚧 Scale-to-zero component hibernation ([GREP-0677](https://github.com/ai-dynamo/grove/pull/686)) and steerable scale-in ([GREP-970](https://github.com/ai-dynamo/grove/pull/971))
+- 🔭 Rollout stabilization window ([#950](https://github.com/ai-dynamo/grove/issues/950))
+
+### Training and RL
+
+Run training jobs and mixed training/serving pipelines on the same primitives as inference.
+
+- 🚧 Terminal states, termination, and restart policies ([#397](https://github.com/ai-dynamo/grove/issues/397), [GREP-0877](https://github.com/ai-dynamo/grove/pull/878))
+- 🔭 Integrations with Ray, Kubeflow Trainer, and RL frameworks
+
+### Ecosystem
+
+Let other frameworks and controllers build on Grove.
+
+- 🚧 Version-pinned routing for llm-d ([GREP-0947](https://github.com/ai-dynamo/grove/pull/1001))
+- 🔭 Third-party CRD support
+
+### Operations
+
+Make Grove easy to upgrade, inspect, and run at scale.
+
+- ✅ Beta API: `grove.io/v1beta1` in v0.2.0-beta1 ([release notes](docs/release-notes/v0.2.0-beta1.md), [upgrade guide](docs/user-guide/upgrading-to-v1beta1-v0.2.0-beta1.md))
+- ✅ Automated CRD upgrades ([GREP-436](docs/proposals/436-crd-upgrader/README.md))
+- 🚧 `kubectl-grove` CLI and agent skills ([GREP-373](https://github.com/ai-dynamo/grove/issues/373))
+- 🚧 Observability: gated-pod reasons, workload metrics, dashboards ([#904](https://github.com/ai-dynamo/grove/issues/904))
+- 🚧 Larger-scale deployments ([#940](https://github.com/ai-dynamo/grove/issues/940))
+- 🔭 Snapshot capture and restore ([GREP-1020](https://github.com/ai-dynamo/grove/issues/1020))
 
 Have a use case that isn't covered? Open a [GitHub Issue](https://github.com/ai-dynamo/grove/issues) or start a [discussion](https://github.com/ai-dynamo/grove/discussions).
 
