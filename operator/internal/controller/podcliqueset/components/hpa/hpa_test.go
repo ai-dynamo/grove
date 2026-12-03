@@ -18,6 +18,8 @@ import (
 	"context"
 	"testing"
 
+	"github.com/go-logr/logr"
+
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	"github.com/ai-dynamo/grove/operator/api/common/constants"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
@@ -26,12 +28,14 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 var (
@@ -258,4 +262,67 @@ func TestBuildResource(t *testing.T) {
 				"ScaleTargetRef Name should be correctly set")
 		})
 	}
+}
+
+// TestBuildResourceMetrics checks that an empty metrics list is set to the API server default and
+// that explicit metrics are kept.
+func TestBuildResourceMetrics(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, grovecorev1beta1.AddToScheme(scheme))
+	r := &_resource{scheme: scheme}
+	pcs := testutils.NewPodCliqueSetBuilder("test-pcs", "default", pcsUID).Build()
+	memoryMetrics := []autoscalingv2.MetricSpec{{
+		Type: autoscalingv2.ResourceMetricSourceType,
+		Resource: &autoscalingv2.ResourceMetricSource{
+			Name:   corev1.ResourceMemory,
+			Target: autoscalingv2.MetricTarget{Type: autoscalingv2.UtilizationMetricType, AverageUtilization: ptr.To(int32(60))},
+		},
+	}}
+
+	hpa := emptyHPA(client.ObjectKey{Namespace: "default", Name: "test-hpa"})
+	require.NoError(t, r.buildResource(pcs, hpa, hpaInfo{scaleConfig: grovecorev1beta1.AutoScalingConfig{MinReplicas: ptr.To(int32(1)), MaxReplicas: 3}}))
+	assert.Equal(t, defaultMetrics(), hpa.Spec.Metrics)
+
+	hpa = emptyHPA(client.ObjectKey{Namespace: "default", Name: "test-hpa"})
+	require.NoError(t, r.buildResource(pcs, hpa, hpaInfo{scaleConfig: grovecorev1beta1.AutoScalingConfig{MinReplicas: ptr.To(int32(1)), MaxReplicas: 3, Metrics: memoryMetrics}}))
+	assert.Equal(t, memoryMetrics, hpa.Spec.Metrics)
+}
+
+// TestCreateOrUpdateHPADoesNotPatchServerDefaultedMetrics checks that an unchanged HPA whose
+// metrics were filled in by the API server is not patched again on every sync.
+func TestCreateOrUpdateHPADoesNotPatchServerDefaultedMetrics(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, grovecorev1beta1.AddToScheme(scheme))
+	require.NoError(t, autoscalingv2.AddToScheme(scheme))
+	pcs := testutils.NewPodCliqueSetBuilder("test-pcs", "default", pcsUID).Build()
+	info := hpaInfo{
+		replicaIndex:            0,
+		objectKey:               client.ObjectKey{Namespace: "default", Name: "test-pcs-0-frontend"},
+		targetScaleResourceKind: constants.KindPodClique,
+		targetScaleResourceName: "test-pcs-0-frontend",
+		scaleConfig:             grovecorev1beta1.AutoScalingConfig{MinReplicas: ptr.To(int32(1)), MaxReplicas: 3},
+	}
+	// The HPA as the API server stores it after creating it with no metrics.
+	stored := emptyHPA(info.objectKey)
+	require.NoError(t, (&_resource{scheme: scheme}).buildResource(pcs, stored, info))
+	stored.Spec.Metrics = []autoscalingv2.MetricSpec{{
+		Type: autoscalingv2.ResourceMetricSourceType,
+		Resource: &autoscalingv2.ResourceMetricSource{
+			Name:   corev1.ResourceCPU,
+			Target: autoscalingv2.MetricTarget{Type: autoscalingv2.UtilizationMetricType, AverageUtilization: ptr.To(int32(80))},
+		},
+	}}
+	patches := 0
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(stored).WithInterceptorFuncs(interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			patches++
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	}).Build()
+	r := &_resource{client: cl, scheme: scheme}
+
+	for range 2 {
+		require.NoError(t, r.doCreateOrUpdateHPA(context.Background(), logr.Discard(), pcs, info))
+	}
+	assert.Zero(t, patches)
 }

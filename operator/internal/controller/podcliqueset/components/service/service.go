@@ -198,11 +198,12 @@ func (r _resource) buildResource(svc *corev1.Service, pcs *grovecorev1beta1.PodC
 	if pcs.Spec.Template.HeadlessServiceConfig != nil {
 		publishNotReadyAddresses = pcs.Spec.Template.HeadlessServiceConfig.PublishNotReadyAddresses
 	}
-	svc.Spec = corev1.ServiceSpec{
-		Selector:                 getLabelSelectorForPodsInAPodCliqueSetReplica(pcs.Name, pcsReplicaIndex),
-		ClusterIP:                "None",
-		PublishNotReadyAddresses: publishNotReadyAddresses,
-	}
+	// Set only the fields Grove owns. Replacing the whole spec would drop the fields the API server
+	// defaults (type, sessionAffinity, clusterIPs, ipFamilies, ipFamilyPolicy, internalTrafficPolicy),
+	// so every sync would see a diff and send a no-op PATCH for each headless Service.
+	svc.Spec.Selector = getLabelSelectorForPodsInAPodCliqueSetReplica(pcs.Name, pcsReplicaIndex)
+	svc.Spec.ClusterIP = corev1.ClusterIPNone
+	svc.Spec.PublishNotReadyAddresses = publishNotReadyAddresses
 
 	if err := controllerutil.SetControllerReference(pcs, svc, r.scheme); err != nil {
 		return err
