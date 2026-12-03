@@ -2,7 +2,7 @@
 
 This page walks through one workload to show how deployment requirements map to Grove's API: gang placement, startup order, scaling units, topology, autoscaling, and recovery.
 
-> The spec here explains the API rather than being ready to apply: it uses placeholder images, and it assumes KAI Scheduler with a queue and a ClusterTopologyBinding named `gpu-fabric`. To run a complete pipeline on a local cluster, see [Example 5 in the takeaways](04_takeaways.md#example-5-complete-inference-pipeline).
+> The spec here explains the API rather than being ready to apply: it uses placeholder images, and it is written for KAI Scheduler with a queue and a ClusterTopologyBinding named `gpu-fabric`. [Other schedulers](#run-it-on-another-scheduler) need small changes. To run a complete pipeline on a local cluster, see [Example 5 in the takeaways](04_takeaways.md#example-5-complete-inference-pipeline).
 
 Say you're deploying the prefill part of a disaggregated LLM serving stack: a lightweight frontend plus prefill instances, where the model is too big for one node, so each instance is a leader plus four workers with 8 GPUs each. This page builds the PodCliqueSet one requirement at a time, then shows what Grove creates from it and how it reaches the scheduler.
 
@@ -126,7 +126,7 @@ spec:
             containers:
               - name: worker
                 image: my-engine:latest
-                resources: {limits: {nvidia.com/gpu: 8}}
+                resources: {limits: {nvidia.com/gpu: 8}}   # use your accelerator's resource name
       - name: prefill-leader
         spec:
           roleName: leader
@@ -138,7 +138,7 @@ spec:
             containers:
               - name: leader
                 image: my-engine:latest
-                resources: {limits: {nvidia.com/gpu: 8}}
+                resources: {limits: {nvidia.com/gpu: 8}}   # use your accelerator's resource name
     podCliqueScalingGroups:
       # One prefill instance = 1 leader + 4 workers, scaled as a unit.
       - name: prefill
@@ -149,6 +149,8 @@ spec:
           pack:
             required: rack        # each instance's pods share a rack; inherits topologyName
 ```
+
+## What Grove creates and how it reaches the scheduler
 
 From this one object, Grove creates the cliques, the scaling group, and two PodGangs. PodGang 1 holds the minimum the system needs to start: at least 1 frontend pod and one full prefill instance. Grove doesn't place pods itself: it feeds the PodGangs to the scheduler backend chosen by `schedulerName`, one gang at a time.
 
@@ -167,18 +169,40 @@ flowchart TD
   end
   G1 -->|"sent first"| BELT
   G2 -->|"sent once PodGang 1 is placed"| BELT
-  subgraph BELT["Scheduler (KAI Scheduler in this example)"]
+  subgraph BELT["Scheduler backend, chosen by schedulerName"]
     direction LR
     IN["receives the PodGang as its own gang object"] --> PLACE["places each gang's required pods together or not at all, within topology constraints"] --> BIND["pods bound to nodes"]
   end
   style BELT stroke-width:4px
 ```
 
-Each pod waits behind a scheduling gate until its PodGang is handed to the scheduler, so the scheduler never sees part of a gang on its own. The backend translates each PodGang into the scheduler's own format, a PodGroup for KAI Scheduler and Volcano or a Workload for Kueue. Backends support different parts of the API: Volcano rejects topology constraints and Kueue rejects autoscaling on a PodClique, so this spec as written needs KAI Scheduler. See [Supported Schedulers](../../installation.md#supported-schedulers) for what each backend accepts.
+Each pod waits behind a scheduling gate until its PodGang is handed to the scheduler, so the scheduler never sees part of a gang on its own. The backend translates each PodGang into the scheduler's own format, a PodGroup for KAI Scheduler and Volcano or a Workload for Kueue.
 
 You can scale each level on its own: `kubectl scale pcs` copies the whole system, `kubectl scale pcsg` adds prefill instances, and `kubectl scale pclq` adds pods to one role. A decode stage would be one more scaling group in the same spec.
 
-This example assumes KAI Scheduler with topology-aware scheduling enabled; see the [KAI](../kai-scheduler.md) and [topology-aware scheduling](../topology-aware-scheduling.md) guides. The API types are [PodCliqueSet](../../../operator/api/core/v1beta1/podcliqueset.go), [PodClique](../../../operator/api/core/v1beta1/podclique.go), [PodCliqueScalingGroup](../../../operator/api/core/v1beta1/scalinggroup.go), and [PodGang](../../../scheduler/api/core/v1alpha1/podgang.go).
+## Run it on another scheduler
+
+Backends support different parts of the API, so the spec above, written for KAI Scheduler, needs a few changes on another backend:
+
+**On Volcano**, set `schedulerName: volcano` on every clique and remove the `topologyConstraint` blocks, which the Volcano backend doesn't support yet. Pick a queue with an annotation, or leave it out to use the `default` queue:
+
+```yaml
+metadata:
+  annotations:
+    scheduling.grove.io/volcano-queue: my-queue
+```
+
+**On Kueue**, set `schedulerName: kueue` on every clique and name a local queue with a label. Grove creates one Kueue Workload per PodGang. Kueue doesn't accept `autoScalingConfig` on a PodClique, so move the frontend's autoscaling into a PodCliqueScalingGroup or drop it:
+
+```yaml
+metadata:
+  labels:
+    kueue.x-k8s.io/queue-name: my-queue
+```
+
+The gang structure, startup order, and scaling groups stay the same on every backend. See [Supported Schedulers](../../installation.md#supported-schedulers) for each backend's setup.
+
+For KAI Scheduler with topology-aware scheduling, see the [KAI](../kai-scheduler.md) and [topology-aware scheduling](../topology-aware-scheduling.md) guides. The API types are [PodCliqueSet](../../../operator/api/core/v1beta1/podcliqueset.go), [PodClique](../../../operator/api/core/v1beta1/podclique.go), [PodCliqueScalingGroup](../../../operator/api/core/v1beta1/scalinggroup.go), and [PodGang](../../../scheduler/api/core/v1alpha1/podgang.go).
 
 ## Next
 

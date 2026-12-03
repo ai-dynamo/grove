@@ -8,7 +8,7 @@
 
 Grove is a Kubernetes API for running multi-pod AI workloads, such as disaggregated inference, distributed training, and RL pipelines, as one unit. You describe every component of the system in a single custom resource, and Grove schedules, starts, scales, and places those components together.
 
-Frameworks and platforms such as Dynamo, llm-d, Ray, verl, Megatron-LM, and Kubeflow Trainer can generate Grove resources, so platform teams support them all without writing scheduler-specific controllers.
+Frameworks and platforms such as Dynamo, Kubeflow Trainer, llm-d, Megatron-LM, Ray, and verl can generate Grove resources, so platform teams support them all without writing scheduler-specific controllers.
 
 ## Why Grove
 
@@ -17,8 +17,7 @@ Kubernetes schedules and scales individual pods. AI workloads need more:
 - **Multi-pod scaling units** - A model instance or training job often spans many pods across many nodes. Grove scales that whole group as one unit, at several levels.
 - **Hierarchical gang scheduling** - Grove schedules the pods a workload needs together or not at all, so partial placements don't sit idle or deadlock. This works at multiple levels, from leader/worker groups up to a full prefill/decode/routing pipeline.
 - **Startup ordering** - Components can declare which others must be ready before they start, for example workers before an MPI leader.
-- **Topology-aware placement** - Grove packs tightly coupled pods into the same network domain, such as an NVLink domain, to cut communication overhead.
-- **Automatic MNNVL setup** - Grove can wire up multi-node NVLink resources for workloads that opt in.
+- **Topology-aware placement** - Grove packs tightly coupled pods into the same network domain, such as a rack, a zone, or an accelerator interconnect domain, to cut communication overhead. On multi-node NVLink systems it can also set up the interconnect for workloads that opt in.
 - **Your choice of scheduler** - Grove expresses gangs as scheduler-neutral `PodGang` resources. Gang-scheduling backends for KAI Scheduler, Volcano, and Kueue ship today, with more on the [roadmap](#roadmap).
 
 ## Install
@@ -93,7 +92,15 @@ flowchart TD
   style BELT stroke-width:4px
 ```
 
-Grove translates each PodGang for the backend you choose, such as KAI Scheduler, Volcano, or Kueue. Backends support different parts of the API; see [Supported Schedulers](docs/installation.md#supported-schedulers). You can scale each level on its own: `kubectl scale pcs` copies the whole system, `kubectl scale pcsg` adds prefill instances, and `kubectl scale pclq` adds pods to one role.
+You pick the backend per PodCliqueSet with `podSpec.schedulerName`, and Grove translates each PodGang into that scheduler's own gang object:
+
+| Backend | `schedulerName` | Gang object | Queue | Not supported yet |
+| :--- | :--- | :--- | :--- | :--- |
+| [KAI Scheduler](docs/user-guide/kai-scheduler.md) | `kai-scheduler` | PodGroup | label `kai.scheduler/queue` (required) | |
+| [Volcano](docs/proposals/376-volcano-scheduler-backend/README.md) | `volcano` | PodGroup | annotation `scheduling.grove.io/volcano-queue` (defaults to `default`) | `topologyConstraint` |
+| [Kueue](docs/proposals/704-kueue-tas-integration/README.md) | `kueue` | Workload | label `kueue.x-k8s.io/queue-name` (required) | `autoScalingConfig` on a PodClique |
+
+More backends are on the [roadmap](#roadmap). You can scale each level on its own: `kubectl scale pcs` copies the whole system, `kubectl scale pcsg` adds prefill instances, and `kubectl scale pclq` adds pods to one role.
 
 **→ [How Grove schedules a multi-node workload](docs/user-guide/01_core-concepts/how-grove-schedules.md)** builds the full spec one requirement at a time.
 
@@ -101,7 +108,7 @@ Grove translates each PodGang for the backend you choose, such as KAI Scheduler,
 
 ## Example Use Cases
 
-- **Multi-node, disaggregated inference for large models** ***(Dynamo, llm-d, SGLang, etc.)***: [Visualization](docs/assets/multinode-disaggregated.excalidraw.png)
+- **Multi-node, disaggregated inference for large models** ***(Dynamo, llm-d, SGLang, vLLM, etc.)***: [Visualization](docs/assets/multinode-disaggregated.excalidraw.png)
 - **Distributed training jobs** ***(Megatron-LM, PyTorch Distributed, Kubeflow Trainer, etc.)***
 - **RL and hybrid training/serving pipelines** ***(verl, Ray, etc.)***
 - **Single-node, disaggregated inference**: [Visualization](docs/assets/singlenode-disaggregated.excalidraw.png)
