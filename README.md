@@ -99,8 +99,9 @@ You pick the backend per PodCliqueSet with `podSpec.schedulerName`, and Grove tr
 | [KAI Scheduler](docs/user-guide/kai-scheduler.md) | `kai-scheduler` | PodGroup | label `kai.scheduler/queue` (required) | |
 | [Volcano](docs/proposals/376-volcano-scheduler-backend/README.md) | `volcano` | PodGroup | annotation `scheduling.grove.io/volcano-queue` (defaults to `default`) | `topologyConstraint` |
 | [Kueue](docs/proposals/704-kueue-tas-integration/README.md) | `kueue` | Workload | label `kueue.x-k8s.io/queue-name` (required) | `autoScalingConfig` on a PodClique |
+| Kubernetes default scheduler | `default-scheduler`, or leave unset | none yet | none | all-or-nothing gang placement and topology constraints ([in progress](docs/proposals/531-default-scheduler-hierarchical-scheduling/README.md)) |
 
-More backends are on the [roadmap](#roadmap). You can scale each level on its own: `kubectl scale pcs` copies the whole system, `kubectl scale pcsg` adds prefill instances, and `kubectl scale pclq` adds pods to one role.
+With the default scheduler, Grove still manages the hierarchy, startup order, and scaling, but pods are placed one at a time. More backends are on the [roadmap](#roadmap). You can scale each level on its own: `kubectl scale pcs` copies the whole system, `kubectl scale pcsg` adds prefill instances, and `kubectl scale pclq` adds pods to one role.
 
 **→ [How Grove schedules a multi-node workload](docs/user-guide/01_core-concepts/how-grove-schedules.md)** builds the full spec one requirement at a time.
 
