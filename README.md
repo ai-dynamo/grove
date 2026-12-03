@@ -215,7 +215,7 @@ flowchart TD
   style BELT stroke-width:4px
 ```
 
-Until its gang is placed, every pod waits behind a scheduling gate, so no part of a gang can start on its own. The backend translates each PodGang into the scheduler's own format, a PodGroup for KAI Scheduler and Volcano or a Workload for Kueue. Because the scheduler only ever receives PodGangs, you switch between KAI Scheduler, Volcano, and Kueue by changing `schedulerName`, within each backend's requirements (see [Supported Schedulers](docs/installation.md#supported-schedulers)).
+Each pod waits behind a scheduling gate until its PodGang is handed to the scheduler, so the scheduler never sees part of a gang on its own. The backend translates each PodGang into the scheduler's own format, a PodGroup for KAI Scheduler and Volcano or a Workload for Kueue. Because the scheduler only ever receives PodGangs, you switch between KAI Scheduler, Volcano, and Kueue by changing `schedulerName`, within each backend's requirements (see [Supported Schedulers](docs/installation.md#supported-schedulers)).
 
 You can scale each level on its own: `kubectl scale pcs` copies the whole system, `kubectl scale pcsg` adds prefill instances, and `kubectl scale pclq` adds pods to one role. A decode stage would be one more scaling group in the same spec.
 
