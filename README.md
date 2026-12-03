@@ -54,19 +54,22 @@ Grove introduces four concepts:
 | [PodCliqueSet](operator/api/core/v1beta1/podcliqueset.go)          | The top-level Grove object that defines a workload composed of colocated components. Also supports autoscaling with topology-aware spread of PodCliqueSet replicas for availability.                     |
 | [PodGang](scheduler/api/core/v1alpha1/podgang.go)                   | The scheduler API that defines a unit of gang-scheduling. A PodGang is a collection of groups of similar pods, where each pod group defines a minimum number of replicas guaranteed for gang-scheduling. |
 
-Here is a PodCliqueSet for a disaggregated serving system: a frontend, plus a prefill stage with two instances of one leader and four GPU workers each. The comments show where each scheduling requirement is set:
+Here is a PodCliqueSet for the frontend and prefill stage of a disaggregated serving system: a frontend plus two prefill instances, each one leader and four GPU workers. A decode stage would be another scaling group. The comments show where each scheduling requirement is set:
 
 ```yaml
 apiVersion: grove.io/v1beta1
 kind: PodCliqueSet
 metadata:
   name: disagg-serving
+  labels:
+    kai.scheduler/queue: my-queue   # KAI needs a queue that exists in your cluster
 spec:
   replicas: 1                     # copies of the whole system; scale with `kubectl scale pcs`
   template:
     # Start cliques in the order given by `startsAfter` below.
     cliqueStartupType: CliqueStartupTypeExplicit
-    # If a gang stays below its minAvailable this long, Grove terminates it so it can be rescheduled.
+    # If a running gang stays below its minimums this long, Grove recreates the
+    # affected prefill instance, or the whole PodCliqueSet replica.
     terminationDelay: 5m
     # Keep each replica of the whole system inside one zone.
     # Needs a ClusterTopologyBinding named gpu-fabric (see the topology-aware scheduling guide).
@@ -79,7 +82,7 @@ spec:
         spec:
           roleName: frontend
           replicas: 2
-          minAvailable: 1         # schedule as soon as 1 frontend pod can be placed
+          minAvailable: 1         # the gang needs at least 1 frontend pod
           autoScalingConfig:      # Grove creates an HPA for this clique
             maxReplicas: 4
             metrics:
@@ -88,13 +91,18 @@ spec:
                   name: cpu
                   target: {type: Utilization, averageUtilization: 80}
           podSpec:
-            containers: [{name: frontend, image: my-frontend:latest}]
+            schedulerName: kai-scheduler  # selects the gang-scheduling backend; every clique sets the same one
+            containers:
+              - name: frontend
+                image: my-frontend:latest
+                resources: {requests: {cpu: 500m}}   # CPU utilization autoscaling needs a CPU request
       - name: prefill-worker
         spec:
           roleName: worker
           replicas: 4
           minAvailable: 4         # all 4 workers or none
           podSpec:
+            schedulerName: kai-scheduler
             containers:
               - name: worker
                 image: my-engine:latest
@@ -104,24 +112,25 @@ spec:
           roleName: leader
           replicas: 1
           minAvailable: 1
-          startsAfter: [prefill-worker]   # start the leader once its workers are ready
+          startsAfter: [prefill-worker]   # the leader's containers start once its workers are Ready
           podSpec:
+            schedulerName: kai-scheduler
             containers:
               - name: leader
                 image: my-engine:latest
                 resources: {limits: {nvidia.com/gpu: 8}}
     podCliqueScalingGroups:
-      # One prefill instance = 1 leader + 4 workers, scaled and gang-scheduled as a unit.
+      # One prefill instance = 1 leader + 4 workers, scaled as a unit.
       - name: prefill
         cliqueNames: [prefill-leader, prefill-worker]
         replicas: 2               # two prefill instances
-        minAvailable: 1           # the system can start with one
+        minAvailable: 1           # instances the system needs to start; the rest are scheduled as separate gangs
         topologyConstraint:
           pack:
             required: rack        # each instance's pods share a rack; inherits topologyName
 ```
 
-Grove turns this into `PodGang` resources that tell the configured scheduler which pods must be placed together, and where. Topology constraints need topology-aware scheduling enabled; see the [topology-aware scheduling guide](docs/user-guide/topology-aware-scheduling.md).
+From this spec Grove creates two `PodGang`s: one with the frontend and the first prefill instance, which are placed together, and one with the second prefill instance. KAI Scheduler places each gang all-or-nothing and within its topology constraints. This example assumes KAI Scheduler with topology-aware scheduling enabled; see the [KAI](docs/user-guide/kai-scheduler.md) and [topology-aware scheduling](docs/user-guide/topology-aware-scheduling.md) guides.
 
 **→ [Core Concepts tutorial](docs/user-guide/01_core-concepts/01_overview.md)** · **→ [API Reference](docs/api-reference/operator-api.md)** · **→ [More samples](operator/samples)**
 
