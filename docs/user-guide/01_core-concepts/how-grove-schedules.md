@@ -171,12 +171,12 @@ flowchart TD
   G2 -->|"sent once PodGang 1 is placed"| BELT
   subgraph BELT["Scheduler backend, chosen by schedulerName"]
     direction LR
-    IN["receives the PodGang as its own gang object"] --> PLACE["places each gang's required pods together or not at all, within topology constraints"] --> BIND["pods bound to nodes"]
+    IN["translates each PodGang into its own gang objects"] --> PLACE["places each gang's required pods together or not at all, within topology constraints"] --> BIND["pods bound to nodes"]
   end
   style BELT stroke-width:4px
 ```
 
-Each pod waits behind a scheduling gate until its PodGang is handed to the scheduler, so the scheduler never sees part of a gang on its own. The backend translates each PodGang into the scheduler's own format, a PodGroup for KAI Scheduler and Volcano or a Workload for Kueue.
+Each pod waits behind a scheduling gate until its PodGang is handed to the scheduler, so the scheduler never sees part of a gang on its own. The backend translates the PodGangs into the scheduler's own format: one PodGroup per PodGang for Volcano, one Workload per PodGang for Kueue, and for KAI Scheduler one PodGroup per PodCliqueSet replica with a subgroup for each PodGang.
 
 You can scale each level on its own: `kubectl scale pcs` copies the whole system, `kubectl scale pcsg` adds prefill instances, and `kubectl scale pclq` adds pods to one role. A decode stage would be one more scaling group in the same spec.
 
@@ -200,7 +200,7 @@ metadata:
     kueue.x-k8s.io/queue-name: my-queue
 ```
 
-**On the default Kubernetes scheduler**, set `schedulerName: default-scheduler` or leave it unset, and remove the `topologyConstraint` blocks. Grove still creates the cliques and scaling groups, applies the startup order, and scales and recovers each level. The default scheduler places pods one at a time, though, so nothing guarantees that all five pods of a prefill instance land together. Gang scheduling through the Kubernetes Workload API is in progress; see [Default Kubernetes scheduler](../../installation.md#default-kubernetes-scheduler) for its status and requirements.
+**On the default Kubernetes scheduler**, set `schedulerName: default-scheduler` (or leave it unset, if the operator's default profile is still `default-scheduler`), and remove the `topologyConstraint` blocks. Grove still creates the cliques and scaling groups, applies the startup order, and scales and recovers each level. The default scheduler places pods one at a time, though, so nothing guarantees that all five pods of a prefill instance land together. Gang scheduling through the Kubernetes Workload API is in progress; see [Default Kubernetes scheduler](../../installation.md#default-kubernetes-scheduler) for its status and requirements.
 
 The rest of the spec, from cliques and scaling groups to startup order and minimums, stays the same on every backend. See [Supported Schedulers](../../installation.md#supported-schedulers) for each backend's setup.
 
