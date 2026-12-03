@@ -313,7 +313,7 @@ in the Helm values, and choose the default with `config.scheduler.defaultProfile
 | `kai-scheduler` | [KAI Scheduler](https://github.com/kai-scheduler/kai-scheduler) | Yes | Enabled in the default Helm values. Details below. |
 | `volcano` | [Volcano](https://volcano.sh/) | Yes | Does not support `topologyConstraint`. See [GREP-376](proposals/376-volcano-scheduler-backend/README.md). |
 | `kueue` | [Kueue](https://kueue.sigs.k8s.io/) | Yes, through Kueue admission | Grove creates a prebuilt Kueue `Workload` per `PodGang`. Does not support `autoScalingConfig` on a PodClique; set it on a PodCliqueScalingGroup instead. See [GREP-704](proposals/704-kueue-tas-integration/README.md). |
-| `default-scheduler` | Kubernetes default scheduler | Not yet | Always available. Gang scheduling through the Kubernetes Workload API is in progress; see [GREP-531](proposals/531-default-scheduler-hierarchical-scheduling/README.md). |
+| `default-scheduler` | Kubernetes default scheduler | Not yet | Always available, and used when a PodCliqueSet sets no `schedulerName`. See [Default Kubernetes scheduler](#default-kubernetes-scheduler) below. |
 
 KAI Scheduler requirements:
 
@@ -328,3 +328,17 @@ KAI Scheduler requirements:
 - [Kueue](https://kueue.sigs.k8s.io/) v0.20.1
   - Kueue reserves quota for a whole PodGang at admission. The scheduler then binds each Pod on its own.
   - See the [Kueue integration user guide](user-guide/kueue-integration.md).
+
+### Default Kubernetes scheduler
+
+**Current behavior.** The `default-scheduler` backend creates no gang object and is not topology-aware. The scheduler places each pod on its own, so a gang can be partly placed, and `topologyConstraint` is not enforced. Grove still creates the cliques and scaling groups, applies startup order, scales each level, and terminates gangs that stay below their minimums.
+
+**Planned: gang scheduling through the Kubernetes Workload API.** [GREP-531](proposals/531-default-scheduler-hierarchical-scheduling/README.md) maps each PodGang onto the upstream workload-aware scheduling objects, including required topology constraints. It will be opt-in, and needs:
+
+- Kubernetes 1.37 or later.
+- The `GenericWorkload` feature gate on kube-apiserver, kube-scheduler, and kube-controller-manager. It is beta and disabled by default in Kubernetes 1.37.
+- The `CompositePodGroup` and `TopologyAwareWorkloadScheduling` feature gates on kube-apiserver and kube-scheduler. Both are alpha and disabled by default in Kubernetes 1.37.
+
+Per GREP-531, gang scheduling for `default-scheduler` is off by default, and the Grove operator fails at startup if it is enabled without these prerequisites. Managed Kubernetes services often do not allow alpha feature gates.
+
+Tracking: epic [#854](https://github.com/ai-dynamo/grove/issues/854), implementation [#893](https://github.com/ai-dynamo/grove/pull/893), and the Kubernetes 1.37 dependency upgrade [#855](https://github.com/ai-dynamo/grove/pull/855). Upstream: [Kubernetes v1.37 workload-aware scheduling](https://kubernetes.io/blog/2026/09/08/kubernetes-v1-37-advancing-workload-aware-scheduling/).
