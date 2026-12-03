@@ -99,7 +99,7 @@ Each item links to its Grove Enhancement Proposal (GREP) or tracking issue, whic
 
 - Split `minAvailable` into separate admission, update, and termination minimums, and make it mutable ([#836](https://github.com/ai-dynamo/grove/issues/836), [#889](https://github.com/ai-dynamo/grove/issues/889))
 - PodCliqueSet replica `maxSurge` and `maxUnavailable` ([#890](https://github.com/ai-dynamo/grove/issues/890), [#888](https://github.com/ai-dynamo/grove/issues/888)), which build on the `minAvailable` split
-- Hierarchical topology constraints
+- Hierarchical topology constraints ([#756](https://github.com/ai-dynamo/grove/issues/756))
 - Terminal states, termination, and restart policies for training and RL workloads ([#397](https://github.com/ai-dynamo/grove/issues/397), [GREP-0877](https://github.com/ai-dynamo/grove/pull/878))
 - Kueue integration hardening and user guide ([#911](https://github.com/ai-dynamo/grove/issues/911))
 - Workload-aware scheduling ([#854](https://github.com/ai-dynamo/grove/issues/854))
