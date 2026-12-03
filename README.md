@@ -54,7 +54,7 @@ Grove introduces four concepts:
 | [PodCliqueSet](operator/api/core/v1beta1/podcliqueset.go)          | The top-level Grove object that defines a workload composed of colocated components. Also supports autoscaling with topology-aware spread of PodCliqueSet replicas for availability.                     |
 | [PodGang](scheduler/api/core/v1alpha1/podgang.go)                   | The scheduler API that defines a unit of gang-scheduling. A PodGang is a collection of groups of similar pods, where each pod group defines a minimum number of replicas guaranteed for gang-scheduling. |
 
-A PodCliqueSet for a disaggregated serving system might look like this. It has a frontend and a prefill stage with two replicas. Each prefill replica is one leader and four workers that are scheduled together, and the workers start before the leader:
+Here is a PodCliqueSet for a disaggregated serving system: a frontend, plus a prefill stage with two instances of one leader and four GPU workers each. The comments show where each scheduling requirement is set:
 
 ```yaml
 apiVersion: grove.io/v1beta1
@@ -62,36 +62,66 @@ kind: PodCliqueSet
 metadata:
   name: disagg-serving
 spec:
-  replicas: 1
+  replicas: 1                     # copies of the whole system; scale with `kubectl scale pcs`
   template:
+    # Start cliques in the order given by `startsAfter` below.
     cliqueStartupType: CliqueStartupTypeExplicit
+    # If a gang stays below its minAvailable this long, Grove terminates it so it can be rescheduled.
+    terminationDelay: 5m
+    # Keep each replica of the whole system inside one zone.
+    # Needs a ClusterTopologyBinding named gpu-fabric (see the topology-aware scheduling guide).
+    topologyConstraint:
+      topologyName: gpu-fabric
+      pack:
+        required: zone
     cliques:
       - name: frontend
         spec:
           roleName: frontend
           replicas: 2
+          minAvailable: 1         # schedule as soon as 1 frontend pod can be placed
+          autoScalingConfig:      # Grove creates an HPA for this clique
+            maxReplicas: 4
+            metrics:
+              - type: Resource
+                resource:
+                  name: cpu
+                  target: {type: Utilization, averageUtilization: 80}
           podSpec:
             containers: [{name: frontend, image: my-frontend:latest}]
       - name: prefill-worker
         spec:
           roleName: worker
           replicas: 4
+          minAvailable: 4         # all 4 workers or none
           podSpec:
-            containers: [{name: worker, image: my-engine:latest}]
+            containers:
+              - name: worker
+                image: my-engine:latest
+                resources: {limits: {nvidia.com/gpu: 8}}
       - name: prefill-leader
         spec:
           roleName: leader
           replicas: 1
-          startsAfter: [prefill-worker]
+          minAvailable: 1
+          startsAfter: [prefill-worker]   # start the leader once its workers are ready
           podSpec:
-            containers: [{name: leader, image: my-engine:latest}]
+            containers:
+              - name: leader
+                image: my-engine:latest
+                resources: {limits: {nvidia.com/gpu: 8}}
     podCliqueScalingGroups:
+      # One prefill instance = 1 leader + 4 workers, scaled and gang-scheduled as a unit.
       - name: prefill
         cliqueNames: [prefill-leader, prefill-worker]
-        replicas: 2
+        replicas: 2               # two prefill instances
+        minAvailable: 1           # the system can start with one
+        topologyConstraint:
+          pack:
+            required: rack        # each instance's pods share a rack; inherits topologyName
 ```
 
-Grove turns this into `PodGang` resources that tell the configured scheduler which pods must be placed together.
+Grove turns this into `PodGang` resources that tell the configured scheduler which pods must be placed together, and where. Topology constraints need topology-aware scheduling enabled; see the [topology-aware scheduling guide](docs/user-guide/topology-aware-scheduling.md).
 
 **→ [Core Concepts tutorial](docs/user-guide/01_core-concepts/01_overview.md)** · **→ [API Reference](docs/api-reference/operator-api.md)** · **→ [More samples](operator/samples)**
 
