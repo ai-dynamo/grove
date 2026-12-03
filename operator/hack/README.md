@@ -117,34 +117,37 @@ and auto-MNNVL toggle.
 
 ### Environment Variables
 
-All configuration can be overridden via `E2E_*` environment variables (used by `infra-manager.py`):
+`infra-manager.py` accepts `E2E_` environment variables with `__` between nested
+fields. For example, `E2E_CLUSTER__K3S_IMAGE` overrides `cluster.k3s_image`.
+The defaults below apply to the [E2E preset](e2e.yaml).
 
-**Cluster (K3dConfig):**
+**Cluster:**
 
-- `E2E_CLUSTER_NAME` - Cluster name (default: `shared-e2e-test-cluster`)
-- `E2E_REGISTRY_PORT` - Registry port (default: `5001`)
-- `E2E_API_PORT` - Kubernetes API port (default: `6560`)
-- `E2E_LB_PORT` - Load balancer port mapping (default: `8090:80`)
-- `E2E_WORKER_NODES` - Number of worker nodes (default: `30`)
-- `E2E_WORKER_MEMORY` - Memory per worker node (default: `150m`)
-- `E2E_K3S_IMAGE` - K3s container image (default: `rancher/k3s:v1.35.5-k3s1`)
-- `E2E_MAX_RETRIES` - Max retries for cluster operations (default: `3`)
+- `E2E_CLUSTER__NAME` - Cluster name (default: `shared-e2e-test-cluster`)
+- `E2E_CLUSTER__REGISTRY_PORT` - Registry port (default: `5001`)
+- `E2E_CLUSTER__API_PORT` - Kubernetes API port (default: `6560`)
+- `E2E_CLUSTER__LB_PORT` - Load balancer port mapping (default: `8090:80`)
+- `E2E_CLUSTER__WORKER_NODES` - Number of k3d worker nodes (default: `0`)
+- `E2E_CLUSTER__WORKER_MEMORY` - Memory per worker node (default: `150m`)
+- `E2E_CLUSTER__K3S_IMAGE` - K3s container image (default: `rancher/k3s:v1.37.2-k3s1`)
+- `E2E_CLUSTER__PREPULL_IMAGES` - Pre-pull images into the local registry (default: `true`)
+- `E2E_CLUSTER__REGISTRY` - External registry; set `E2E_CLUSTER__PREPULL_IMAGES=false` to use it
+- `E2E_CLUSTER__MAX_RETRIES` - Maximum cluster creation attempts (default: `3`)
 
-**Components (ComponentConfig):**
+**Components:**
 
-- `E2E_KAI_VERSION` - Kai Scheduler version (default: from `dependencies.yaml`)
-- `E2E_SKAFFOLD_PROFILE` - Skaffold profile for Grove (default: `topology-test`)
-- `E2E_GROVE_NAMESPACE` - Grove operator namespace (default: `grove-system`)
-- `E2E_REGISTRY` - Container registry override (default: none)
+- `E2E_SCHEDULER__KAI__VERSION` - Kai Scheduler version (default: from `dependencies.yaml`)
+- `E2E_GROVE__LOCAL__SKAFFOLD_PROFILE` - Skaffold profile for Grove (default: `topology-test`)
+- `E2E_GROVE__NAMESPACE` - Grove operator namespace (default: `grove-system`)
 
-**KWOK / Observability (KwokConfig):**
+**KWOK and observability:**
 
-- `E2E_KWOK_NODES` - Number of KWOK simulated nodes (default: none)
-- `E2E_KWOK_BATCH_SIZE` - Batch size for KWOK node creation (default: `150`)
-- `E2E_KWOK_NODE_CPU` - CPU capacity per KWOK node (default: `64`)
-- `E2E_KWOK_NODE_MEMORY` - Memory capacity per KWOK node (default: `512Gi`)
-- `E2E_KWOK_MAX_PODS` - Max pods per KWOK node (default: `110`)
-- `E2E_PYROSCOPE_NS` - Pyroscope namespace (default: `pyroscope`)
+- `E2E_KWOK__NODES` - Number of simulated nodes (default: `30`)
+- `E2E_KWOK__BATCH_SIZE` - Batch size for KWOK node creation (default: `150`)
+- `E2E_KWOK__NODE_CPU` - CPU capacity per KWOK node (default: `4`)
+- `E2E_KWOK__NODE_MEMORY` - Memory capacity per KWOK node (default: `150Mi`)
+- `E2E_KWOK__MAX_PODS` - Max pods per KWOK node (default: `110`)
+- `E2E_PYROSCOPE__NAMESPACE` - Pyroscope namespace (default: `pyroscope`)
 
 ## Shell Scripts
 

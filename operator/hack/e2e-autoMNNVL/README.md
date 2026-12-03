@@ -60,8 +60,12 @@ make run-e2e-mnnvl-full
 
 # Or, manage cluster manually and run tests separately:
 
-# 1. Create the MNNVL cluster (lightweight: 2 workers, skip image prepull only)
-E2E_WORKER_NODES=2 E2E_K3S_IMAGE=rancher/k3s:v1.35.5-k3s1 make e2e-cluster-up E2E_CREATE_FLAGS="--skip-prepull"
+# 1. Create the MNNVL cluster with two workers, no KWOK nodes, and no image pre-pull
+E2E_CLUSTER__WORKER_NODES=2 \
+  E2E_CLUSTER__K3S_IMAGE=rancher/k3s:v1.37.2-k3s1 \
+  E2E_CLUSTER__PREPULL_IMAGES=false \
+  E2E_KWOK__NODES=0 \
+  make e2e-cluster-up
 
 # 2. Push alpine image for test workloads
 docker pull alpine:latest && docker tag alpine:latest localhost:5001/alpine:latest && docker push localhost:5001/alpine:latest
