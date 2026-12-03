@@ -13,6 +13,8 @@ A basic understanding of Kubernetes concepts will help, [this is a good place to
 
 ## Core Concepts Overview
 
+For a single worked example of how deployment requirements map to the API and how Grove hands gangs to the scheduler, read [How Grove Schedules a Multi-Node Workload](./how-grove-schedules.md) first.
+
 ### PodClique: The Fundamental Unit
 A **PodClique** is the core building block in Grove. It represents a group of pods with the same exact configuration - similar to a ReplicaSet, but with gang termination behavior. It can be used in a standalone manner to represent single-node components (components where each instance fits within one node and can be represented by one pod) of your system, or can represent roles within a multi-node component such as leader and worker.
 
