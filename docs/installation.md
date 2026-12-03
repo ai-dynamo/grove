@@ -311,8 +311,8 @@ in the Helm values, and choose the default with `config.scheduler.defaultProfile
 | Profile | Scheduler | Gang scheduling | Notes |
 | :--- | :--- | :--- | :--- |
 | `kai-scheduler` | [KAI Scheduler](https://github.com/kai-scheduler/kai-scheduler) | Yes | Enabled in the default Helm values. Details below. |
-| `volcano` | [Volcano](https://volcano.sh/) | Yes | See [GREP-376](proposals/376-volcano-scheduler-backend/README.md). |
-| `kueue` | [Kueue](https://kueue.sigs.k8s.io/) | Yes, through Kueue admission | Grove creates a prebuilt Kueue `Workload` per `PodGang`. See [GREP-704](proposals/704-kueue-tas-integration/README.md). |
+| `volcano` | [Volcano](https://volcano.sh/) | Yes | Does not support `topologyConstraint`. See [GREP-376](proposals/376-volcano-scheduler-backend/README.md). |
+| `kueue` | [Kueue](https://kueue.sigs.k8s.io/) | Yes, through Kueue admission | Grove creates a prebuilt Kueue `Workload` per `PodGang`. Does not support `autoScalingConfig` on a PodClique; set it on a PodCliqueScalingGroup instead. See [GREP-704](proposals/704-kueue-tas-integration/README.md). |
 | `default-scheduler` | Kubernetes default scheduler | Not yet | Always available. Gang scheduling through the Kubernetes Workload API is in progress; see [GREP-531](proposals/531-default-scheduler-hierarchical-scheduling/README.md). |
 
 KAI Scheduler requirements:
