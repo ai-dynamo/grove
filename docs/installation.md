@@ -305,7 +305,17 @@ If you encounter issues not covered here:
 
 ## Supported Schedulers
 
-Currently the following schedulers support gang scheduling of `PodGang`s created by the Grove operator:
+Grove hands each `PodGang` to a scheduler backend. Enable a backend by listing its profile under `config.scheduler.profiles`
+in the Helm values, and choose the default with `config.scheduler.defaultProfileName`. Install the scheduler itself first.
+
+| Profile | Scheduler | Gang scheduling | Notes |
+| :--- | :--- | :--- | :--- |
+| `kai-scheduler` | [KAI Scheduler](https://github.com/kai-scheduler/kai-scheduler) | Yes | Enabled in the default Helm values. Details below. |
+| `volcano` | [Volcano](https://volcano.sh/) | Yes | See [GREP-376](proposals/376-volcano-scheduler-backend/README.md). |
+| `kueue` | [Kueue](https://kueue.sigs.k8s.io/) | Yes, through Kueue admission | Grove creates a prebuilt Kueue `Workload` per `PodGang`. See [GREP-704](proposals/704-kueue-tas-integration/README.md). |
+| `default-scheduler` | Kubernetes default scheduler | Not yet | Always available. Gang scheduling through the Kubernetes Workload API is in progress; see [GREP-531](proposals/531-default-scheduler-hierarchical-scheduling/README.md). |
+
+KAI Scheduler requirements:
 
 - [kai-scheduler/kai-scheduler](https://github.com/kai-scheduler/kai-scheduler)
   - Topology Aware Scheduling (TAS) requires [v0.15.2](https://github.com/kai-scheduler/kai-scheduler/releases/tag/v0.15.2)+
