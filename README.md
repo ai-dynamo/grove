@@ -6,7 +6,7 @@
 
 **One workload API. Any AI workload. Any scheduler.**
 
-Grove is a Kubernetes workload API for AI systems across training, inference, and hybrid pipelines (e.g. RL). Grove's primitives are framework-agnostic: a controller, adapter, or platform layer can translate workload intent from systems such as Ray, Dynamo, llm-d, NeMo-RL, Megatron-LM, or Kubeflow Trainer into [PodCliqueSet](operator/api/core/v1alpha1/podcliqueset.go), and Grove compiles that intent into scheduler-compatible `PodGang` resources composed of `PodGroup`s. From one declarative spec, Grove coordinates hierarchical gang scheduling, topology-aware placement, multi-level autoscaling, and explicit startup ordering, so platform teams can support flexible framework requirements for AI/ML workloads without stitching together scheduler-specific controllers, YAML, or scripts.
+Grove is a Kubernetes workload API for AI systems across training, inference, and hybrid pipelines (e.g. RL). Grove's primitives are framework-agnostic: a controller, adapter, or platform layer can translate workload intent from systems such as Ray, Dynamo, llm-d, NeMo-RL, Megatron-LM, or Kubeflow Trainer into [PodCliqueSet](operator/api/core/v1beta1/podcliqueset.go), and Grove compiles that intent into scheduler-compatible `PodGang` resources composed of `PodGroup`s. From one declarative spec, Grove coordinates hierarchical gang scheduling, topology-aware placement, multi-level autoscaling, and explicit startup ordering, so platform teams can support flexible framework requirements for AI/ML workloads without stitching together scheduler-specific controllers, YAML, or scripts.
 
 ## Quick Start on Local Kind Cluster
 
@@ -59,9 +59,9 @@ Grove introduces four simple concepts for expressing application workload intent
 
 | Concept                                                             | Description                                                                                                                                                                                              |
 |---------------------------------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| [PodClique](operator/api/core/v1alpha1/podclique.go)                | A group of pods representing a specific role (e.g., leader, worker, frontend). Each clique has an independent configuration and supports custom scaling logic.                                           |
-| [PodCliqueScalingGroup](operator/api/core/v1alpha1/scalinggroup.go) | A set of PodCliques that scale and are scheduled together as a gang. Ideal for tightly coupled roles like training coordinator and workers, or prefill leader and worker.                                |
-| [PodCliqueSet](operator/api/core/v1alpha1/podcliqueset.go)          | The top-level Grove object that defines a workload composed of colocated components. Also supports autoscaling with topology-aware spread of PodCliqueSet replicas for availability.                     |
+| [PodClique](operator/api/core/v1beta1/podclique.go)                | A group of pods representing a specific role (e.g., leader, worker, frontend). Each clique has an independent configuration and supports custom scaling logic.                                           |
+| [PodCliqueScalingGroup](operator/api/core/v1beta1/scalinggroup.go) | A set of PodCliques that scale and are scheduled together as a gang. Ideal for tightly coupled roles like training coordinator and workers, or prefill leader and worker.                                |
+| [PodCliqueSet](operator/api/core/v1beta1/podcliqueset.go)          | The top-level Grove object that defines a workload composed of colocated components. Also supports autoscaling with topology-aware spread of PodCliqueSet replicas for availability.                     |
 | [PodGang](scheduler/api/core/v1alpha1/podgang.go)                   | The scheduler API that defines a unit of gang-scheduling. A PodGang is a collection of groups of similar pods, where each pod group defines a minimum number of replicas guaranteed for gang-scheduling. |
 
 Get started with a step-by-step hands-on Grove tutorial here
@@ -81,14 +81,39 @@ Refer to all Grove APIs here
 
 ## Roadmap
 
-### 2026 Priorities
+Each item links to its Grove Enhancement Proposal (GREP) or tracking issue, which hold the current status.
 
-- Resource-Optimized Rolling Updates
-- Scheduler Backend Framework
+### Shipped
+
+- Hierarchical gang scheduling, multi-level horizontal autoscaling, startup ordering, rolling updates
+- Topology-aware scheduling ([GREP-244](docs/proposals/244-topology-aware-scheduling/README.md), [guide](docs/user-guide/topology-aware-scheduling.md)), preferred topology packing ([GREP-0368](docs/proposals/0368-preferred-topology-constraint/README.md)), and multiple cluster topologies ([#369](https://github.com/ai-dynamo/grove/issues/369))
+- Beta API: `grove.io/v1beta1` in v0.2.0-beta1 ([release notes](docs/release-notes/v0.2.0-beta1.md), [upgrade guide](docs/user-guide/upgrading-to-v1beta1-v0.2.0-beta1.md))
+- Scheduler backend framework ([GREP-375](docs/proposals/375-scheduler-backend-framework/README.md)) with KAI ([GREP-525](docs/proposals/525-KAI-Scheduler-Backend/README.md), [guide](docs/user-guide/kai-scheduler.md)), Volcano ([GREP-376](docs/proposals/376-volcano-scheduler-backend/README.md)), and Kueue ([GREP-704](docs/proposals/704-kueue-tas-integration/README.md)) backends
+- Hierarchical scheduling with the default scheduler ([GREP-531](docs/proposals/531-default-scheduler-hierarchical-scheduling/README.md))
+- Automatic MNNVL ([GREP-417](docs/proposals/417-auto-mnnvl/README.md), [guide](docs/user-guide/auto-mnnvl.md))
+- Hierarchical resource sharing ([GREP-390](docs/proposals/390-hierarchical-resource-sharing/README.md))
+- `OnDelete` and coherent update strategies ([GREP-291](docs/proposals/291-ondelete-update/README.md), [GREP-393](docs/proposals/393-coherent-rolling-updates/README.md))
+- Automated CRD upgrades ([GREP-436](docs/proposals/436-crd-upgrader/README.md))
+
+### In Progress
+
+- Training and RL workloads: terminal states, termination, and restart policies ([#397](https://github.com/ai-dynamo/grove/issues/397), [GREP-0877](https://github.com/ai-dynamo/grove/pull/878))
+- Kueue integration hardening and user guide ([#911](https://github.com/ai-dynamo/grove/issues/911))
+- Workload-aware scheduling ([#854](https://github.com/ai-dynamo/grove/issues/854))
+- `kubectl-grove` CLI and agent skills ([GREP-373](https://github.com/ai-dynamo/grove/issues/373))
+- Scale-to-zero component hibernation ([GREP-0677](https://github.com/ai-dynamo/grove/pull/686)) and steerable scale-in ([GREP-970](https://github.com/ai-dynamo/grove/pull/971))
+- Observability: gated-pod reasons, workload metrics, dashboards ([#904](https://github.com/ai-dynamo/grove/issues/904))
+- Larger-scale deployments ([#940](https://github.com/ai-dynamo/grove/issues/940))
+
+### Exploring
+
+- Snapshot capture and restore ([GREP-1020](https://github.com/ai-dynamo/grove/issues/1020))
+- Version-pinned routing ([GREP-0947](https://github.com/ai-dynamo/grove/pull/1001))
+- External scheduler integration ([GREP-787](https://github.com/ai-dynamo/grove/pull/794))
+- Rollout stabilization window ([#950](https://github.com/ai-dynamo/grove/issues/950))
 - Third-party CRD support
-- Topology Spread Constraints
-- Automatic Topology Detection
-- And More!
+
+Have a use case that isn't covered? Open a [GitHub Issue](https://github.com/ai-dynamo/grove/issues) or start a [discussion](https://github.com/ai-dynamo/grove/discussions).
 
 ## Contributions
 
