@@ -313,7 +313,7 @@ in the Helm values, and choose the default with `config.scheduler.defaultProfile
 | `kai-scheduler` | [KAI Scheduler](https://github.com/kai-scheduler/kai-scheduler) | Yes | Enabled in the default Helm values. Details below. |
 | `volcano` | [Volcano](https://volcano.sh/) | Yes | Does not support `topologyConstraint`. See [GREP-376](proposals/376-volcano-scheduler-backend/README.md). |
 | `kueue` | [Kueue](https://kueue.sigs.k8s.io/) | Yes, through Kueue admission | Grove creates a prebuilt Kueue `Workload` per `PodGang`. Does not support `autoScalingConfig` on a PodClique; set it on a PodCliqueScalingGroup instead. See [GREP-704](proposals/704-kueue-tas-integration/README.md). |
-| `default-scheduler` | Kubernetes default scheduler | Not yet | Always available, and used when a PodCliqueSet sets no `schedulerName`. See [Default Kubernetes scheduler](#default-kubernetes-scheduler) below. |
+| `default-scheduler` | Kubernetes default scheduler | Not yet | Always available. Used when a PodCliqueSet sets no `schedulerName`, unless `defaultProfileName` names another profile. See [Default Kubernetes scheduler](#default-kubernetes-scheduler) below. |
 
 KAI Scheduler requirements:
 
