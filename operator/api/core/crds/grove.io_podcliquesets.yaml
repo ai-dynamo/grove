@@ -11064,6 +11064,14 @@ spec:
                   templates change. This applies to both standalone PodCliques and
                   PodCliqueScalingGroups.
                 properties:
+                  minReadySeconds:
+                    description: |-
+                      MinReadySeconds is the time replacement capacity must stay Ready before it can
+                      support further rolling-update disruption. A Coherent sub-step waits for the
+                      whole replacement batch. Zero disables the wait. OnDelete ignores this field.
+                    format: int32
+                    minimum: 0
+                    type: integer
                   type:
                     default: RollingRecreate
                     description: |-
@@ -22458,6 +22466,14 @@ spec:
                   templates change. This applies to both standalone PodCliques and
                   PodCliqueScalingGroups.
                 properties:
+                  minReadySeconds:
+                    description: |-
+                      MinReadySeconds is the time replacement capacity must stay Ready before it can
+                      support further rolling-update disruption. A Coherent sub-step waits for the
+                      whole replacement batch. Zero disables the wait. OnDelete ignores this field.
+                    format: int32
+                    minimum: 0
+                    type: integer
                   type:
                     default: RollingRecreate
                     description: |-

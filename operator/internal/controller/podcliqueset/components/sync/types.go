@@ -16,6 +16,8 @@
 // and its component operators during one reconciliation.
 package sync
 
+import "time"
+
 // State contains PodCliqueSet component input derived once for the current reconciliation.
 // Replica index slices are sorted, contain no duplicates, and must not be modified by
 // component operators.
@@ -34,6 +36,10 @@ type State struct {
 // Result reports replica-level deletion work still pending after a component
 // operator has synchronized its resources.
 type Result struct {
+	// StabilizationWait and StabilizationMessage describe a hold before the Coherent rollout advances.
+	StabilizationWait    time.Duration
+	StabilizationMessage string
+
 	// ScaleInReplicaIndicesAwaitingResourceCleanup identifies scale-in replica indices for which
 	// this component still observes managed resources, including resources with a deletion timestamp.
 	// The PodCliqueSet reconciler keeps an index in ScalingProgress.ScaleInReplicaIndices until every

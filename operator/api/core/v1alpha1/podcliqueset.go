@@ -141,6 +141,12 @@ type PodCliqueSetUpdateStrategy struct {
 	// Default is RollingRecreate.
 	// +kubebuilder:default=RollingRecreate
 	Type UpdateStrategyType `json:"type,omitempty"`
+	// MinReadySeconds is the time replacement capacity must stay Ready before it can
+	// support further rolling-update disruption. A Coherent sub-step waits for the
+	// whole replacement batch. Zero disables the wait. OnDelete ignores this field.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	MinReadySeconds int32 `json:"minReadySeconds,omitempty"`
 }
 
 // PodCliqueSetUpdateProgress captures the progress of an update of the PodCliqueSet.

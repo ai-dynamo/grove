@@ -568,6 +568,7 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `type` _[UpdateStrategyType](#updatestrategytype)_ | Type indicates the type of update strategy.<br />This strategy applies uniformly to both standalone PodCliques and<br />PodCliqueScalingGroups within the PodCliqueSet.<br />Default is RollingRecreate. | RollingRecreate | Enum: [Coherent RollingRecreate OnDelete] <br /> |
+| `minReadySeconds` _integer_ | MinReadySeconds is the time replacement capacity must stay Ready before it can<br />support further rolling-update disruption. A Coherent sub-step waits for the<br />whole replacement batch. Zero disables the wait. OnDelete ignores this field. |  | Minimum: 0 <br /> |
 
 
 #### PodCliqueSpec
@@ -1533,6 +1534,7 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `type` _[UpdateStrategyType](#updatestrategytype)_ | Type indicates the type of update strategy.<br />This strategy applies uniformly to both standalone PodCliques and<br />PodCliqueScalingGroups within the PodCliqueSet.<br />Default is RollingRecreate. | RollingRecreate | Enum: [Coherent RollingRecreate OnDelete] <br /> |
+| `minReadySeconds` _integer_ | MinReadySeconds is the time replacement capacity must stay Ready before it can<br />support further rolling-update disruption. A Coherent sub-step waits for the<br />whole replacement batch. Zero disables the wait. OnDelete ignores this field. |  | Minimum: 0 <br /> |
 
 
 #### PodCliqueSpec

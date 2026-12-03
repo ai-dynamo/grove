@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"strconv"
 	"testing"
+	"time"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	"github.com/ai-dynamo/grove/operator/api/common/constants"
@@ -31,6 +32,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	clocktesting "k8s.io/utils/clock/testing"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -445,7 +447,8 @@ func TestBuildCoherentUpdateEntries(t *testing.T) {
 		snap := newCoherentTestSnapshot(pcsNameReplica, 4, 2, nil)
 		r := _resource{client: testutils.NewTestClientBuilder().WithPodControllerUIDIndex().Build(), clk: clocktesting.NewFakeClock(metav1.Now().Time)}
 
-		entries, err := r.buildCoherentUpdateEntries(t.Context(), snap, 0, pgm)
+		plan, err := r.planCoherentUpdate(t.Context(), snap, 0, pgm)
+		entries := plan.entries
 
 		require.NoError(t, err)
 		assert.Equal(t, pgm.Spec.Entries, entries)
@@ -457,7 +460,8 @@ func TestBuildCoherentUpdateEntries(t *testing.T) {
 		// No PodGang exists at the latest current-hash epoch, so currentBatchScheduled is false.
 		r := _resource{client: testutils.NewTestClientBuilder().WithPodControllerUIDIndex().Build(), clk: clocktesting.NewFakeClock(metav1.Now().Time)}
 
-		entries, err := r.buildCoherentUpdateEntries(t.Context(), snap, 0, pgm)
+		plan, err := r.planCoherentUpdate(t.Context(), snap, 0, pgm)
+		entries := plan.entries
 
 		require.NoError(t, err)
 		assert.Equal(t, pgm.Spec.Entries, entries)
@@ -468,7 +472,8 @@ func TestBuildCoherentUpdateEntries(t *testing.T) {
 		snap := newCoherentTestSnapshot(pcsNameReplica, 4, 2, ptr.To[int32](2))
 		r := _resource{client: testutils.NewTestClientBuilder().WithPodControllerUIDIndex().WithObjects(podGangAtEpoch(apicommon.GenerateAnchorPodGangName(pcsNameReplica, "200"), true)).Build(), clk: clocktesting.NewFakeClock(metav1.Now().Time)}
 
-		entries, err := r.buildCoherentUpdateEntries(t.Context(), snap, 0, pgm)
+		plan, err := r.planCoherentUpdate(t.Context(), snap, 0, pgm)
+		entries := plan.entries
 
 		require.NoError(t, err)
 		// The tail sub-step subsumes the remaining 2 pods into the current-hash anchor and drains the old
@@ -477,6 +482,118 @@ func TestBuildCoherentUpdateEntries(t *testing.T) {
 		assert.Equal(t, coherentTestCurrentGen, entries[0].PodCliqueSetGenerationHash)
 		assert.Equal(t, int32(4), entries[0].PodCliques["frontend"])
 	})
+}
+
+func TestCoherentStabilizationWaitsForAllReplacementsAcrossReconciles(t *testing.T) {
+	ctx := t.Context()
+	clock := clocktesting.NewFakeClock(time.Unix(1000, 0))
+	replica := apicommon.ResourceNameReplica{Name: coherentTestPCSName, Replica: 0}
+	snap := newCoherentTestSnapshot(replica, 2, 1, ptr.To[int32](1))
+	snap.pcs.Spec.UpdateStrategy = &grovecorev1beta1.PodCliqueSetUpdateStrategy{
+		Type: grovecorev1beta1.CoherentStrategy, MinReadySeconds: 10,
+	}
+	// Make two participating standalone components, each with one Pod in the batch.
+	decode := snap.existingStandalonePCLQsByPCSReplicaIndex[0][0].DeepCopy()
+	decode.Name = apicommon.GeneratePodCliqueName(replica, "decode")
+	snap.existingStandalonePCLQsByPCSReplicaIndex[0] = append(snap.existingStandalonePCLQsByPCSReplicaIndex[0], *decode)
+	snap.mvuTemplate.standalonePCLQs["decode"] = 1
+	decodeTemplate := snap.pcs.Spec.Template.Cliques[0].DeepCopy()
+	decodeTemplate.Name = "decode"
+	snap.pcs.Spec.Template.Cliques = append(snap.pcs.Spec.Template.Cliques, decodeTemplate)
+	for i := range snap.existingStandalonePCLQsByPCSReplicaIndex[0] {
+		clique := &snap.existingStandalonePCLQsByPCSReplicaIndex[0][i]
+		clique.Namespace = coherentTestNamespace
+		clique.UID = types.UID(clique.Name)
+		clique.Labels = map[string]string{apicommon.LabelPodTemplateHash: coherentTestCurrentGen}
+	}
+
+	old := grovecorev1beta1.PodGangEntry{
+		Epoch: "50", PodCliqueSetGenerationHash: coherentTestOldGen, Role: grovecorev1beta1.PodGangEntryRoleAnchor,
+		PodCliques: map[string]int32{"frontend": 2, "decode": 2},
+	}
+	pgm := &grovecorev1beta1.PodGangMap{Spec: grovecorev1beta1.PodGangMapSpec{Entries: []grovecorev1beta1.PodGangEntry{old}}}
+	r := _resource{client: testutils.NewTestClientBuilder().WithPodControllerUIDIndex().Build(), clk: clock}
+
+	plan, err := r.planCoherentUpdate(ctx, snap, 0, pgm)
+	entries := plan.entries
+	require.NoError(t, err)
+	require.Len(t, entries, 2, "the initial sub-step must be committed without a delay")
+	batch := plan.batchAnnotation
+	require.NotEmpty(t, batch)
+	pgm.Spec.Entries = entries
+	pgm.Annotations = map[string]string{componentutils.CoherentReplacementBatchAnnotation: batch}
+	epoch, err := componentutils.LatestEpochForGenerationHash(entries, coherentTestCurrentGen)
+	require.NoError(t, err)
+	require.NotNil(t, epoch)
+	gang := apicommon.GenerateAnchorPodGangName(replica, *epoch)
+
+	readyPod := func(member grovecorev1beta1.PodClique, since time.Time) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: member.Name + "-0", Namespace: member.Namespace,
+				OwnerReferences: []metav1.OwnerReference{{UID: member.UID, Controller: ptr.To(true)}},
+				Labels: map[string]string{
+					apicommon.LabelPodTemplateHash: coherentTestCurrentGen,
+					apicommon.LabelPodGang:         gang,
+				},
+			},
+			Status: corev1.PodStatus{Conditions: []corev1.PodCondition{
+				{Type: corev1.PodReady, Status: corev1.ConditionTrue, LastTransitionTime: metav1.NewTime(since)},
+			}},
+		}
+	}
+	members := snap.existingStandalonePCLQsByPCSReplicaIndex[0]
+	prefill := readyPod(members[0], clock.Now())
+	decodePod := readyPod(members[1], clock.Now().Add(5*time.Second))
+	reconcile := func(objects ...client.Object) coherentUpdatePlan {
+		// A fresh resource instance reconstructs the gate from the committed map and live Pods.
+		r := _resource{
+			client: testutils.NewTestClientBuilder().WithPodControllerUIDIndex().
+				WithObjects(append(objects, podGangAtEpoch(gang, true))...).Build(),
+			clk: clock,
+		}
+		updated, err := r.planCoherentUpdate(ctx, snap, 0, pgm)
+		require.NoError(t, err)
+		return updated
+	}
+
+	clock.Step(5 * time.Second)
+	plan = reconcile(prefill)
+	assert.Equal(t, entries, plan.entries)
+	assert.Contains(t, plan.stabilizationMessage, "decode")
+	plan = reconcile(prefill, decodePod)
+	assert.Equal(t, entries, plan.entries)
+	assert.Equal(t, 10*time.Second, plan.stabilizationWait)
+
+	clock.Step(10 * time.Second)
+	// The decode Pod is recreated just as the original window expires.
+	decodePod.UID = "replacement-decode"
+	decodePod.Status.Conditions[0].LastTransitionTime = metav1.NewTime(clock.Now())
+	plan = reconcile(prefill, decodePod)
+	assert.Equal(t, entries, plan.entries)
+	assert.Equal(t, 10*time.Second, plan.stabilizationWait)
+
+	clock.Step(10 * time.Second)
+	plan = reconcile(prefill, decodePod)
+	assert.Zero(t, plan.stabilizationWait)
+	require.Len(t, plan.entries, 1)
+	assert.Equal(t, map[string]int32{"frontend": 2, "decode": 2}, plan.entries[0].PodCliques)
+
+	// The standalone-only tail step grows an existing anchor without creating a new epoch.
+	// Keep its batch marker until the last replacements can support the next PCS replica.
+	pgm.Spec.Entries = plan.entries
+	pgm.Annotations[componentutils.CoherentReplacementBatchAnnotation] = plan.batchAnnotation
+	tailPrefill := readyPod(members[0], clock.Now())
+	tailPrefill.Name = members[0].Name + "-1"
+	tailDecode := readyPod(members[1], clock.Now())
+	tailDecode.Name = members[1].Name + "-1"
+	plan = reconcile(prefill, decodePod, tailPrefill, tailDecode)
+	assert.NotEmpty(t, plan.batchAnnotation)
+	assert.Equal(t, 10*time.Second, plan.stabilizationWait)
+	clock.Step(10 * time.Second)
+	plan = reconcile(prefill, decodePod, tailPrefill, tailDecode)
+	assert.Empty(t, plan.batchAnnotation)
+	assert.Zero(t, plan.stabilizationWait)
 }
 
 // TestEntryHoldsInScopeContent checks the predicate that gates reconvergence, reporting whether an entry
@@ -1056,7 +1173,8 @@ func TestBuildCoherentUpdateEntriesClaimsAbsentPCSGReplicaIntoWholeAnchor(t *tes
 		map[int32]pcsgReplicaCondition{0: replicaReady}, // replica 1 omitted => absent
 		[]grovecorev1beta1.PodGangEntry{oldAnchor})
 
-	entries, err := r.buildCoherentUpdateEntries(t.Context(), snap, 0, pgm)
+	plan, err := r.planCoherentUpdate(t.Context(), snap, 0, pgm)
+	entries := plan.entries
 	require.NoError(t, err)
 
 	require.Len(t, entries, 1)

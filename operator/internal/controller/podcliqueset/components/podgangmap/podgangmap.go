@@ -91,13 +91,12 @@ func (r _resource) Sync(ctx context.Context, logger logr.Logger, pcs *grovecorev
 		return pcssync.Result{}, err
 	}
 
-	pcsReplicaIndicesAwaitingResourceCleanup := existingScaleInPCSReplicaIndices(syncSnap)
-	if err := r.runSyncFlow(ctx, syncSnap); err != nil {
+	result, err := r.runSyncFlow(ctx, syncSnap)
+	if err != nil {
 		return pcssync.Result{}, err
 	}
-	return pcssync.Result{
-		ScaleInReplicaIndicesAwaitingResourceCleanup: pcsReplicaIndicesAwaitingResourceCleanup,
-	}, nil
+	result.ScaleInReplicaIndicesAwaitingResourceCleanup = existingScaleInPCSReplicaIndices(syncSnap)
+	return result, nil
 }
 
 // existingScaleInPCSReplicaIndices returns scale-in PCS replica indices whose PodGangMap still exists.

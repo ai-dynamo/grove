@@ -117,14 +117,17 @@ func (r *_resource) getPCSReplicaInfos(ctx context.Context, pcs *grovecorev1beta
 			continue
 		}
 		var pgmEntries []grovecorev1beta1.PodGangEntry
+		var stabilizing bool
 		if pgm := pgmsByPCSReplicaIndex[pcsReplicaIndex]; pgm != nil {
 			pgmEntries = pgm.Spec.Entries
+			stabilizing = componentutils.RolloutMinReadyDuration(pcs) > 0 && pgm.Annotations[componentutils.CoherentReplacementBatchAnnotation] != ""
 		}
 		replicaInfos = append(replicaInfos, pcsReplicaInfo{
 			replicaIndex: pcsReplicaIndex,
 			pclqs:        pclqsByPCSReplicaIndex[pcsReplicaIndex],
 			pcsgs:        pcsgsByPCSReplicaIndex[pcsReplicaIndex],
 			pgmEntries:   pgmEntries,
+			stabilizing:  stabilizing,
 		})
 	}
 	return replicaInfos, nil
@@ -245,7 +248,8 @@ type pcsReplicaInfo struct {
 	// pgmEntries holds the replica's PodGangMap entries under a coherent update, used to gate completion
 	// on the map having reconverged to a single generation. It is nil for a non-coherent update or when
 	// the PodGangMap does not exist yet.
-	pgmEntries []grovecorev1beta1.PodGangEntry
+	pgmEntries  []grovecorev1beta1.PodGangEntry
+	stabilizing bool
 }
 
 // isUpdateComplete reports whether every expected PodClique and PodCliqueScalingGroup of the replica has
@@ -273,7 +277,7 @@ func (pri *pcsReplicaInfo) isUpdateComplete(pcs *grovecorev1beta1.PodCliqueSet) 
 	if completePCSGs != len(pcs.Spec.Template.PodCliqueScalingGroupConfigs) {
 		return false
 	}
-	if componentutils.IsCoherentStrategy(pcs) && !componentutils.IsPodGangMapAtSingleGeneration(pri.pgmEntries, currentGenerationHash) {
+	if componentutils.IsCoherentStrategy(pcs) && (pri.stabilizing || !componentutils.IsPodGangMapAtSingleGeneration(pri.pgmEntries, currentGenerationHash)) {
 		return false
 	}
 	return true
