@@ -206,11 +206,11 @@ flowchart TD
   subgraph G2["PodGang 2: the extra instance"]
     P1["prefill instance 1: leader (1 pod) + workers (4 pods)"]
   end
-  G1 -->|"sent first"| IN
-  G2 -->|"sent once PodGang 1 is placed"| IN
+  G1 -->|"sent first"| BELT
+  G2 -->|"sent once PodGang 1 is placed"| BELT
   subgraph BELT["Scheduler: KAI Scheduler, Volcano, or Kueue"]
     direction LR
-    IN["takes in a PodGang as the scheduler's own gang object"] --> PLACE["places all of its pods or none, within topology constraints"] --> BIND["pods bound to nodes"]
+    IN["receives the PodGang as its own gang object"] --> PLACE["places all its pods or none, within topology constraints"] --> BIND["pods bound to nodes"]
   end
   style BELT stroke-width:4px
 ```
