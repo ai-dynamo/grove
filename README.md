@@ -45,40 +45,77 @@ The **→ [Quickstart](docs/quickstart.md)** walks through what each resource is
 
 ## How It Works
 
-Grove's hierarchy is easiest to learn by building it one question at a time. The running example is a disaggregated serving system: a frontend, plus prefill instances that each need one leader and four GPU workers.
+Say you're deploying a disaggregated LLM serving stack. It has a lightweight frontend and a prefill stage, and the model is too big for one node: each prefill instance is a leader plus four workers, each with 8 GPUs. Here is how the requirements map to the Grove API, one at a time.
 
-**1. What is the smallest thing you deploy?**
-A set of identical pods doing one job, such as the 2 frontend pods or the 4 prefill workers. In plain Kubernetes this would be a Deployment. Grove calls it a [**PodClique**](operator/api/core/v1beta1/podclique.go): one role, one pod template, one replica count.
+**Start with the frontend.** You describe the whole system in one PodCliqueSet, the only object you apply. Each component is a PodClique: a set of identical pods with one role.
 
-**2. What if a prefill leader gets a node but its workers don't?**
-The instance can't serve, and the leader sits on 8 GPUs while it waits. A leader and its workers have to be scheduled together and scaled together: one more instance means one more leader *and* four more workers. A [**PodCliqueScalingGroup**](operator/api/core/v1beta1/scalinggroup.go) groups those cliques, and each of its replicas is one complete multi-node instance.
-
-**3. How do you deploy, update, and copy the whole system as one thing?**
-The frontend and the prefill instances only work together. A [**PodCliqueSet**](operator/api/core/v1beta1/podcliqueset.go) holds all of them and is the one object you apply. Each of its replicas is a full copy of the system, for example one per zone.
-
-**4. How does the scheduler know which pods must be placed all at once?**
-You don't tell it directly. From the `minAvailable` values you set, Grove works out which pods must land all or nothing and writes them as [**PodGang**](scheduler/api/core/v1alpha1/podgang.go) resources, which the scheduler backend reads. You never write a PodGang yourself.
-
-Put together, one replica of the example looks like this:
-
-```mermaid
-flowchart TD
-  PCS["PodCliqueSet: disagg-serving"] --> FE
-  PCS --> SG["PodCliqueScalingGroup: prefill (2 replicas)"]
-  SG --> P0
-  SG --> P1
-  subgraph G1["PodGang 1: everything the system needs to start"]
-    FE["PodClique: frontend (2 pods)"]
-    P0["prefill instance 0: leader clique (1 pod) + worker clique (4 pods)"]
-  end
-  subgraph G2["PodGang 2: an extra instance, placed on its own"]
-    P1["prefill instance 1: leader clique (1 pod) + worker clique (4 pods)"]
-  end
+```yaml
+apiVersion: grove.io/v1beta1
+kind: PodCliqueSet
+metadata:
+  name: disagg-serving
+spec:
+  replicas: 1
+  template:
+    cliques:
+      - name: frontend
+        spec:
+          roleName: frontend
+          replicas: 2
+          podSpec:
+            containers:
+              - name: frontend
+                image: my-frontend:latest
 ```
 
-Each level scales on its own: `kubectl scale pcs` adds copies of the system, `kubectl scale pcsg` adds prefill instances, and `kubectl scale pclq` adds pods to one role.
+**The model spans five nodes, so it has to be placed all or nothing.** If three of the four workers land and the fourth doesn't fit, the instance can't serve and those 24 GPUs sit idle. Add a clique for the leader and one for the workers, and say how many pods each needs with `minAvailable`. Grove turns those minimums into a PodGang that the scheduler places all at once.
 
-Here is the same system as YAML. The comments show where each scheduling requirement is set; a decode stage would be another scaling group:
+```yaml
+      - name: prefill-worker
+        spec:
+          roleName: worker
+          replicas: 4
+          minAvailable: 4                 # all four workers, or none of them
+          podSpec:
+            schedulerName: kai-scheduler  # a backend that can gang-schedule
+            ...
+```
+
+**The leader should start only after its workers are ready.** Set the startup order between cliques. The leader's pods are scheduled with the rest of the gang; its containers wait for the workers.
+
+```yaml
+    cliqueStartupType: CliqueStartupTypeExplicit
+    cliques:
+      - name: prefill-leader
+        spec:
+          startsAfter: [prefill-worker]
+```
+
+**You need more prefill instances, and each one is five pods.** Scaling the worker clique alone would break the one-leader-to-four-workers ratio. A PodCliqueScalingGroup bundles the two cliques, so each replica is one complete instance. `minAvailable` on the group is how many instances the system needs to start; each extra instance gets its own PodGang, so it can be placed without waiting for the others.
+
+```yaml
+    podCliqueScalingGroups:
+      - name: prefill
+        cliqueNames: [prefill-leader, prefill-worker]
+        replicas: 2
+        minAvailable: 1
+```
+
+**Each instance's pods must sit close together.** An instance that spans racks pays for every cross-rack hop. Put topology constraints at any level: here each prefill instance shares a rack, and the whole system stays in one zone.
+
+```yaml
+    topologyConstraint:               # on the PodCliqueSet
+      topologyName: gpu-fabric
+      pack: {required: zone}
+    podCliqueScalingGroups:
+      - name: prefill
+        topologyConstraint:           # on each prefill instance
+          pack: {required: rack}
+```
+
+**It has to run unattended.** The frontend autoscales on CPU with `autoScalingConfig`. If a running instance loses pods and stays below its minimums for longer than `terminationDelay`, Grove recreates that instance, or the whole system copy if needed.
+
+Put together, the full spec reads:
 
 ```yaml
 apiVersion: grove.io/v1beta1
@@ -154,7 +191,26 @@ spec:
             required: rack        # each instance's pods share a rack; inherits topologyName
 ```
 
-`minAvailable: 1` on the prefill group is why the first instance joins PodGang 1 and the second gets its own. KAI Scheduler places each PodGang all-or-nothing and within its topology constraints. This example assumes KAI Scheduler with topology-aware scheduling enabled; see the [KAI](docs/user-guide/kai-scheduler.md) and [topology-aware scheduling](docs/user-guide/topology-aware-scheduling.md) guides.
+From this one object, Grove creates the cliques, the scaling group, and two PodGangs for the scheduler:
+
+```mermaid
+flowchart TD
+  PCS["PodCliqueSet: disagg-serving"] --> FE
+  PCS --> SG["PodCliqueScalingGroup: prefill (2 replicas)"]
+  SG --> P0
+  SG --> P1
+  subgraph G1["PodGang 1: what the system needs to start"]
+    FE["PodClique: frontend (2 pods)"]
+    P0["prefill instance 0: leader (1 pod) + workers (4 pods)"]
+  end
+  subgraph G2["PodGang 2: the extra instance, placed on its own"]
+    P1["prefill instance 1: leader (1 pod) + workers (4 pods)"]
+  end
+```
+
+You can scale each level on its own: `kubectl scale pcs` copies the whole system, `kubectl scale pcsg` adds prefill instances, and `kubectl scale pclq` adds pods to one role. A decode stage would be one more scaling group in the same spec.
+
+This example assumes KAI Scheduler with topology-aware scheduling enabled; see the [KAI](docs/user-guide/kai-scheduler.md) and [topology-aware scheduling](docs/user-guide/topology-aware-scheduling.md) guides. The API types are [PodCliqueSet](operator/api/core/v1beta1/podcliqueset.go), [PodClique](operator/api/core/v1beta1/podclique.go), [PodCliqueScalingGroup](operator/api/core/v1beta1/scalinggroup.go), and [PodGang](scheduler/api/core/v1alpha1/podgang.go).
 
 **→ [Core Concepts tutorial](docs/user-guide/01_core-concepts/01_overview.md)** · **→ [API Reference](docs/api-reference/operator-api.md)** · **→ [More samples](operator/samples)**
 
