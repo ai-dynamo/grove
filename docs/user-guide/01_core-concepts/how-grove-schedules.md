@@ -202,7 +202,7 @@ metadata:
 
 **On the default Kubernetes scheduler**, set `schedulerName: default-scheduler` or leave it unset, and remove the `topologyConstraint` blocks. Grove still creates the cliques and scaling groups, applies the startup order, and scales and recovers each level. The default scheduler places pods one at a time, though, so nothing guarantees that all five pods of a prefill instance land together. Gang scheduling through the Kubernetes Workload API is in progress; see [GREP-531](../../proposals/531-default-scheduler-hierarchical-scheduling/README.md).
 
-The gang structure, startup order, and scaling groups stay the same on every backend. See [Supported Schedulers](../../installation.md#supported-schedulers) for each backend's setup.
+The rest of the spec, from cliques and scaling groups to startup order and minimums, stays the same on every backend. See [Supported Schedulers](../../installation.md#supported-schedulers) for each backend's setup.
 
 For KAI Scheduler with topology-aware scheduling, see the [KAI](../kai-scheduler.md) and [topology-aware scheduling](../topology-aware-scheduling.md) guides. The API types are [PodCliqueSet](../../../operator/api/core/v1beta1/podcliqueset.go), [PodClique](../../../operator/api/core/v1beta1/podclique.go), [PodCliqueScalingGroup](../../../operator/api/core/v1beta1/scalinggroup.go), and [PodGang](../../../scheduler/api/core/v1alpha1/podgang.go).
 
