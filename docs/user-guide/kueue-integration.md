@@ -24,7 +24,7 @@ The following table shows how Grove resources map to Kueue resources:
 
 Before using the Kueue backend, ensure your cluster meets the following requirements:
 
-1. **Grove operator** deployed via Helm with the Kueue backend enabled. See [Enabling the Feature](#enabling-the-feature).
+1. **Grove operator** deployed via Helm with the Kueue backend enabled. This guide was tested with chart version `v0.0.0-ga672f26`, a build of `main`. Release `v0.2.1-beta1` and earlier do not support [Workload Priority](#workload-priority). See [Enabling the Feature](#enabling-the-feature).
 2. **Kueue v0.20.1** installed. See the [Kueue installation guide](https://kueue.sigs.k8s.io/docs/installation/).
 3. **The Kueue `pod` integration** enabled. Grove submits its Pods through Kueue's [plain Pod integration](https://kueue.sigs.k8s.io/docs/tasks/run/plain_pods/). Kueue enables this integration by default.
 4. **The PCS namespace managed by Kueue.** Kueue holds Pods back only in namespaces that match its `managedJobsNamespaceSelector`. By default, the selector matches every namespace except `kube-system` and the namespace that Kueue runs in. Pods in a namespace that the selector does not match start without waiting for quota.
@@ -113,12 +113,12 @@ This list replaces the chart's default profiles. Keep any other profile that you
 Deploy or upgrade Grove with this configuration:
 
 ```bash
-helm upgrade -i grove oci://ghcr.io/ai-dynamo/grove/grove-charts --version <version> \
+helm upgrade -i grove oci://ghcr.io/ai-dynamo/grove/grove-charts --version v0.0.0-ga672f26 \
   --set 'config.scheduler.profiles[0].name=default-scheduler' \
   --set 'config.scheduler.profiles[1].name=kueue'
 ```
 
-For installation details and version selection, see the [installation guide](../installation.md).
+The chart registry publishes a build for each commit on `main`, with the version `v0.0.0-g<short commit>`. The command installs the build that this guide was tested with. For other installation details, see the [installation guide](../installation.md).
 
 When the `kueue` profile is listed, the chart also grants the Grove operator access to Kueue Workloads, Topologies, and WorkloadPriorityClasses.
 
@@ -126,7 +126,7 @@ When the `kueue` profile is listed, the chart also grants the Grove operator acc
 
 A PCS uses the Kueue backend when its PodCliques set `podSpec.schedulerName: kueue`. All PodCliques in a PCS must use the same scheduler.
 
-To make Kueue the default backend, also set `config.scheduler.defaultProfileName` to `kueue`. A PodClique that does not set `schedulerName` then uses Kueue. The new default also applies to every existing PCS that omits `schedulerName`. Such a PCS has no `kueue.x-k8s.io/queue-name` label, so Grove rejects every update to it, including one that adds the label. Grove also cannot create new Pods for it, so a failed Pod is not replaced. Change the default only when no PCS omits `schedulerName`. Otherwise, first recreate each such PCS with the label.
+To make Kueue the default backend, also set `config.scheduler.defaultProfileName` to `kueue`. A PodClique that does not set `schedulerName` then uses Kueue. The new default also applies to every existing PCS that omits `schedulerName`. Such a PCS has no `kueue.x-k8s.io/queue-name` label, so Grove rejects every update to it, including one that adds the label. Grove also cannot create new Pods for it, so a failed Pod is not replaced. Change the default only when no PCS omits `schedulerName`. Otherwise, first recreate each such PCS with `schedulerName: kueue` set in every PodClique and with the queue label.
 
 ### Choosing the Scheduler for Admitted Pods
 
@@ -172,7 +172,7 @@ A PCS sets the priority of its Workloads with the `kueue.x-k8s.io/priority-class
 
 Create the WorkloadPriorityClass before the PCS. Until it exists, Grove creates neither the Workloads nor the Pods of the PCS, and the operator logs `Failed to SyncPodGang`.
 
-Changing the label to another class updates the priority of the existing Workloads in place, without restarting their Pods. Kueue does not allow adding or removing the class of a Workload that has reserved quota, so adding or removing the label affects only Workloads that Grove creates later.
+Changing the label to another class updates the priority of the existing Workloads in place, without restarting their Pods. Adding or removing the label also updates Workloads that have not reserved quota. Kueue does not allow adding or removing the class of a Workload that has reserved quota, so Grove leaves such a Workload unchanged. Workloads that Grove creates later follow the label.
 
 ### Workloads and PodSets
 
@@ -682,7 +682,7 @@ The Kueue backend rejects a PCS that breaks any of the following rules when you 
 
 - **The `Coherent` update strategy is not supported.** A Coherent update splits the Pods of a PodClique across PodGroups in several PodGangs, but Grove sizes each of their PodSets for the full PodClique. Grove does not reject the strategy at admission. If an update changes only some PodCliques, the old Workload keeps counting the Pods that moved and never becomes ready, so `waitForPodsReady` evicts it repeatedly and restarts the PodCliques that did not change. Use the default `RollingRecreate` strategy or `OnDelete`.
 - **Do not change PodClique `replicas` in the PCS template.** Grove does not apply the change to existing PodCliques. The Kueue backend still uses the new value for the Workloads and Pods that Grove creates later, so they no longer match the running PodCliques.
-- **An existing PCS cannot move to the Kueue backend.** `schedulerName` is immutable on a PCS, and the queue label cannot be added later. Recreate the PCS to move it to Kueue. See [Selecting the Backend](#selecting-the-backend) for a PCS that omits `schedulerName`.
+- **An existing PCS cannot move to the Kueue backend.** `schedulerName` is immutable on a PCS, and the queue label cannot be added later. Recreate the PCS with `schedulerName: kueue` in every PodClique and with the queue label. See [Selecting the Backend](#selecting-the-backend) for a PCS that omits `schedulerName`.
 - **Kueue places each PodClique independently.** A topology constraint cannot keep the PodCliques of a PodGang in one domain. See [Topology-Aware Placement](#topology-aware-placement).
 - **Partial admission undercounts quota.** See [Partial Admission](#partial-admission).
 - **No gang scheduling at bind time.** Kueue reserves quota for a whole Workload at once. The scheduler then binds each Pod on its own. If nodes change between admission and binding, some Pods of an admitted Workload can stay pending until `waitForPodsReady` evicts the Workload.
