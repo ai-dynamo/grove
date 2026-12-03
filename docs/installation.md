@@ -314,6 +314,7 @@ in the Helm values, and choose the default with `config.scheduler.defaultProfile
 | `volcano` | [Volcano](https://volcano.sh/) | Yes | Does not support `topologyConstraint`. See [GREP-376](proposals/376-volcano-scheduler-backend/README.md). |
 | `kueue` | [Kueue](https://kueue.sigs.k8s.io/) | Yes, through Kueue admission | Grove creates a prebuilt Kueue `Workload` per `PodGang`. Does not support `autoScalingConfig` on a PodClique; set it on a PodCliqueScalingGroup instead. See [GREP-704](proposals/704-kueue-tas-integration/README.md). |
 | `default-scheduler` | Kubernetes default scheduler | Not yet | Always available. Used when a PodCliqueSet sets no `schedulerName`, unless `defaultProfileName` names another profile. See [Default Kubernetes scheduler](#default-kubernetes-scheduler) below. |
+| `lpx-scheduler` | LPX scheduler, for pods that request an `lpu.nvidia.com/lpu` or `nvidia.com/lpu` resource | Not for LPX pods; the other pods through KAI Scheduler, if enabled | Grove sends pods that request an LPX resource to `lpx-scheduler` and creates no gang object for them. The other pods in the PodCliqueSet go to KAI Scheduler if the `kai-scheduler` profile is also enabled, or to the default scheduler otherwise. Does not support `topologyConstraint`. |
 
 KAI Scheduler requirements:
 
