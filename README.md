@@ -6,7 +6,7 @@
 
 **One workload API. Any AI workload. Any scheduler.**
 
-Grove is a Kubernetes workload API for AI systems across training, inference, and hybrid pipelines (e.g. RL). Grove's primitives are framework-agnostic: a controller, adapter, or platform layer can translate workload intent from systems such as Ray, Dynamo, llm-d, NeMo-RL, Megatron-LM, or Kubeflow Trainer into [PodCliqueSet](operator/api/core/v1beta1/podcliqueset.go), and Grove compiles that intent into scheduler-compatible `PodGang` resources composed of `PodGroup`s. From one declarative spec, Grove coordinates hierarchical gang scheduling, topology-aware placement, multi-level autoscaling, and explicit startup ordering, so platform teams can support flexible framework requirements for AI/ML workloads without stitching together scheduler-specific controllers, YAML, or scripts.
+Grove is a Kubernetes workload API for AI systems across training, inference, and hybrid pipelines (e.g. RL). Grove's primitives are framework-agnostic: a controller, adapter, or platform layer can translate workload intent from systems such as Ray, Dynamo, llm-d, verl, Megatron-LM, or Kubeflow Trainer into [PodCliqueSet](operator/api/core/v1beta1/podcliqueset.go), and Grove compiles that intent into scheduler-compatible `PodGang` resources composed of `PodGroup`s. From one declarative spec, Grove coordinates hierarchical gang scheduling, topology-aware placement, multi-level autoscaling, and explicit startup ordering, so platform teams can support flexible framework requirements for AI/ML workloads without stitching together scheduler-specific controllers, YAML, or scripts.
 
 ## Quick Start on Local Kind Cluster
 
@@ -74,7 +74,7 @@ Refer to all Grove APIs here
 
 - **Multi-Node, Disaggregated Inference for large models** ***(Dynamo, llm-d, SGLang, etc.)*** : [Visualization](docs/assets/multinode-disaggregated.excalidraw.png)
 - **Distributed Training Jobs** ***(Megatron-LM, PyTorch Distributed, Kubeflow Trainer, etc.)***
-- **RL and Hybrid Training/Serving Pipelines** ***(NeMo-RL, Ray, verl, etc.)***
+- **RL and Hybrid Training/Serving Pipelines** ***(verl, Ray, etc.)***
 - **Single-Node, Disaggregated Inference** : [Visualization](docs/assets/singlenode-disaggregated.excalidraw.png)
 - **Agentic Pipeline of Models** : [Visualization](docs/assets/agentic-pipeline.excalidraw.png)
 - **Standard Aggregated Single Node or Single GPU Inference** : [Visualization](docs/assets/singlenode-aggregated.excalidraw.png)
