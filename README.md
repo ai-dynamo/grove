@@ -191,7 +191,7 @@ spec:
             required: rack        # each instance's pods share a rack; inherits topologyName
 ```
 
-From this one object, Grove creates the cliques, the scaling group, and two PodGangs for the scheduler:
+From this one object, Grove creates the cliques, the scaling group, and two PodGangs. Grove doesn't place pods itself: it feeds the PodGangs to the scheduler backend chosen by `schedulerName`, one gang at a time.
 
 ```mermaid
 flowchart TD
@@ -203,30 +203,19 @@ flowchart TD
     FE["PodClique: frontend (2 pods)"]
     P0["prefill instance 0: leader (1 pod) + workers (4 pods)"]
   end
-  subgraph G2["PodGang 2: the extra instance, placed on its own"]
+  subgraph G2["PodGang 2: the extra instance"]
     P1["prefill instance 1: leader (1 pod) + workers (4 pods)"]
   end
+  G1 -->|"sent first"| IN
+  G2 -->|"sent once PodGang 1 is placed"| IN
+  subgraph BELT["Scheduler: KAI Scheduler, Volcano, or Kueue"]
+    direction LR
+    IN["takes in a PodGang as the scheduler's own gang object"] --> PLACE["places all of its pods or none, within topology constraints"] --> BIND["pods bound to nodes"]
+  end
+  style BELT stroke-width:4px
 ```
 
-Grove doesn't schedule pods itself. It hands each PodGang to the scheduler backend picked by `schedulerName`, which translates it into that scheduler's own gang object:
-
-```mermaid
-sequenceDiagram
-  actor You
-  participant G as Grove operator
-  participant B as Scheduler backend (inside Grove)
-  participant S as Scheduler (e.g. KAI)
-  You->>G: kubectl apply PodCliqueSet
-  G->>G: create cliques and pods, held back by a scheduling gate
-  G->>G: compute PodGangs from minAvailable
-  G->>B: each PodGang
-  B->>S: the scheduler's gang object (a PodGroup for KAI and Volcano, a Workload for Kueue)
-  G->>S: lift the scheduling gate on PodGang 1's pods
-  S->>S: place the gang all or nothing, within its topology constraints
-  G->>S: once PodGang 1 is scheduled, lift the gate on PodGang 2
-```
-
-Because the scheduler only ever sees PodGangs, you switch between KAI Scheduler, Volcano, and Kueue by changing `schedulerName`, within each backend's requirements (see [Supported Schedulers](docs/installation.md#supported-schedulers)).
+Until its gang is placed, every pod waits behind a scheduling gate, so no part of a gang can start on its own. The backend translates each PodGang into the scheduler's own format, a PodGroup for KAI Scheduler and Volcano or a Workload for Kueue. Because the scheduler only ever receives PodGangs, you switch between KAI Scheduler, Volcano, and Kueue by changing `schedulerName`, within each backend's requirements (see [Supported Schedulers](docs/installation.md#supported-schedulers)).
 
 You can scale each level on its own: `kubectl scale pcs` copies the whole system, `kubectl scale pcsg` adds prefill instances, and `kubectl scale pclq` adds pods to one role. A decode stage would be one more scaling group in the same spec.
 
