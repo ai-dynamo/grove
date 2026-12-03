@@ -25,7 +25,7 @@ Use upstream Kubernetes `Workload`, `CompositePodGroup`, and `PodGroup` APIs to 
 
 ## Motivation
 
-Grove already defines the scheduling intent: `PodGangMap` creates the `PodGang` layout, and each `PodGang` defines its groups, minimums, and topology. This GREP keeps Grove's general Kubernetes baseline (see [Kubernetes compatibility](../../installation.md#kubernetes-compatibility)); only gang scheduling with `default-scheduler` needs Kubernetes >=1.37. The default-scheduler backend translates that intent into upstream objects and reuses the upstream [workloadbuilder library](https://kubernetes.io/docs/concepts/workloads/workload-api/workloadbuilder/#the-workloadbuilder-library) where applicable when the required WAS capabilities are available. No new Grove API or scheduling model is needed.
+Grove already defines the scheduling intent: `PodGangMap` creates the `PodGang` layout, and each `PodGang` defines its groups, minimums, and topology. This GREP keeps Grove's general Kubernetes >=1.36 baseline. The default-scheduler backend translates that intent into upstream objects and reuses the upstream [workloadbuilder library](https://kubernetes.io/docs/concepts/workloads/workload-api/workloadbuilder/#the-workloadbuilder-library) where applicable when the required WAS capabilities are available. No new Grove API or scheduling model is needed.
 
 ### Goals
 
