@@ -19,8 +19,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-logr/logr"
-
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	"github.com/ai-dynamo/grove/operator/api/common/constants"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
