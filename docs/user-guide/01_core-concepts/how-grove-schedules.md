@@ -200,7 +200,7 @@ metadata:
     kueue.x-k8s.io/queue-name: my-queue
 ```
 
-**On the default Kubernetes scheduler**, set `schedulerName: default-scheduler` or leave it unset, and remove the `topologyConstraint` blocks. Grove still creates the cliques and scaling groups, applies the startup order, and scales and recovers each level. The default scheduler places pods one at a time, though, so nothing guarantees that all five pods of a prefill instance land together. Gang scheduling through the Kubernetes Workload API is in progress; see [GREP-531](../../proposals/531-default-scheduler-hierarchical-scheduling/README.md).
+**On the default Kubernetes scheduler**, set `schedulerName: default-scheduler` or leave it unset, and remove the `topologyConstraint` blocks. Grove still creates the cliques and scaling groups, applies the startup order, and scales and recovers each level. The default scheduler places pods one at a time, though, so nothing guarantees that all five pods of a prefill instance land together. Gang scheduling through the Kubernetes Workload API is in progress; see [Default Kubernetes scheduler](../../installation.md#default-kubernetes-scheduler) for its status and requirements.
 
 The rest of the spec, from cliques and scaling groups to startup order and minimums, stays the same on every backend. See [Supported Schedulers](../../installation.md#supported-schedulers) for each backend's setup.
 
