@@ -184,7 +184,7 @@ You can scale each level on its own: `kubectl scale pcs` copies the whole system
 
 Backends support different parts of the API, so the spec above, written for KAI Scheduler, needs a few changes on another backend:
 
-**On Volcano**, set `schedulerName: volcano` on every clique and remove the `topologyConstraint` blocks, which the Volcano backend doesn't support yet. Pick a queue with an annotation, or leave it out to use the `default` queue:
+**On Volcano**, set `schedulerName: volcano` on every clique and remove the `topologyConstraint` blocks, which the Volcano backend doesn't support yet. Pick a queue with an annotation, or leave it out to use the `default` queue. Grove rejects the PodCliqueSet if that queue does not exist or is not open:
 
 ```yaml
 metadata:
