@@ -43,7 +43,16 @@ The **→ [Quickstart](docs/quickstart.md)** walks through what each resource is
 
 ## How It Works
 
-You describe a whole multi-pod system in one `PodCliqueSet` and state its scheduling requirements as fields. Here is the prefill part of a disaggregated serving stack. Each prefill instance is one leader and four GPU workers that must be placed together, start in order, sit on one rack, and scale as a unit:
+Grove adds four concepts to Kubernetes:
+
+| Concept | What it is |
+| :--- | :--- |
+| [PodCliqueSet](operator/api/core/v1beta1/podcliqueset.go) | The top-level resource. It describes a whole multi-pod system, such as an inference stack or a training job, and is scaled by copying the whole system. |
+| [PodClique](operator/api/core/v1beta1/podclique.go) | A group of pods with one role, such as frontend, leader, or worker. Each clique has its own pod spec, replica count, and startup dependencies. |
+| [PodCliqueScalingGroup](operator/api/core/v1beta1/scalinggroup.go) | A set of cliques that scale together as one unit, such as a prefill leader and its workers. |
+| [PodGang](scheduler/api/core/v1alpha1/podgang.go) | The unit Grove hands to the scheduler: pods that must be placed together or not at all. Grove creates PodGangs for you from the other three. |
+
+For example, here is the prefill part of a disaggregated serving stack, where each prefill instance is one leader and four GPU workers that must be placed together, start in order, sit on one rack, and scale as a unit:
 
 ```yaml
 # Excerpt from a PodCliqueSet spec.template
@@ -67,42 +76,7 @@ podCliqueScalingGroups:
       pack: {required: rack}          # each instance's pods share a rack
 ```
 
-Together with a frontend clique, Grove turns this into two PodGangs, gangs of pods that must be placed together, and feeds them to your scheduler one at a time:
-
-```mermaid
-flowchart TD
-  PCS["PodCliqueSet: disagg-serving"] --> FE
-  PCS --> SG["PodCliqueScalingGroup: prefill (2 replicas)"]
-  SG --> P0
-  SG --> P1
-  subgraph G1["PodGang 1: what the system needs to start"]
-    FE["PodClique: frontend (2 desired, 1 required)"]
-    P0["prefill instance 0: leader (1 pod) + workers (4 pods)"]
-  end
-  subgraph G2["PodGang 2: the extra instance"]
-    P1["prefill instance 1: leader (1 pod) + workers (4 pods)"]
-  end
-  G1 -->|"sent first"| BELT
-  G2 -->|"sent once PodGang 1 is placed"| BELT
-  subgraph BELT["Scheduler backend, chosen by schedulerName"]
-    direction LR
-    IN["translates each PodGang into its own gang objects"] --> PLACE["places each gang's required pods together or not at all"] --> BIND["pods bound to nodes"]
-  end
-  style BELT stroke-width:4px
-```
-
-You pick the backend per PodCliqueSet with `podSpec.schedulerName`, and Grove translates the PodGangs into that scheduler's own gang objects:
-
-| Backend | `schedulerName` | Gang object | Queue | Not supported yet |
-| :--- | :--- | :--- | :--- | :--- |
-| [KAI Scheduler](docs/user-guide/kai-scheduler.md) | `kai-scheduler` | one PodGroup per PodCliqueSet replica, with a subgroup per PodGang | label `kai.scheduler/queue` (required) | |
-| [Volcano](docs/proposals/376-volcano-scheduler-backend/README.md) | `volcano` | one PodGroup per PodGang | annotation `scheduling.grove.io/volcano-queue` (defaults to `default`) | `topologyConstraint` |
-| [Kueue](docs/proposals/704-kueue-tas-integration/README.md) | `kueue` | one Workload per PodGang | label `kueue.x-k8s.io/queue-name` (required) | `autoScalingConfig` on a PodClique |
-| Kubernetes default scheduler | `default-scheduler` (by default, also used when unset) | none yet | none | all-or-nothing gang placement and topology constraints ([in progress](docs/installation.md#default-kubernetes-scheduler)) |
-
-With the default scheduler, Grove still manages the hierarchy, startup order, and scaling, but pods are placed one at a time. More backends are on the [roadmap](#roadmap). You can scale each level on its own: `kubectl scale pcs` copies the whole system, `kubectl scale pcsg` adds prefill instances, and `kubectl scale pclq` adds pods to one role.
-
-**→ [How Grove schedules a multi-node workload](docs/user-guide/01_core-concepts/how-grove-schedules.md)** builds the full spec one requirement at a time.
+You choose the scheduler per PodCliqueSet with `podSpec.schedulerName`. KAI Scheduler, Volcano, and Kueue place each PodGang all-or-nothing; the Kubernetes default scheduler runs the same spec but places pods one at a time. **→ [How Grove schedules a multi-node workload](docs/user-guide/01_core-concepts/how-grove-schedules.md)** builds this spec one requirement at a time and compares the backends.
 
 **→ [Core Concepts tutorial](docs/user-guide/01_core-concepts/01_overview.md)** · **→ [API Reference](docs/api-reference/operator-api.md)** · **→ [More samples](operator/samples)**
 
