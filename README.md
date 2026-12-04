@@ -83,8 +83,8 @@ You choose the scheduler per PodCliqueSet with `podSpec.schedulerName`. KAI Sche
 ## Example Use Cases
 
 - **Multi-node, disaggregated inference for large models** ***(Dynamo, llm-d, SGLang, vLLM, etc.)***: [Visualization](docs/assets/multinode-disaggregated.excalidraw.png)
-- **Distributed training jobs** ***(Megatron-LM, PyTorch Distributed, Kubeflow Trainer, etc.)***
-- **RL and hybrid training/serving pipelines** ***(verl, Ray, etc.)***
+- **Distributed training jobs** ***(Kubeflow Trainer, Megatron-LM, PyTorch Distributed, etc.)***
+- **RL and hybrid training/serving pipelines** ***(Ray, verl, etc.)***
 - **Single-node, disaggregated inference**: [Visualization](docs/assets/singlenode-disaggregated.excalidraw.png)
 - **Agentic pipelines of models**: [Visualization](docs/assets/agentic-pipeline.excalidraw.png)
 - **Aggregated single-node or single-accelerator inference**: [Visualization](docs/assets/singlenode-aggregated.excalidraw.png)
