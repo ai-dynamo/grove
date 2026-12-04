@@ -125,6 +125,7 @@ func (v *pcsValidator) validatePodCliqueSetTemplateSpec(fldPath *field.Path) ([]
 		allErrs = append(allErrs, errs...)
 	}
 	allErrs = append(allErrs, v.validatePodCliqueScalingGroupConfigs(fldPath.Child("podCliqueScalingGroups"))...)
+	allErrs = append(allErrs, validateSnapshotConfiguration(&v.pcs.Spec.Template, fldPath)...)
 	allErrs = append(allErrs, v.validateTerminationDelay(fldPath.Child("terminationDelay"))...)
 
 	return warnings, allErrs
