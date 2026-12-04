@@ -33,9 +33,11 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/samber/lo"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
@@ -52,6 +54,9 @@ var (
 	_ component.Operator[grovecorev1beta1.PodCliqueSet, pcssync.State, pcssync.Result] = (*_resource)(nil)
 	_ component.PCSReplicaResourceObserver                                             = (*_resource)(nil)
 )
+
+// defaultCPUUtilizationPercent is the target the API server defaults an HPA without metrics to.
+const defaultCPUUtilizationPercent int32 = 80
 
 type _resource struct {
 	client client.Client
@@ -308,6 +313,11 @@ func (r _resource) buildResource(pcs *grovecorev1beta1.PodCliqueSet, hpa *autosc
 		APIVersion: grovecorev1beta1.SchemeGroupVersion.String(),
 	}
 	hpa.Spec.Metrics = expectedHPAInfo.scaleConfig.Metrics
+	if len(hpa.Spec.Metrics) == 0 {
+		// The API server fills an empty metrics list with this default. Setting it here keeps the
+		// desired spec equal to the stored one, so an unchanged HPA is not patched on every sync.
+		hpa.Spec.Metrics = defaultMetrics()
+	}
 	hpa.Labels = getLabels(pcs.Name, hpa.Name, expectedHPAInfo.replicaIndex)
 	if err := controllerutil.SetControllerReference(pcs, hpa, r.scheme); err != nil {
 		return groveerr.WrapError(err,
@@ -317,6 +327,23 @@ func (r _resource) buildResource(pcs *grovecorev1beta1.PodCliqueSet, hpa *autosc
 		)
 	}
 	return nil
+}
+
+// defaultMetrics returns the metric the API server sets on an autoscaling/v2 HPA that has none:
+// 80% average CPU utilization. See AutoScalingConfig.Metrics.
+func defaultMetrics() []autoscalingv2.MetricSpec {
+	return []autoscalingv2.MetricSpec{
+		{
+			Type: autoscalingv2.ResourceMetricSourceType,
+			Resource: &autoscalingv2.ResourceMetricSource{
+				Name: corev1.ResourceCPU,
+				Target: autoscalingv2.MetricTarget{
+					Type:               autoscalingv2.UtilizationMetricType,
+					AverageUtilization: ptr.To(defaultCPUUtilizationPercent),
+				},
+			},
+		},
+	}
 }
 
 // getLabels constructs labels for an HPA resource.

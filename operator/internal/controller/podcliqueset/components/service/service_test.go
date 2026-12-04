@@ -39,6 +39,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 // TestNew tests creating a new Service operator.
@@ -632,6 +633,60 @@ func TestDelete(t *testing.T) {
 		// Should not error when services don't exist
 		require.NoError(t, err)
 	})
+}
+
+// TestSyncDoesNotPatchServerDefaultedService checks that an unchanged headless Service, as the API
+// server stores it with its defaulted spec fields, is not patched again on every sync, and that a
+// change to a field Grove owns is still applied.
+func TestSyncDoesNotPatchServerDefaultedService(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, grovecorev1beta1.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+	pcs := &grovecorev1beta1.PodCliqueSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-pcs", Namespace: "default", UID: "pcs-uid"},
+		Spec: grovecorev1beta1.PodCliqueSetSpec{
+			Replicas: 1,
+			Template: grovecorev1beta1.PodCliqueSetTemplateSpec{
+				HeadlessServiceConfig: &grovecorev1beta1.HeadlessServiceConfig{PublishNotReadyAddresses: true},
+			},
+		},
+	}
+	svcKey := client.ObjectKey{Namespace: "default", Name: "test-pcs-0"}
+	stored := emptyService(svcKey)
+	require.NoError(t, (&_resource{scheme: scheme}).buildResource(stored, pcs, 0))
+	// Fields the API server fills in when it creates a headless ClusterIP Service.
+	stored.Spec.Type = corev1.ServiceTypeClusterIP
+	stored.Spec.SessionAffinity = corev1.ServiceAffinityNone
+	stored.Spec.ClusterIPs = []string{corev1.ClusterIPNone}
+	stored.Spec.IPFamilies = []corev1.IPFamily{corev1.IPv4Protocol}
+	stored.Spec.IPFamilyPolicy = ptr.To(corev1.IPFamilyPolicySingleStack)
+	stored.Spec.InternalTrafficPolicy = ptr.To(corev1.ServiceInternalTrafficPolicyCluster)
+
+	patches := 0
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(stored).WithInterceptorFuncs(interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			patches++
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	}).Build()
+	operator := New(cl, scheme)
+	state := &pcssync.State{ExpectedReplicaIndices: []int{0}}
+
+	for range 2 {
+		_, err := operator.Sync(context.Background(), logr.Discard(), pcs, state)
+		require.NoError(t, err)
+	}
+	assert.Zero(t, patches, "an unchanged headless Service must not be patched")
+
+	pcs.Spec.Template.HeadlessServiceConfig.PublishNotReadyAddresses = false
+	_, err := operator.Sync(context.Background(), logr.Discard(), pcs, state)
+	require.NoError(t, err)
+	assert.Equal(t, 1, patches)
+	svc := &corev1.Service{}
+	require.NoError(t, cl.Get(context.Background(), svcKey, svc))
+	assert.False(t, svc.Spec.PublishNotReadyAddresses)
+	assert.Equal(t, corev1.ClusterIPNone, svc.Spec.ClusterIP)
+	assert.Equal(t, corev1.ServiceTypeClusterIP, svc.Spec.Type)
 }
 
 func serviceForReplica(pcsName, namespace string, replicaIndex int, ownerReference metav1.OwnerReference) *corev1.Service {
