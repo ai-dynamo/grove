@@ -443,7 +443,7 @@ func TestDifferentIndexSourceCleanupRequiresObservation(t *testing.T) {
 			reconciler := &Reconciler{operatorRegistry: registry, pcsgResourceObserver: emptyObserver, pclqResourceObserver: emptyObserver}
 			pcs := testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, "uid").
 				WithUpdateProgress(&grovecorev1beta1.PodCliqueSetUpdateProgress{
-					RequiresReplicaRecreation: true,
+					RequiresReplicaRecreation: new(true),
 					CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{
 						ReplicaIndex: 2,
 						Replacement:  &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{TargetReplicaIndex: 1},
@@ -506,7 +506,7 @@ func TestRetiredSourceCleanupRequiresObservation(t *testing.T) {
 			}
 			pcs := testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, "uid").
 				WithUpdateProgress(&grovecorev1beta1.PodCliqueSetUpdateProgress{
-					RequiresReplicaRecreation: true,
+					RequiresReplicaRecreation: new(true),
 					CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{
 						ReplicaIndex: 1,
 						Replacement: &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{
@@ -1016,7 +1016,7 @@ func TestSyncPodCliqueSetResourcesCleanupDuringPodGangWait(t *testing.T) {
 			pcs.Spec.Template.Cliques[0].Spec.PodSpec.ServiceAccountName = "repaired"
 			pcs.Status.CurrentGenerationHash = new("target")
 			pcs.Status.UpdateProgress = &grovecorev1beta1.PodCliqueSetUpdateProgress{
-				RequiresReplicaRecreation: true,
+				RequiresReplicaRecreation: new(true),
 				CurrentlyUpdating:         []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{ReplicaIndex: 0, Replacement: &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{TargetReplicaIndex: 0}}},
 			}
 			pclq := testutils.NewPodCliqueBuilder(pcs.Name, pcs.UID, "worker", pcs.Namespace, 1).WithMinAvailable(1).Build()
@@ -1333,8 +1333,8 @@ func TestSchedulingChangeAtZeroReplicasAcknowledgesCombinedProgressBeforeScaleOu
 			require.Equal(t, targetGenerationHash, *initializedPCS.Status.CurrentGenerationHash)
 			require.Equal(t, targetSchedulingHash, *initializedPCS.Status.AppliedSchedulingConfigurationHash)
 			require.NotNil(t, initializedPCS.Status.UpdateProgress)
-			require.True(t, initializedPCS.Status.UpdateProgress.RequiresReplicaRecreation)
-			require.Equal(t, targetSchedulingHash, initializedPCS.Status.UpdateProgress.TargetSchedulingConfigurationHash)
+			require.True(t, ptr.Deref(initializedPCS.Status.UpdateProgress.RequiresReplicaRecreation, false))
+			require.Equal(t, targetSchedulingHash, ptr.Deref(initializedPCS.Status.UpdateProgress.TargetSchedulingConfigurationHash, ""))
 			require.NotNil(t, initializedPCS.Status.UpdateProgress.UpdateEndedAt, "generation and zero-replica completion must share one transaction")
 			require.False(t, reconciler.pcsGenerationStatusExpectations.ClearIfSatisfied(pcs.ObjectMeta, new(targetGenerationHash), new(appliedSchedulingHash)), "partial progress must not satisfy the combined expectation")
 			require.False(t, reconciler.pcsGenerationStatusExpectations.ClearIfSatisfied(stalePCS.ObjectMeta, stalePCS.Status.CurrentGenerationHash, stalePCS.Status.AppliedSchedulingConfigurationHash), "initialization must expect the new generation hash")
@@ -1407,7 +1407,7 @@ func TestScaleInBeforeFirstCompletedReconcilePreservesRetainedTarget(t *testing.
 		WithPodCliqueSetGenerationHash(new(currentGenerationHash)).
 		WithAppliedSchedulingConfigurationHash(new("previous-scheduling")).
 		WithUpdateProgress(&grovecorev1beta1.PodCliqueSetUpdateProgress{
-			RequiresReplicaRecreation: true, TargetSchedulingConfigurationHash: currentSchedulingHash,
+			RequiresReplicaRecreation: new(true), TargetSchedulingConfigurationHash: new(currentSchedulingHash),
 			CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{
 				ReplicaIndex: 1,
 				Replacement:  &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{TargetReplicaIndex: 1, SourceCleanupCompletedAt: &cleanupTime},
@@ -1532,7 +1532,7 @@ func TestSyncPodCliqueSetResourcesPreservesProgressOnObservationError(t *testing
 	pcs := testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, "uid").
 		WithScalingProgress(&grovecorev1beta1.PodCliqueSetScalingProgress{ScaleInReplicaIndices: []int32{0, 2}}).
 		WithUpdateProgress(&grovecorev1beta1.PodCliqueSetUpdateProgress{
-			RequiresReplicaRecreation: true,
+			RequiresReplicaRecreation: new(true),
 			CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{
 				ReplicaIndex: 0,
 				Replacement:  &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{TargetReplicaIndex: 0},
@@ -1657,7 +1657,7 @@ func TestSyncPodCliqueSetResourcesWaitsForDescendants(t *testing.T) {
 			pcs := pcsTemplate.DeepCopy()
 			pcs.Status.ScalingProgress = &grovecorev1beta1.PodCliqueSetScalingProgress{ScaleInReplicaIndices: []int32{2, 4}}
 			pcs.Status.UpdateProgress = &grovecorev1beta1.PodCliqueSetUpdateProgress{
-				RequiresReplicaRecreation: true,
+				RequiresReplicaRecreation: new(true),
 				CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{
 					ReplicaIndex: 2,
 					Replacement:  &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{TargetReplicaIndex: 2},

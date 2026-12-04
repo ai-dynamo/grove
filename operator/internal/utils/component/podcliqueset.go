@@ -28,6 +28,7 @@ import (
 	"github.com/samber/lo"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -131,7 +132,7 @@ func updateInProgress(pcs *grovecorev1beta1.PodCliqueSet) bool {
 // replica's workload and scheduling resources. Replica recreation takes precedence over the configured
 // update strategy.
 func IsPCSReplicaRecreationInProgress(pcs *grovecorev1beta1.PodCliqueSet) bool {
-	return updateInProgress(pcs) && pcs.Status.UpdateProgress.RequiresReplicaRecreation
+	return updateInProgress(pcs) && ptr.Deref(pcs.Status.UpdateProgress.RequiresReplicaRecreation, false)
 }
 
 // ComputePCSReplicaCleanupIndices returns a new set containing ordinary scale-in

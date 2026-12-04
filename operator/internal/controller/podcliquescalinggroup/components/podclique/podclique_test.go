@@ -71,7 +71,7 @@ func TestBuildResourcePreservesUnreconciledPriorGeneration(t *testing.T) {
 	assert.Equal(t, "S0", child.Labels[apicommon.LabelPodCliqueSetGenerationHash])
 	require.Nil(t, child.Status.CurrentPodCliqueSetGenerationHash)
 	sourceS0 := child.DeepCopy()
-	pcs.Status.UpdateProgress = &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: true, CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{ReplicaIndex: 0, Replacement: &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{TargetReplicaIndex: 0}}}}
+	pcs.Status.UpdateProgress = &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: new(true), CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{ReplicaIndex: 0, Replacement: &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{TargetReplicaIndex: 0}}}}
 	pcs.Status.CurrentGenerationHash = new("S1")
 	pcs.Spec.Template.Cliques[0].Spec.MinAvailable = new(int32(2))
 	pcs.Spec.Template.Cliques[0].Spec.PodSpec.Containers[0].Image = "new"
@@ -95,6 +95,7 @@ func TestBuildResourcePreservesUnreconciledPriorGeneration(t *testing.T) {
 	assert.Equal(t, "S0", child.Labels[apicommon.LabelPodCliqueSetGenerationHash])
 }
 
+// TestBuildResourceGenerationAndRevision verifies child revision selection follows the PCS update mode.
 func TestBuildResourceGenerationAndRevision(t *testing.T) {
 	cases := []struct {
 		name          string
@@ -142,7 +143,7 @@ func TestBuildResourceGenerationAndRevision(t *testing.T) {
 			if tc.canceled {
 				selection.Replacement.CanceledAt = new(metav1.Now())
 			}
-			progress := &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: !tc.coherent, CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{selection}}
+			progress := &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: new(!tc.coherent), CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{selection}}
 			if tc.noUpdate {
 				progress = nil
 			}

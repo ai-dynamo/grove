@@ -1326,9 +1326,9 @@ func Convert_v1beta1_PodCliqueSetTemplateSpec_To_v1alpha1_PodCliqueSetTemplateSp
 }
 
 func autoConvert_v1alpha1_PodCliqueSetUpdateProgress_To_v1beta1_PodCliqueSetUpdateProgress(in *PodCliqueSetUpdateProgress, out *v1beta1.PodCliqueSetUpdateProgress, s conversion.Scope) error {
-	out.RequiresReplicaRecreation = in.RequiresReplicaRecreation
-	out.TargetSchedulingConfigurationHash = in.TargetSchedulingConfigurationHash
-	out.PreviousPodCliqueSetGenerationHash = (*string)(unsafe.Pointer(in.PreviousPodCliqueSetGenerationHash))
+	out.RequiresReplicaRecreation = (*bool)(unsafe.Pointer(in.RequiresReplicaRecreation))
+	out.TargetSchedulingConfigurationHash = (*string)(unsafe.Pointer(in.TargetSchedulingConfigurationHash))
+	out.PreviousGenerationHash = (*string)(unsafe.Pointer(in.PreviousGenerationHash))
 	out.UpdateStartedAt = in.UpdateStartedAt
 	out.UpdateEndedAt = (*v1.Time)(unsafe.Pointer(in.UpdateEndedAt))
 	out.UpdatedPodCliquesCount = in.UpdatedPodCliquesCount
@@ -1347,9 +1347,9 @@ func Convert_v1alpha1_PodCliqueSetUpdateProgress_To_v1beta1_PodCliqueSetUpdatePr
 }
 
 func autoConvert_v1beta1_PodCliqueSetUpdateProgress_To_v1alpha1_PodCliqueSetUpdateProgress(in *v1beta1.PodCliqueSetUpdateProgress, out *PodCliqueSetUpdateProgress, s conversion.Scope) error {
-	out.RequiresReplicaRecreation = in.RequiresReplicaRecreation
-	out.TargetSchedulingConfigurationHash = in.TargetSchedulingConfigurationHash
-	out.PreviousPodCliqueSetGenerationHash = (*string)(unsafe.Pointer(in.PreviousPodCliqueSetGenerationHash))
+	out.RequiresReplicaRecreation = (*bool)(unsafe.Pointer(in.RequiresReplicaRecreation))
+	out.TargetSchedulingConfigurationHash = (*string)(unsafe.Pointer(in.TargetSchedulingConfigurationHash))
+	out.PreviousGenerationHash = (*string)(unsafe.Pointer(in.PreviousGenerationHash))
 	out.UpdateStartedAt = in.UpdateStartedAt
 	out.UpdateEndedAt = (*v1.Time)(unsafe.Pointer(in.UpdateEndedAt))
 	out.UpdatedPodCliquesCount = in.UpdatedPodCliquesCount

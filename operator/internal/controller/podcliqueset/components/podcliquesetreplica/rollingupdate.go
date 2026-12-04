@@ -24,6 +24,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/utils/ptr"
 )
 
 // reconcileCurrentlyUpdatingResult contains status changes identified while reconciling selected PCS replicas.
@@ -67,7 +68,7 @@ func newUpdateStrategyHooks(
 	replicaInfosByIndex pcsReplicaInfoByIndex,
 	pcsReplicaIndicesAfterScaling sets.Set[int],
 	delWork *deletionWork) updateStrategyHooks {
-	if pcs.Status.UpdateProgress.RequiresReplicaRecreation {
+	if ptr.Deref(pcs.Status.UpdateProgress.RequiresReplicaRecreation, false) {
 		return newPCSReplicaRecreationStrategyHooks(
 			pcs,
 			replicaInfosByIndex,
@@ -99,7 +100,7 @@ func advancePCSUpdateProgress(pcs *grovecorev1beta1.PodCliqueSet, updateHooks up
 	if updateHooks.isUpdateComplete() {
 		pcs.Status.UpdateProgress.UpdateEndedAt = &reconcileTime
 		pcs.Status.UpdateProgress.CurrentlyUpdating = nil
-		pcs.Status.AppliedSchedulingConfigurationHash = new(pcs.Status.UpdateProgress.TargetSchedulingConfigurationHash)
+		pcs.Status.AppliedSchedulingConfigurationHash = new(ptr.Deref(pcs.Status.UpdateProgress.TargetSchedulingConfigurationHash, ""))
 		return nil
 	}
 	selectedPCSReplicas := updateHooks.selectReplicasToUpdate()
@@ -249,7 +250,7 @@ func pcsReplicaUpdateSelectionBudget(
 // Replica indices are ordered ascending within each group. Replicas already selected for update are retained
 // separately and are not passed through this ordering.
 func orderPCSReplicaInfoBySchedulingConfigRolloutPriority(pcs *grovecorev1beta1.PodCliqueSet) func(a, b pcsReplicaInfo) int {
-	supersededGenerationHash := pcs.Status.UpdateProgress.PreviousPodCliqueSetGenerationHash
+	supersededGenerationHash := pcs.Status.UpdateProgress.PreviousGenerationHash
 	return func(a, b pcsReplicaInfo) int {
 		aConverged := supersededGenerationHash != nil && a.hasConvergedToPCSGeneration(pcs, *supersededGenerationHash)
 		bConverged := supersededGenerationHash != nil && b.hasConvergedToPCSGeneration(pcs, *supersededGenerationHash)

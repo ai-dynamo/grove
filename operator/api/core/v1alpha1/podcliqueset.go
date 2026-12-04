@@ -157,17 +157,17 @@ type PodCliqueSetUpdateProgress struct {
 	// spec.updateStrategy. Grove sets this field when scheduling configuration changes and preserves it across superseding
 	// updates until replica recreation completes.
 	// +optional
-	RequiresReplicaRecreation bool `json:"requiresReplicaRecreation,omitempty"`
+	RequiresReplicaRecreation *bool `json:"requiresReplicaRecreation,omitempty"`
 	// TargetSchedulingConfigurationHash identifies the scheduling configuration that this update must converge to.
 	// On successful completion, it is copied to PodCliqueSetStatus.AppliedSchedulingConfigurationHash.
 	// Older operators may omit this field during upgrades and downgrades.
 	// +optional
-	TargetSchedulingConfigurationHash string `json:"targetSchedulingConfigurationHash,omitempty"`
-	// PreviousPodCliqueSetGenerationHash identifies the PodCliqueSet generation that was the update target immediately
+	TargetSchedulingConfigurationHash *string `json:"targetSchedulingConfigurationHash,omitempty"`
+	// PreviousGenerationHash identifies the PodCliqueSet generation that was the update target immediately
 	// before the current update was initialized. It distinguishes replicas that had converged to the previous target from
 	// replicas that had not.
 	// +optional
-	PreviousPodCliqueSetGenerationHash *string `json:"previousPodCliqueSetGenerationHash,omitempty"`
+	PreviousGenerationHash *string `json:"previousGenerationHash,omitempty"`
 	// UpdateStartedAt is the time at which the update started for the PodCliqueSet.
 	UpdateStartedAt metav1.Time `json:"updateStartedAt,omitempty"`
 	// UpdateEndedAt is the time at which Grove does not have any work pending to manifest the update.

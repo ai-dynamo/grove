@@ -105,6 +105,7 @@ func TestIsPodGangEntryEmpty(t *testing.T) {
 	}
 }
 
+// TestShouldAdvanceEntriesGenerationHash verifies when PodGangMap entries may advance to the current generation.
 func TestShouldAdvanceEntriesGenerationHash(t *testing.T) {
 	t.Parallel()
 
@@ -173,21 +174,21 @@ func TestShouldAdvanceEntriesGenerationHash(t *testing.T) {
 		{
 			name:           "Coherent replica recreation preserves old entries",
 			strategyType:   ptr.To(grovecorev1beta1.CoherentStrategy),
-			updateProgress: &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: true},
+			updateProgress: &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: new(true)},
 			entryHashes:    []string{"old"},
 			expected:       false,
 		},
 		{
 			name:           "RollingRecreate replica recreation preserves old entries",
 			strategyType:   ptr.To(grovecorev1beta1.RollingRecreateStrategy),
-			updateProgress: &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: true},
+			updateProgress: &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: new(true)},
 			entryHashes:    []string{"old"},
 			expected:       false,
 		},
 		{
 			name:           "OnDelete replica recreation preserves old entries",
 			strategyType:   ptr.To(grovecorev1beta1.OnDeleteStrategy),
-			updateProgress: &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: true},
+			updateProgress: &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: new(true)},
 			entryHashes:    []string{"old"},
 			expected:       false,
 		},

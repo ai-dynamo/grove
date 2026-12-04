@@ -499,6 +499,7 @@ func TestBackend_SyncPodGang_KeepsReplicaPodGroupForRetainedSparseReplica(t *tes
 	require.NoError(t, cl.Get(context.Background(), client.ObjectKeyFromObject(replicaPodGroup), &kaischedulingv2alpha2.PodGroup{}))
 }
 
+// TestBackend_SyncPodGang_ReplicaRecreationCleanupWithoutPodGangMap verifies cleanup without the source PodGangMap.
 func TestBackend_SyncPodGang_ReplicaRecreationCleanupWithoutPodGangMap(t *testing.T) {
 	at := metav1.NewTime(time.Unix(100, 0).UTC())
 	tests := []struct {
@@ -572,7 +573,7 @@ func TestBackend_SyncPodGang_ReplicaRecreationCleanupWithoutPodGangMap(t *testin
 			ctx := t.Context()
 			pcs := newPodCliqueSet("recreating-pcs", "team-a")
 			pcs.Status.UpdateProgress = &grovecorev1beta1.PodCliqueSetUpdateProgress{
-				RequiresReplicaRecreation: true,
+				RequiresReplicaRecreation: new(true),
 				CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{
 					ReplicaIndex: 0,
 					Replacement:  tc.replacement.DeepCopy(),
@@ -609,11 +610,12 @@ func TestBackend_SyncPodGang_ReplicaRecreationCleanupWithoutPodGangMap(t *testin
 	}
 }
 
+// TestBackend_SyncPodGang_RecreationCleanupWaitsForActivePods verifies active Pods delay scheduler cleanup.
 func TestBackend_SyncPodGang_RecreationCleanupWaitsForActivePods(t *testing.T) {
 	ctx := t.Context()
 	pcs := newPodCliqueSet("recreating-pcs", "team-a")
 	pcs.Status.UpdateProgress = &grovecorev1beta1.PodCliqueSetUpdateProgress{
-		RequiresReplicaRecreation: true,
+		RequiresReplicaRecreation: new(true),
 		CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{
 			ReplicaIndex: 0,
 			Replacement: &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{
@@ -647,6 +649,8 @@ func TestBackend_SyncPodGang_RecreationCleanupWaitsForActivePods(t *testing.T) {
 	assertPodGangFinalizerRemoved(t, cl, podGang)
 }
 
+// TestBackend_SyncPodGang_RecreationCleanupPreservesDeletionGuards verifies scheduler cleanup retains deletion
+// safeguards.
 func TestBackend_SyncPodGang_RecreationCleanupPreservesDeletionGuards(t *testing.T) {
 	deleteErr := apierrors.NewInternalError(errors.New("delete unavailable"))
 	tests := []struct {
@@ -670,7 +674,7 @@ func TestBackend_SyncPodGang_RecreationCleanupPreservesDeletionGuards(t *testing
 			ctx := t.Context()
 			pcs := newPodCliqueSet("recreating-pcs", "team-a")
 			pcs.Status.UpdateProgress = &grovecorev1beta1.PodCliqueSetUpdateProgress{
-				RequiresReplicaRecreation: true,
+				RequiresReplicaRecreation: new(true),
 				CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{
 					ReplicaIndex: 0,
 					Replacement: &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{

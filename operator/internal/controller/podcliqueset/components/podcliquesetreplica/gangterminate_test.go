@@ -253,11 +253,12 @@ func TestCreatePCSReplicaDeleteTaskDeletesPodGangMap(t *testing.T) {
 	assert.True(t, apierrors.IsNotFound(err), "expected PodGangMap to be deleted, got %v", err)
 }
 
+// TestComputePCSReplicaGangTerminationCandidates verifies gang termination selection during replica reconciliation.
 func TestComputePCSReplicaGangTerminationCandidates(t *testing.T) {
 	t.Parallel()
 	endedAt := metav1.NewTime(time.Unix(100, 0).UTC())
 	pcs := rollingUpdateTestPCS()
-	pcs.Status.UpdateProgress.RequiresReplicaRecreation = true
+	pcs.Status.UpdateProgress.RequiresReplicaRecreation = new(true)
 	pcs.Status.UpdateProgress.CurrentlyUpdating = []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{
 		{ReplicaIndex: 2, Replacement: &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{TargetReplicaIndex: 1, RetiredSourceReplicaIndices: []int32{3}}},
 		{ReplicaIndex: 4},

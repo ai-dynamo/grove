@@ -55,6 +55,7 @@ import (
 	"k8s.io/apimachinery/pkg/watch"
 	watchtools "k8s.io/client-go/tools/watch"
 	"k8s.io/client-go/util/retry"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/yaml"
@@ -979,7 +980,7 @@ func Test_RR9_ScaleOutDuringActiveReplicaRecreation(t *testing.T) {
 	held := requireReplicaSnapshot(t, tc)
 	require.NoError(t, validateRecreationWhileBlocked(first.PCS, held.PCS))
 	assert.Equal(t, first.PCS.Status.CurrentGenerationHash, held.PCS.Status.CurrentGenerationHash)
-	assert.Equal(t, target.SchedulingHash, held.PCS.Status.UpdateProgress.TargetSchedulingConfigurationHash)
+	assert.Equal(t, target.SchedulingHash, ptr.Deref(held.PCS.Status.UpdateProgress.TargetSchedulingConfigurationHash, ""))
 	assert.Equal(t, first.PCS.Status.UpdateProgress.UpdateStartedAt, held.PCS.Status.UpdateProgress.UpdateStartedAt)
 	assertReplicaResourceUIDsUnchanged(t, first, held)
 	require.NoError(t, waitForStandaloneReplicaUnavailable(tc, "pc-a", 0))
@@ -1089,7 +1090,7 @@ func Test_RR10_NonTargetScaleInDuringActiveReplicaRecreation(t *testing.T) {
 	held := requireReplicaSnapshot(t, tc)
 	require.NoError(t, validateRecreationWhileBlocked(first.PCS, held.PCS))
 	assert.Equal(t, first.PCS.Status.CurrentGenerationHash, held.PCS.Status.CurrentGenerationHash)
-	assert.Equal(t, target.SchedulingHash, held.PCS.Status.UpdateProgress.TargetSchedulingConfigurationHash)
+	assert.Equal(t, target.SchedulingHash, ptr.Deref(held.PCS.Status.UpdateProgress.TargetSchedulingConfigurationHash, ""))
 	assert.Equal(t, first.PCS.Status.UpdateProgress.UpdateStartedAt, held.PCS.Status.UpdateProgress.UpdateStartedAt)
 	assertReplicaResourceUIDsUnchanged(t, first, held)
 	assertReplicaConfiguration(t, held, want)
@@ -1153,7 +1154,7 @@ func Test_RR11_MinAvailableChangeDuringTemplateUpdate(t *testing.T) {
 			assertReplicaResourceUIDsUnchanged(t, before, first)
 			firstProgress := first.PCS.Status.UpdateProgress
 			require.NotNil(t, firstProgress)
-			require.False(t, firstProgress.RequiresReplicaRecreation, "the first update must be an ordinary template update")
+			require.False(t, ptr.Deref(firstProgress.RequiresReplicaRecreation, false), "the first update must be an ordinary template update")
 			require.Nil(t, firstProgress.UpdateEndedAt)
 			require.Len(t, firstProgress.CurrentlyUpdating, 1)
 			require.Equal(t, int32(0), firstProgress.CurrentlyUpdating[0].ReplicaIndex)
@@ -1178,7 +1179,7 @@ func Test_RR11_MinAvailableChangeDuringTemplateUpdate(t *testing.T) {
 			secondPCS, err := waitForRecreationSupersession(watchCtx, pcsWatcher, first.PCS)
 			require.NoError(t, err, "MinAvailable must supersede the unfinished template update with replica recreation")
 			target := requireSchedulingTargetChanged(t, first.PCS, secondPCS)
-			require.Equal(t, first.PCS.Status.CurrentGenerationHash, secondPCS.Status.UpdateProgress.PreviousPodCliqueSetGenerationHash)
+			require.Equal(t, first.PCS.Status.CurrentGenerationHash, secondPCS.Status.UpdateProgress.PreviousGenerationHash)
 
 			tests.Logger.Info("4. Verify source cleanup and fresh replacement resources include both changes")
 			_, err = waitForSameIndexReplacementCleanup(tc, 0)
@@ -1453,7 +1454,7 @@ func Test_RR14_ScaleToZeroCancelsSameIndexReplacement(t *testing.T) {
 			require.NotNil(t, canceled.Replacement.CanceledAt)
 			require.Nil(t, canceled.UpdateEndedAt)
 			require.Equal(t, target.GenerationHash, *zeroPCS.Status.CurrentGenerationHash)
-			require.Equal(t, target.SchedulingHash, progress.TargetSchedulingConfigurationHash)
+			require.Equal(t, target.SchedulingHash, ptr.Deref(progress.TargetSchedulingConfigurationHash, ""))
 			require.Equal(t, first.PCS.Status.AppliedSchedulingConfigurationHash, zeroPCS.Status.AppliedSchedulingConfigurationHash,
 				"zero desired replicas must not complete recreation before canceled resources are cleaned up")
 
@@ -2180,7 +2181,7 @@ func Test_RR20_MinAvailableChangeAtZeroReplicasAllowsScaleOut(t *testing.T) {
 			completed, err := updateutils.GetPCS(tc, tc.Workload.Name)
 			require.NoError(t, err)
 			require.NotNil(t, completed.Status.UpdateProgress)
-			target := recreationTarget{GenerationHash: *completed.Status.CurrentGenerationHash, SchedulingHash: completed.Status.UpdateProgress.TargetSchedulingConfigurationHash}
+			target := recreationTarget{GenerationHash: *completed.Status.CurrentGenerationHash, SchedulingHash: ptr.Deref(completed.Status.UpdateProgress.TargetSchedulingConfigurationHash, "")}
 			require.NotEqual(t, *before.Status.AppliedSchedulingConfigurationHash, target.SchedulingHash)
 			assertReplicaRecreationCompleted(t, completed, expectedReplicaRecreationCompletion{
 				GenerationHash: target.GenerationHash, SchedulingHash: target.SchedulingHash, Replicas: 0,
@@ -2251,7 +2252,7 @@ func Test_RR21_MinAvailableChangeAndScaleToZeroDuringTemplateUpdate(t *testing.T
 			before := requireReplicaSnapshot(t, tc)
 			require.Nil(t, before.PCS.Status.ScalingProgress, "scale-in must not already be recorded before handoff")
 			require.NotNil(t, before.PCS.Status.UpdateProgress)
-			require.False(t, before.PCS.Status.UpdateProgress.RequiresReplicaRecreation)
+			require.False(t, ptr.Deref(before.PCS.Status.UpdateProgress.RequiresReplicaRecreation, false))
 			require.Nil(t, before.PCS.Status.UpdateProgress.UpdateEndedAt)
 			require.Len(t, before.PCS.Status.UpdateProgress.CurrentlyUpdating, 1)
 			require.Nil(t, before.PCS.Status.UpdateProgress.CurrentlyUpdating[0].Replacement)
@@ -2272,7 +2273,7 @@ func Test_RR21_MinAvailableChangeAndScaleToZeroDuringTemplateUpdate(t *testing.T
 			require.Empty(t, held.Status.UpdateProgress.CurrentlyUpdating, "scale-in must remove the inherited non-replacement selection")
 			require.NotNil(t, held.Status.ScalingProgress)
 			require.Equal(t, []int32{0}, held.Status.ScalingProgress.ScaleInReplicaIndices)
-			target := recreationTarget{GenerationHash: *held.Status.CurrentGenerationHash, SchedulingHash: held.Status.UpdateProgress.TargetSchedulingConfigurationHash}
+			target := recreationTarget{GenerationHash: *held.Status.CurrentGenerationHash, SchedulingHash: ptr.Deref(held.Status.UpdateProgress.TargetSchedulingConfigurationHash, "")}
 			require.NotEqual(t, *before.PCS.Status.AppliedSchedulingConfigurationHash, target.SchedulingHash)
 
 			tests.Logger.Info("3. Finish scale-in without making the obsolete template-update pods Ready")
@@ -2470,7 +2471,7 @@ func Test_RR24_MinAvailableDecreaseAfterCompletedRecreation(t *testing.T) {
 	require.NotNil(t, before.PCS.Status.UpdateProgress.UpdateEndedAt)
 	require.Empty(t, before.PCS.Status.UpdateProgress.CurrentlyUpdating)
 	require.Nil(t, before.PCS.Status.ScalingProgress)
-	require.Equal(t, new(before.PCS.Status.UpdateProgress.TargetSchedulingConfigurationHash), before.PCS.Status.AppliedSchedulingConfigurationHash)
+	require.Equal(t, new(ptr.Deref(before.PCS.Status.UpdateProgress.TargetSchedulingConfigurationHash, "")), before.PCS.Status.AppliedSchedulingConfigurationHash)
 	require.NotEqual(t, original.PCS.Status.AppliedSchedulingConfigurationHash, before.PCS.Status.AppliedSchedulingConfigurationHash)
 	assertReplicaConfiguration(t, before, expectedReplicaConfiguration{
 		StandaloneMinAvailable: 1, PCSGMinAvailable: 2, PCSGReplicas: 2,
@@ -2801,13 +2802,13 @@ func waitForReplicaRecreationCompletionPreservingCompletedSelections(
 			return false, fmt.Errorf("recreation progress disappeared before completion")
 		}
 		hasSameRecreationTarget := apiequality.Semantic.DeepEqual(pcs.Status.CurrentGenerationHash, before.Status.CurrentGenerationHash) &&
-			progress.TargetSchedulingConfigurationHash == before.Status.UpdateProgress.TargetSchedulingConfigurationHash
+			ptr.Deref(progress.TargetSchedulingConfigurationHash, "") == ptr.Deref(before.Status.UpdateProgress.TargetSchedulingConfigurationHash, "")
 		if !hasSameRecreationTarget || !progress.UpdateStartedAt.Equal(&before.Status.UpdateProgress.UpdateStartedAt) {
 			return false, fmt.Errorf("recreation target or update identity changed")
 		}
 		if progress.UpdateEndedAt != nil {
 			if pcs.Status.AppliedSchedulingConfigurationHash == nil ||
-				*pcs.Status.AppliedSchedulingConfigurationHash != progress.TargetSchedulingConfigurationHash ||
+				*pcs.Status.AppliedSchedulingConfigurationHash != ptr.Deref(progress.TargetSchedulingConfigurationHash, "") ||
 				len(progress.CurrentlyUpdating) != 0 {
 				return false, fmt.Errorf("completed recreation did not apply its target and clear selections")
 			}
@@ -2932,7 +2933,7 @@ func waitForActivePCSReplicaRecreation(tc *testctx.TestContext) error {
 			return false
 		}
 		progress := pcs.Status.UpdateProgress
-		return progress.RequiresReplicaRecreation && progress.UpdateEndedAt == nil
+		return ptr.Deref(progress.RequiresReplicaRecreation, false) && progress.UpdateEndedAt == nil
 	})
 	w := waiter.New[*grovev1beta1.PodCliqueSet]().WithTimeout(tc.Timeout).WithInterval(tc.Interval)
 	return w.WaitUntil(tc.Ctx, fetchPCS, predicate)
@@ -2956,7 +2957,7 @@ func waitForReplicaRecreationComplete(tc *testctx.TestContext, expectedReplicas 
 			return false
 		}
 		return pcs.Status.AppliedSchedulingConfigurationHash != nil &&
-			*pcs.Status.AppliedSchedulingConfigurationHash == progress.TargetSchedulingConfigurationHash
+			*pcs.Status.AppliedSchedulingConfigurationHash == ptr.Deref(progress.TargetSchedulingConfigurationHash, "")
 	})
 	w := waiter.New[*grovev1beta1.PodCliqueSet]().WithTimeout(tc.Timeout).WithInterval(tc.Interval)
 	return w.WaitUntil(tc.Ctx, fetchPCS, predicate)
@@ -3207,7 +3208,7 @@ func waitForSameIndexReplacementCleanup(tc *testctx.TestContext, replicaIndex in
 			return false
 		}
 		progress := pcs.Status.UpdateProgress
-		if !progress.RequiresReplicaRecreation || progress.UpdateEndedAt != nil {
+		if !ptr.Deref(progress.RequiresReplicaRecreation, false) || progress.UpdateEndedAt != nil {
 			return false
 		}
 		for _, replicaProgress := range progress.CurrentlyUpdating {
@@ -3322,7 +3323,7 @@ func requireActiveReplicaRecreation(t *testing.T, pcs *grovev1beta1.PodCliqueSet
 	require.NotNil(t, pcs)
 	progress := pcs.Status.UpdateProgress
 	require.NotNil(t, progress, "PCS %s must have update progress", pcs.Name)
-	require.True(t, progress.RequiresReplicaRecreation, "PCS %s must require structural recreation", pcs.Name)
+	require.True(t, ptr.Deref(progress.RequiresReplicaRecreation, false), "PCS %s must require structural recreation", pcs.Name)
 	require.Nil(t, progress.UpdateEndedAt, "PCS %s recreation must remain unfinished", pcs.Name)
 	return progress
 }
@@ -3362,15 +3363,15 @@ func requireSchedulingTargetChanged(t *testing.T, before, after *grovev1beta1.Po
 	require.NotNil(t, after.Status.CurrentGenerationHash)
 	require.NotEqual(t, *before.Status.CurrentGenerationHash, *after.Status.CurrentGenerationHash, "PCS generation must change")
 	progress := requireActiveReplicaRecreation(t, after)
-	require.NotEmpty(t, progress.TargetSchedulingConfigurationHash)
+	require.NotEmpty(t, ptr.Deref(progress.TargetSchedulingConfigurationHash, ""))
 	previousSchedulingTarget := *before.Status.AppliedSchedulingConfigurationHash
 	if before.Status.UpdateProgress != nil && before.Status.UpdateProgress.UpdateEndedAt == nil {
-		previousSchedulingTarget = before.Status.UpdateProgress.TargetSchedulingConfigurationHash
+		previousSchedulingTarget = ptr.Deref(before.Status.UpdateProgress.TargetSchedulingConfigurationHash, "")
 	}
-	require.NotEqual(t, previousSchedulingTarget, progress.TargetSchedulingConfigurationHash, "scheduling target must change")
+	require.NotEqual(t, previousSchedulingTarget, ptr.Deref(progress.TargetSchedulingConfigurationHash, ""), "scheduling target must change")
 	require.Equal(t, before.Status.AppliedSchedulingConfigurationHash, after.Status.AppliedSchedulingConfigurationHash,
 		"an unavailable replacement must not advance the applied scheduling baseline")
-	return recreationTarget{GenerationHash: *after.Status.CurrentGenerationHash, SchedulingHash: progress.TargetSchedulingConfigurationHash}
+	return recreationTarget{GenerationHash: *after.Status.CurrentGenerationHash, SchedulingHash: ptr.Deref(progress.TargetSchedulingConfigurationHash, "")}
 }
 
 // waitForRecreationSupersession observes a new generation and scheduling target requiring replica recreation
@@ -3425,7 +3426,7 @@ func waitForDifferentIndexReplacementHandoff(
 			return false, nil
 		}
 		progress := pcs.Status.UpdateProgress
-		if progress == nil || !progress.RequiresReplicaRecreation || progress.UpdateEndedAt != nil || len(progress.CurrentlyUpdating) != 1 {
+		if progress == nil || !ptr.Deref(progress.RequiresReplicaRecreation, false) || progress.UpdateEndedAt != nil || len(progress.CurrentlyUpdating) != 1 {
 			return false, fmt.Errorf("supersession did not retain one unfinished replacement")
 		}
 		after := progress.CurrentlyUpdating[0]
@@ -3510,7 +3511,7 @@ func recreationSupersessionCondition(previous *grovev1beta1.PodCliqueSet) watcht
 		if !assert.ObjectsAreEqual(previous.Status.AppliedSchedulingConfigurationHash, pcs.Status.AppliedSchedulingConfigurationHash) {
 			return false, fmt.Errorf("scheduling baseline changed while fresh pod readiness was blocked")
 		}
-		if previous.Status.UpdateProgress.RequiresReplicaRecreation {
+		if ptr.Deref(previous.Status.UpdateProgress.RequiresReplicaRecreation, false) {
 			if err := validateRecreationWhileBlocked(previous, pcs); err != nil {
 				return false, err
 			}
@@ -3518,21 +3519,21 @@ func recreationSupersessionCondition(previous *grovev1beta1.PodCliqueSet) watcht
 		if pcs.Status.CurrentGenerationHash == nil || *pcs.Status.CurrentGenerationHash == *previous.Status.CurrentGenerationHash {
 			return false, nil
 		}
-		if !progress.RequiresReplicaRecreation {
+		if !ptr.Deref(progress.RequiresReplicaRecreation, false) {
 			return false, fmt.Errorf("superseding generation must require replica recreation")
 		}
-		if progress.TargetSchedulingConfigurationHash == previous.Status.UpdateProgress.TargetSchedulingConfigurationHash {
+		if ptr.Deref(progress.TargetSchedulingConfigurationHash, "") == ptr.Deref(previous.Status.UpdateProgress.TargetSchedulingConfigurationHash, "") {
 			return false, fmt.Errorf("superseding generation must change the scheduling target")
 		}
 		if len(progress.InScopeStandalonePodCliques) != 0 || len(progress.InScopePodCliqueScalingGroups) != 0 {
 			return false, fmt.Errorf("replica recreation retained coherent update scope")
 		}
 		// Existing recreation selections were checked above, including completed selections being dropped.
-		if !previous.Status.UpdateProgress.RequiresReplicaRecreation && len(progress.CurrentlyUpdating) != len(previous.Status.UpdateProgress.CurrentlyUpdating) {
+		if !ptr.Deref(previous.Status.UpdateProgress.RequiresReplicaRecreation, false) && len(progress.CurrentlyUpdating) != len(previous.Status.UpdateProgress.CurrentlyUpdating) {
 			return false, fmt.Errorf("supersession changed the active replica selection count")
 		}
 		for i, replicaProgress := range progress.CurrentlyUpdating {
-			if !previous.Status.UpdateProgress.RequiresReplicaRecreation && replicaProgress.ReplicaIndex != previous.Status.UpdateProgress.CurrentlyUpdating[i].ReplicaIndex {
+			if !ptr.Deref(previous.Status.UpdateProgress.RequiresReplicaRecreation, false) && replicaProgress.ReplicaIndex != previous.Status.UpdateProgress.CurrentlyUpdating[i].ReplicaIndex {
 				return false, fmt.Errorf("supersession changed the active replica selection")
 			}
 			if replicaProgress.UpdateEndedAt != nil {
@@ -3552,7 +3553,7 @@ func recreationSupersessionCondition(previous *grovev1beta1.PodCliqueSet) watcht
 // completed selections remain unchanged. Per-update start times may change.
 func validateRecreationWhileBlocked(previous, current *grovev1beta1.PodCliqueSet) error {
 	progress := current.Status.UpdateProgress
-	if progress == nil || !progress.RequiresReplicaRecreation || progress.UpdateEndedAt != nil {
+	if progress == nil || !ptr.Deref(progress.RequiresReplicaRecreation, false) || progress.UpdateEndedAt != nil {
 		return fmt.Errorf("recreation stopped while replacement readiness was blocked")
 	}
 	if current.Status.AppliedSchedulingConfigurationHash == nil ||
@@ -3605,10 +3606,10 @@ func requireRecreationSuperseded(t *testing.T, before, after *grovev1beta1.PodCl
 	replicaProgress := requireActiveReplacement(t, progress, wantReplacement)
 	require.NoError(t, validateRecreationWhileBlocked(before, after), "supersession must preserve replacement commitments")
 	require.Nil(t, replicaProgress.Replacement.SourceCleanupCompletedAt, "supersession must restart cleanup")
-	require.NotNil(t, progress.PreviousPodCliqueSetGenerationHash)
-	assert.Equal(t, *before.Status.CurrentGenerationHash, *progress.PreviousPodCliqueSetGenerationHash)
+	require.NotNil(t, progress.PreviousGenerationHash)
+	assert.Equal(t, *before.Status.CurrentGenerationHash, *progress.PreviousGenerationHash)
 	assert.Equal(t, progress.UpdateStartedAt, replicaProgress.UpdateStartedAt, "replacement must use the new update's start time")
-	return recreationTarget{GenerationHash: *after.Status.CurrentGenerationHash, SchedulingHash: progress.TargetSchedulingConfigurationHash}
+	return recreationTarget{GenerationHash: *after.Status.CurrentGenerationHash, SchedulingHash: ptr.Deref(progress.TargetSchedulingConfigurationHash, "")}
 }
 
 // requireCleanupAfterSupersession waits for a fresh same-index cleanup barrier at the superseding target.
@@ -3662,7 +3663,7 @@ func assertReplicaRecreationCompleted(t *testing.T, pcs *grovev1beta1.PodCliqueS
 	assert.Equal(t, want.GenerationHash, *pcs.Status.CurrentGenerationHash, "PCS generation hash")
 	assert.Equal(t, want.SchedulingHash, *pcs.Status.AppliedSchedulingConfigurationHash, "applied scheduling hash")
 	require.NotNil(t, pcs.Status.UpdateProgress)
-	assert.Equal(t, want.SchedulingHash, pcs.Status.UpdateProgress.TargetSchedulingConfigurationHash, "target scheduling hash")
+	assert.Equal(t, want.SchedulingHash, ptr.Deref(pcs.Status.UpdateProgress.TargetSchedulingConfigurationHash, ""), "target scheduling hash")
 	assert.NotNil(t, pcs.Status.UpdateProgress.UpdateEndedAt, "recreation must have completed")
 	assert.Empty(t, pcs.Status.UpdateProgress.CurrentlyUpdating, "completed recreation must release its selections")
 	assert.Equal(t, want.Replicas, pcs.Status.AvailableReplicas, "available PCS replicas")
@@ -3756,7 +3757,7 @@ func (o *serialRecreationObserver) observe(status grovev1beta1.PodCliqueSetStatu
 	if progress == nil {
 		return fmt.Errorf("recreation progress disappeared")
 	}
-	target := recreationTarget{GenerationHash: *status.CurrentGenerationHash, SchedulingHash: progress.TargetSchedulingConfigurationHash}
+	target := recreationTarget{GenerationHash: *status.CurrentGenerationHash, SchedulingHash: ptr.Deref(progress.TargetSchedulingConfigurationHash, "")}
 	if target.SchedulingHash == "" || target.SchedulingHash == o.baseline.SchedulingHash {
 		return fmt.Errorf("recreation has no new scheduling target")
 	}
@@ -3777,7 +3778,7 @@ func (o *serialRecreationObserver) observe(status grovev1beta1.PodCliqueSetStatu
 		o.isComplete = true
 		return nil
 	}
-	if !progress.RequiresReplicaRecreation {
+	if !ptr.Deref(progress.RequiresReplicaRecreation, false) {
 		return fmt.Errorf("structural recreation mode disappeared before completion")
 	}
 	if status.AppliedSchedulingConfigurationHash == nil || *status.AppliedSchedulingConfigurationHash != o.baseline.SchedulingHash {
@@ -3990,9 +3991,9 @@ func requireRecreationResumed(t *testing.T, before, after *grovev1beta1.PodCliqu
 	require.NotNil(t, before.Status.CurrentGenerationHash)
 	require.NotNil(t, after.Status.CurrentGenerationHash)
 	assert.Equal(t, before.Status.CurrentGenerationHash, after.Status.CurrentGenerationHash, "restart must preserve the target generation")
-	assert.Equal(t, beforeProgress.TargetSchedulingConfigurationHash, afterProgress.TargetSchedulingConfigurationHash, "restart must preserve the scheduling target")
+	assert.Equal(t, ptr.Deref(beforeProgress.TargetSchedulingConfigurationHash, ""), ptr.Deref(afterProgress.TargetSchedulingConfigurationHash, ""), "restart must preserve the scheduling target")
 	assert.Equal(t, beforeProgress.UpdateStartedAt, afterProgress.UpdateStartedAt, "restart must not initialize another update")
-	assert.Equal(t, beforeProgress.PreviousPodCliqueSetGenerationHash, afterProgress.PreviousPodCliqueSetGenerationHash)
+	assert.Equal(t, beforeProgress.PreviousGenerationHash, afterProgress.PreviousGenerationHash)
 	require.NoError(t, validateRecreationWhileBlocked(before, after), "restart must preserve the mapping, cleanup barrier, and unapplied baseline")
 }
 
@@ -4027,11 +4028,11 @@ func waitForNextReplacementAfterSourceCleanup(
 			return false, fmt.Errorf("unexpected PCS watch object %T", event.Object)
 		}
 		progress := pcs.Status.UpdateProgress
-		if progress == nil || progress.UpdateEndedAt != nil || !progress.RequiresReplicaRecreation {
+		if progress == nil || progress.UpdateEndedAt != nil || !ptr.Deref(progress.RequiresReplicaRecreation, false) {
 			return false, fmt.Errorf("recreation ended before source %d was selected", want.SourcePCSReplicaIndex)
 		}
 		hasSameTarget := apiequality.Semantic.DeepEqual(before.Status.CurrentGenerationHash, pcs.Status.CurrentGenerationHash) &&
-			before.Status.UpdateProgress.TargetSchedulingConfigurationHash == progress.TargetSchedulingConfigurationHash
+			ptr.Deref(before.Status.UpdateProgress.TargetSchedulingConfigurationHash, "") == ptr.Deref(progress.TargetSchedulingConfigurationHash, "")
 		if !hasSameTarget || !before.Status.UpdateProgress.UpdateStartedAt.Equal(&progress.UpdateStartedAt) {
 			return false, fmt.Errorf("recreation target or update identity changed during source cleanup")
 		}
@@ -4096,7 +4097,7 @@ func waitForRecreationScaling(
 			return false, err
 		}
 		if !assert.ObjectsAreEqual(before.Status.CurrentGenerationHash, pcs.Status.CurrentGenerationHash) ||
-			before.Status.UpdateProgress.TargetSchedulingConfigurationHash != pcs.Status.UpdateProgress.TargetSchedulingConfigurationHash {
+			ptr.Deref(before.Status.UpdateProgress.TargetSchedulingConfigurationHash, "") != ptr.Deref(pcs.Status.UpdateProgress.TargetSchedulingConfigurationHash, "") {
 			return false, fmt.Errorf("PCS scaling superseded the scheduling target")
 		}
 		if !before.Status.UpdateProgress.UpdateStartedAt.Equal(&pcs.Status.UpdateProgress.UpdateStartedAt) {
@@ -4338,9 +4339,9 @@ func requireWorkload2TemplateUpdateAfterRecreation(tc *testctx.TestContext, befo
 	require.NoError(tc.T, err)
 	require.NotNil(tc.T, active.Status.UpdateProgress)
 	require.Nil(tc.T, active.Status.UpdateProgress.UpdateEndedAt)
-	require.False(tc.T, active.Status.UpdateProgress.RequiresReplicaRecreation, "retry must use the configured template-update strategy")
+	require.False(tc.T, ptr.Deref(active.Status.UpdateProgress.RequiresReplicaRecreation, false), "retry must use the configured template-update strategy")
 	require.Equal(tc.T, pcsBefore.Status.AppliedSchedulingConfigurationHash, active.Status.AppliedSchedulingConfigurationHash)
-	require.Equal(tc.T, *pcsBefore.Status.AppliedSchedulingConfigurationHash, active.Status.UpdateProgress.TargetSchedulingConfigurationHash)
+	require.Equal(tc.T, *pcsBefore.Status.AppliedSchedulingConfigurationHash, ptr.Deref(active.Status.UpdateProgress.TargetSchedulingConfigurationHash, ""))
 	for _, selection := range active.Status.UpdateProgress.CurrentlyUpdating {
 		require.Nil(tc.T, selection.Replacement, "ordinary template update must not select a replacement")
 	}

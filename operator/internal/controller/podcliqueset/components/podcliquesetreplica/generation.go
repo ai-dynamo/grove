@@ -24,6 +24,7 @@ import (
 	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -38,7 +39,7 @@ func (r *_resource) preparePCSGenerationChange(ctx context.Context, pcs *groveco
 
 	recordedSchedulingConfigurationHash := *pcs.Status.AppliedSchedulingConfigurationHash
 	if componentutils.IsRollingUpdateInProgress(pcs) || componentutils.IsPCSReplicaRecreationInProgress(pcs) {
-		recordedSchedulingConfigurationHash = pcs.Status.UpdateProgress.TargetSchedulingConfigurationHash
+		recordedSchedulingConfigurationHash = ptr.Deref(pcs.Status.UpdateProgress.TargetSchedulingConfigurationHash, "")
 	}
 	matchesCombinedGeneration := *pcs.Status.CurrentGenerationHash == combinedGenerationHash
 	isUnchangedLegacyGeneration := *pcs.Status.CurrentGenerationHash == legacyGenerationHash &&
@@ -73,15 +74,15 @@ func initializePCSGenerationBaseline(pcs *grovecorev1beta1.PodCliqueSet, schedul
 	}
 	if pcs.Status.AppliedSchedulingConfigurationHash == nil {
 		appliedSchedulingConfigurationHash := schedulingConfigurationHash
-		if progress := pcs.Status.UpdateProgress; progress != nil && progress.TargetSchedulingConfigurationHash != "" {
-			appliedSchedulingConfigurationHash = progress.TargetSchedulingConfigurationHash
+		if progress := pcs.Status.UpdateProgress; progress != nil && ptr.Deref(progress.TargetSchedulingConfigurationHash, "") != "" {
+			appliedSchedulingConfigurationHash = *progress.TargetSchedulingConfigurationHash
 		}
 		pcs.Status.AppliedSchedulingConfigurationHash = new(appliedSchedulingConfigurationHash)
 		initialized = true
 	}
 	isUpdateActive := componentutils.IsRollingUpdateInProgress(pcs) || componentutils.IsPCSReplicaRecreationInProgress(pcs)
-	if isUpdateActive && pcs.Status.UpdateProgress.TargetSchedulingConfigurationHash == "" {
-		pcs.Status.UpdateProgress.TargetSchedulingConfigurationHash = *pcs.Status.AppliedSchedulingConfigurationHash
+	if isUpdateActive && ptr.Deref(pcs.Status.UpdateProgress.TargetSchedulingConfigurationHash, "") == "" {
+		pcs.Status.UpdateProgress.TargetSchedulingConfigurationHash = new(*pcs.Status.AppliedSchedulingConfigurationHash)
 		initialized = true
 	}
 	return initialized

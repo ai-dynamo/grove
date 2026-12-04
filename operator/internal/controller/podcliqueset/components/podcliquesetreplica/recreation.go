@@ -22,6 +22,7 @@ import (
 	"github.com/ai-dynamo/grove/operator/internal/utils"
 
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/utils/ptr"
 )
 
 var _ updateStrategyHooks = (*pcsReplicaRecreationStrategyHooks)(nil)
@@ -350,7 +351,7 @@ type pcsReplicaReplacementGroups struct {
 // groupPCSReplicaReplacements returns incomplete replacement commitments grouped by lifecycle state and ordered by
 // source PCS replica index within each group. Returned retired-source slices do not alias the update progress.
 func groupPCSReplicaReplacements(progress *grovecorev1beta1.PodCliqueSetUpdateProgress) pcsReplicaReplacementGroups {
-	if progress == nil || !progress.RequiresReplicaRecreation || progress.UpdateEndedAt != nil {
+	if progress == nil || !ptr.Deref(progress.RequiresReplicaRecreation, false) || progress.UpdateEndedAt != nil {
 		return pcsReplicaReplacementGroups{}
 	}
 

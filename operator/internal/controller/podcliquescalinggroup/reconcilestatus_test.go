@@ -41,6 +41,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
+// TestMutateCurrentGenerationRequiresGroupMaterialization verifies that the group generation advances only after its
+// resources materialize.
 func TestMutateCurrentGenerationRequiresGroupMaterialization(t *testing.T) {
 	cases := []struct {
 		name           string
@@ -62,7 +64,7 @@ func TestMutateCurrentGenerationRequiresGroupMaterialization(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			pcs := testutils.NewPodCliqueSetBuilder("pcs", "default", "uid").WithPodCliqueSetGenerationHash(new("S1")).WithScalingGroup("sg", []string{"worker"}).WithUpdateProgress(&grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: true}).Build()
+			pcs := testutils.NewPodCliqueSetBuilder("pcs", "default", "uid").WithPodCliqueSetGenerationHash(new("S1")).WithScalingGroup("sg", []string{"worker"}).WithUpdateProgress(&grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: new(true)}).Build()
 			pcsg := testutils.NewPodCliqueScalingGroupBuilder("pcs-0-sg", "default", pcs.Name, 0).WithReplicas(1).WithCliqueNames([]string{"worker"}).Build()
 			pcsg.Labels[apicommon.LabelPodCliqueSetGenerationHash] = tc.marker
 			pcsg.Status.CurrentPodCliqueSetGenerationHash = new("S0")

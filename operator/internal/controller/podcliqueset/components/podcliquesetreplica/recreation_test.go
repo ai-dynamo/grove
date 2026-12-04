@@ -54,7 +54,7 @@ func TestGroupPCSReplicaReplacements(t *testing.T) {
 		{
 			name: "completed update ignores replacement entries",
 			progress: &grovecorev1beta1.PodCliqueSetUpdateProgress{
-				RequiresReplicaRecreation: true,
+				RequiresReplicaRecreation: new(true),
 				UpdateEndedAt:             &completedAt,
 				CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{
 					ReplicaIndex: 2,
@@ -65,7 +65,7 @@ func TestGroupPCSReplicaReplacements(t *testing.T) {
 		{
 			name: "groups and sorts incomplete replacement entries",
 			progress: &grovecorev1beta1.PodCliqueSetUpdateProgress{
-				RequiresReplicaRecreation: true,
+				RequiresReplicaRecreation: new(true),
 				CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{
 					{ReplicaIndex: 5, Replacement: &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{TargetReplicaIndex: 3}},
 					{ReplicaIndex: 1},
@@ -89,7 +89,7 @@ func TestGroupPCSReplicaReplacements(t *testing.T) {
 		{
 			name: "nil and empty retired-source lists preserve the zero value",
 			progress: &grovecorev1beta1.PodCliqueSetUpdateProgress{
-				RequiresReplicaRecreation: true,
+				RequiresReplicaRecreation: new(true),
 				CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{
 					{ReplicaIndex: 0, Replacement: &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{TargetReplicaIndex: 0}},
 					{
@@ -117,7 +117,7 @@ func TestGroupPCSReplicaReplacements(t *testing.T) {
 		{
 			name: "active and canceled replacements retain their previous-source cleanup indices",
 			progress: &grovecorev1beta1.PodCliqueSetUpdateProgress{
-				RequiresReplicaRecreation: true,
+				RequiresReplicaRecreation: new(true),
 				CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{
 					{
 						ReplicaIndex: 5,
@@ -145,7 +145,7 @@ func TestGroupPCSReplicaReplacements(t *testing.T) {
 		{
 			name: "retired indices retain the full non-negative int32 range",
 			progress: &grovecorev1beta1.PodCliqueSetUpdateProgress{
-				RequiresReplicaRecreation: true,
+				RequiresReplicaRecreation: new(true),
 				CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{
 					ReplicaIndex: 1,
 					Replacement: &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{
@@ -355,9 +355,9 @@ func TestDifferentIndexCleanupConfirmationReleasesSourceForNextReplacement(t *te
 		WithPodCliqueTemplateSpec(testutils.NewPodCliqueTemplateSpecBuilder("worker").WithMinAvailable(1).Build()).
 		WithPodCliqueSetGenerationHash(new("current")).
 		WithUpdateProgress(&grovecorev1beta1.PodCliqueSetUpdateProgress{
-			RequiresReplicaRecreation:          true,
-			UpdateStartedAt:                    startedAt,
-			PreviousPodCliqueSetGenerationHash: new("previous"),
+			RequiresReplicaRecreation: new(true),
+			UpdateStartedAt:           startedAt,
+			PreviousGenerationHash:    new("previous"),
 			CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{
 				{ReplicaIndex: 0, UpdateStartedAt: startedAt, UpdateEndedAt: &firstCompletedAt,
 					Replacement: &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{TargetReplicaIndex: 0, SourceCleanupCompletedAt: &startedAt}},
@@ -465,6 +465,7 @@ func TestRecreationCompletionDoesNotWaitForMaterializedScaleOutStatus(t *testing
 	assert.True(t, hooks.isUpdateComplete(), "fresh S1 scale-out with no update entry must not delay recreation progress")
 }
 
+// TestPCSReplicaRecreationPlannerSelectSourceReplicaIndices verifies which PCS replicas are eligible for recreation.
 func TestPCSReplicaRecreationPlannerSelectSourceReplicaIndices(t *testing.T) {
 	t.Run("selects replicas in rollout priority order", func(t *testing.T) {
 		pcs := schedulingConfigRolloutTestPCS()
@@ -557,7 +558,7 @@ func TestPCSReplicaRecreationPlannerSelectSourceReplicaIndices(t *testing.T) {
 				WithStandaloneClique("worker").
 				WithPodCliqueSetGenerationHash(new("current")).
 				WithUpdateProgress(&grovecorev1beta1.PodCliqueSetUpdateProgress{
-					RequiresReplicaRecreation: true,
+					RequiresReplicaRecreation: new(true),
 					CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{
 						ReplicaIndex: 1, Replacement: replacementProgress,
 					}},
@@ -761,7 +762,7 @@ func TestRecreationProgressSeparatesScaleOutAndPendingSources(t *testing.T) {
 				WithPodCliqueSetGenerationHash(new("current")).
 				WithScalingProgress(scalingProgressFromScalingIndices(scalingIndices)).
 				WithUpdateProgress(&grovecorev1beta1.PodCliqueSetUpdateProgress{
-					RequiresReplicaRecreation: true,
+					RequiresReplicaRecreation: new(true),
 					CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{
 						{ReplicaIndex: 0, UpdateEndedAt: &completedAt, Replacement: &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{TargetReplicaIndex: 0}},
 						{ReplicaIndex: 2, UpdateEndedAt: &completedAt, Replacement: &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{TargetReplicaIndex: 1}},
@@ -803,6 +804,8 @@ func TestRecreationProgressSeparatesScaleOutAndPendingSources(t *testing.T) {
 	}
 }
 
+// TestCompletedReplacementIsNotReselectedAfterChildLoss verifies that child loss does not restart a completed
+// replacement.
 func TestCompletedReplacementIsNotReselectedAfterChildLoss(t *testing.T) {
 	t.Parallel()
 	completedAt := metav1.NewTime(time.Unix(150, 0).UTC())
@@ -822,7 +825,7 @@ func TestCompletedReplacementIsNotReselectedAfterChildLoss(t *testing.T) {
 				WithScalingGroup("workers", []string{"worker"}).
 				WithPodCliqueSetGenerationHash(new("current")).
 				WithUpdateProgress(&grovecorev1beta1.PodCliqueSetUpdateProgress{
-					RequiresReplicaRecreation: true,
+					RequiresReplicaRecreation: new(true),
 					CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{
 						ReplicaIndex: tc.sourcePCSReplicaIndex, UpdateEndedAt: &completedAt,
 						Replacement: &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{TargetReplicaIndex: int32(tc.targetPCSReplicaIndex)},
@@ -841,6 +844,7 @@ func TestCompletedReplacementIsNotReselectedAfterChildLoss(t *testing.T) {
 	}
 }
 
+// TestPCSReplicaRecreationPlannerAllocateReplacementTargets verifies replacement index allocation.
 func TestPCSReplicaRecreationPlannerAllocateReplacementTargets(t *testing.T) {
 	tests := []struct {
 		name                            string
@@ -983,7 +987,7 @@ func TestPCSReplicaRecreationPlannerAllocateReplacementTargets(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			updateProgress := &grovecorev1beta1.PodCliqueSetUpdateProgress{
-				RequiresReplicaRecreation: true,
+				RequiresReplicaRecreation: new(true),
 				CurrentlyUpdating:         tc.currentlyUpdating,
 			}
 			pcs := testutils.NewPodCliqueSetBuilder("test-pcs", "default", "uid").
@@ -1008,9 +1012,10 @@ func TestPCSReplicaRecreationPlannerAllocateReplacementTargets(t *testing.T) {
 	}
 }
 
+// TestReconcileCurrentlyUpdatingReplicasReportsCompletedReplacements verifies replacement completion reporting.
 func TestReconcileCurrentlyUpdatingReplicasReportsCompletedReplacements(t *testing.T) {
 	pcs := rollingUpdateTestPCS()
-	pcs.Status.UpdateProgress.RequiresReplicaRecreation = true
+	pcs.Status.UpdateProgress.RequiresReplicaRecreation = new(true)
 	canceledAt := metav1.NewTime(time.Unix(150, 0).UTC())
 	endedAt := metav1.NewTime(time.Unix(200, 0).UTC())
 	barrierCompletedAt := metav1.NewTime(time.Unix(100, 0).UTC())
@@ -1183,7 +1188,7 @@ func TestReconcileCurrentlyUpdatingReplicasRetiredSourceCleanup(t *testing.T) {
 				WithPodCliqueSetGenerationHash(new("generation")).
 				WithScalingProgress(scalingProgress).
 				WithUpdateProgress(&grovecorev1beta1.PodCliqueSetUpdateProgress{
-					RequiresReplicaRecreation: true,
+					RequiresReplicaRecreation: new(true),
 					UpdateStartedAt:           cleanupCompletedAt,
 					CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{
 						ReplicaIndex: tc.sourcePCSReplicaIndex, Replacement: replacement,
@@ -1217,11 +1222,12 @@ func TestReconcileCurrentlyUpdatingReplicasRetiredSourceCleanup(t *testing.T) {
 	}
 }
 
+// TestPCSReplicaRecreationIsUpdateComplete verifies the completion requirements for PCS replica recreation.
 func TestPCSReplicaRecreationIsUpdateComplete(t *testing.T) {
 	canceledAt := metav1.Now()
 	newRecreatingPCS := func() *grovecorev1beta1.PodCliqueSet {
 		pcs := rollingUpdateTestPCS()
-		pcs.Status.UpdateProgress.RequiresReplicaRecreation = true
+		pcs.Status.UpdateProgress.RequiresReplicaRecreation = new(true)
 		return pcs
 	}
 
@@ -1293,8 +1299,8 @@ func replicaRecreationSelectionTestPCS() *grovecorev1beta1.PodCliqueSet {
 		Build()
 	pcs.Spec.Template.Cliques[0].Spec.MinAvailable = new(int32(1))
 	pcs.Status.UpdateProgress = &grovecorev1beta1.PodCliqueSetUpdateProgress{
-		RequiresReplicaRecreation:          true,
-		PreviousPodCliqueSetGenerationHash: new("superseded"),
+		RequiresReplicaRecreation: new(true),
+		PreviousGenerationHash:    new("superseded"),
 	}
 	return pcs
 }

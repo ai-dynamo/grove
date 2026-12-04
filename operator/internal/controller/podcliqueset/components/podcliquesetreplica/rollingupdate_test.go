@@ -292,9 +292,9 @@ func TestAdvancePCSUpdateProgressCompletedReplacementChildLoss(t *testing.T) {
 				WithAppliedSchedulingConfigurationHash(new("superseded")).
 				WithScalingProgress(scalingProgress).
 				WithUpdateProgress(&grovecorev1beta1.PodCliqueSetUpdateProgress{
-					RequiresReplicaRecreation:         true,
+					RequiresReplicaRecreation:         new(true),
 					UpdateStartedAt:                   startedAt,
-					TargetSchedulingConfigurationHash: "target-scheduling",
+					TargetSchedulingConfigurationHash: new("target-scheduling"),
 					CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{
 						{ReplicaIndex: tc.completedSourceReplicaIndex, UpdateStartedAt: startedAt, UpdateEndedAt: &completedAt,
 							Replacement: &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{TargetReplicaIndex: int32(tc.completedTargetReplicaIndex), SourceCleanupCompletedAt: &startedAt}},
@@ -376,9 +376,9 @@ func TestAdvancePCSUpdateProgressWaitsForRetiredSourceCleanup(t *testing.T) {
 				WithPodCliqueSetGenerationHash(new("generation")).
 				WithAppliedSchedulingConfigurationHash(new("superseded")).
 				WithUpdateProgress(&grovecorev1beta1.PodCliqueSetUpdateProgress{
-					RequiresReplicaRecreation:         true,
+					RequiresReplicaRecreation:         new(true),
 					UpdateStartedAt:                   cleanupCompletedAt,
-					TargetSchedulingConfigurationHash: "target-scheduling",
+					TargetSchedulingConfigurationHash: new("target-scheduling"),
 					CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{
 						ReplicaIndex: tc.sourcePCSReplicaIndex, Replacement: replacement,
 					}},
@@ -415,12 +415,14 @@ func TestAdvancePCSUpdateProgressWaitsForRetiredSourceCleanup(t *testing.T) {
 	}
 }
 
+// TestAdvancePCSUpdateProgressAdvancesAppliedHashOnReplacementCompletion verifies completion advances scheduling
+// metadata.
 func TestAdvancePCSUpdateProgressAdvancesAppliedHashOnReplacementCompletion(t *testing.T) {
 	clk := clocktesting.NewFakeClock(time.Unix(1000, 0).UTC())
 	pcs := rollingUpdateTestPCS()
 	pcs.Status.AppliedSchedulingConfigurationHash = new("superseded")
-	pcs.Status.UpdateProgress.RequiresReplicaRecreation = true
-	pcs.Status.UpdateProgress.TargetSchedulingConfigurationHash = "target-scheduling"
+	pcs.Status.UpdateProgress.RequiresReplicaRecreation = new(true)
+	pcs.Status.UpdateProgress.TargetSchedulingConfigurationHash = new("target-scheduling")
 	pcs.Status.UpdateProgress.CurrentlyUpdating = []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{
 		{ReplicaIndex: 0, Replacement: &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{TargetReplicaIndex: 0, SourceCleanupCompletedAt: new(metav1.NewTime(clk.Now().Add(-time.Minute)))}},
 	}
@@ -436,6 +438,8 @@ func TestAdvancePCSUpdateProgressAdvancesAppliedHashOnReplacementCompletion(t *t
 	assert.Nil(t, pcs.Status.UpdateProgress.CurrentlyUpdating)
 }
 
+// TestNewUpdateStrategyHooksKeepsConfiguredParticipationScope verifies configured-strategy participation remains
+// unchanged.
 func TestNewUpdateStrategyHooksKeepsConfiguredParticipationScope(t *testing.T) {
 	for _, strategy := range []grovecorev1beta1.UpdateStrategyType{grovecorev1beta1.RollingRecreateStrategy, grovecorev1beta1.CoherentStrategy} {
 		t.Run(string(strategy), func(t *testing.T) {
@@ -446,7 +450,7 @@ func TestNewUpdateStrategyHooksKeepsConfiguredParticipationScope(t *testing.T) {
 			// a configured-strategy update completion obligation.
 			hooks := newUpdateStrategyHooks(pcs, infos, sets.New(0), &deletionWork{pcsIndicesToTerminate: []int{0}})
 			assert.True(t, hooks.isUpdateComplete())
-			pcs.Status.UpdateProgress.RequiresReplicaRecreation = true
+			pcs.Status.UpdateProgress.RequiresReplicaRecreation = new(true)
 			pcs.Status.ScalingProgress = &grovecorev1beta1.PodCliqueSetScalingProgress{ScaleInReplicaIndices: []int32{1}}
 			hooks = newUpdateStrategyHooks(pcs, infos, sets.New(0), &deletionWork{pcsIndicesToTerminate: []int{0}})
 			recreationHooks, found := hooks.(*pcsReplicaRecreationStrategyHooks)
@@ -679,9 +683,9 @@ func TestAdvancePCSUpdateProgressStopsOnCoherentRefreshError(t *testing.T) {
 func schedulingConfigRolloutTestPCS() *grovecorev1beta1.PodCliqueSet {
 	pcs := rollingUpdateTestPCS()
 	pcs.Status.AppliedSchedulingConfigurationHash = new("applied")
-	pcs.Status.UpdateProgress.RequiresReplicaRecreation = true
-	pcs.Status.UpdateProgress.TargetSchedulingConfigurationHash = "target"
-	pcs.Status.UpdateProgress.PreviousPodCliqueSetGenerationHash = new("superseded")
+	pcs.Status.UpdateProgress.RequiresReplicaRecreation = new(true)
+	pcs.Status.UpdateProgress.TargetSchedulingConfigurationHash = new("target")
+	pcs.Status.UpdateProgress.PreviousGenerationHash = new("superseded")
 	return pcs
 }
 

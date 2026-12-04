@@ -11460,9 +11460,9 @@ spec:
                     items:
                       type: string
                     type: array
-                  previousPodCliqueSetGenerationHash:
+                  previousGenerationHash:
                     description: |-
-                      PreviousPodCliqueSetGenerationHash identifies the PodCliqueSet generation that was the update target immediately
+                      PreviousGenerationHash identifies the PodCliqueSet generation that was the update target immediately
                       before the current update was initialized. It distinguishes replicas that had converged to the previous target from
                       replicas that had not.
                     type: string
@@ -22868,9 +22868,9 @@ spec:
                     items:
                       type: string
                     type: array
-                  previousPodCliqueSetGenerationHash:
+                  previousGenerationHash:
                     description: |-
-                      PreviousPodCliqueSetGenerationHash identifies the PodCliqueSet generation that was the update target immediately
+                      PreviousGenerationHash identifies the PodCliqueSet generation that was the update target immediately
                       before the current update was initialized. It distinguishes replicas that had converged to the previous target from
                       replicas that had not.
                     type: string

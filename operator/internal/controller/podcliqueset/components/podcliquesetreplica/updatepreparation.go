@@ -30,12 +30,12 @@ import (
 func preparePCSUpdateProgress(pcs *grovecorev1beta1.PodCliqueSet, targetSchedulingConfigurationHash string, scope updateScope, updateStartedAt metav1.Time) *grovecorev1beta1.PodCliqueSetUpdateProgress {
 	requiresReplicaRecreation := requiresPCSReplicaRecreation(pcs, targetSchedulingConfigurationHash)
 	progress := &grovecorev1beta1.PodCliqueSetUpdateProgress{
-		RequiresReplicaRecreation:          requiresReplicaRecreation,
-		TargetSchedulingConfigurationHash:  targetSchedulingConfigurationHash,
-		PreviousPodCliqueSetGenerationHash: new(*pcs.Status.CurrentGenerationHash),
-		UpdateStartedAt:                    updateStartedAt,
-		InScopeStandalonePodCliques:        sets.List(scope.standalonePCLQs),
-		InScopePodCliqueScalingGroups:      sets.List(scope.podCliqueScalingGroups),
+		RequiresReplicaRecreation:         new(requiresReplicaRecreation),
+		TargetSchedulingConfigurationHash: new(targetSchedulingConfigurationHash),
+		PreviousGenerationHash:            new(*pcs.Status.CurrentGenerationHash),
+		UpdateStartedAt:                   updateStartedAt,
+		InScopeStandalonePodCliques:       sets.List(scope.standalonePCLQs),
+		InScopePodCliqueScalingGroups:     sets.List(scope.podCliqueScalingGroups),
 	}
 	if isUpdateOrchestratedByGrove(pcs, requiresReplicaRecreation) {
 		progress.CurrentlyUpdating = prepareReplicaSelectionsForUpdate(pcs.Status.UpdateProgress, updateStartedAt)

@@ -31,6 +31,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
+// TestInitializePCSGenerationBaseline verifies legacy metadata initialization without overwriting recorded
+// identities.
 func TestInitializePCSGenerationBaseline(t *testing.T) {
 	t.Parallel()
 	startedAt := metav1.NewTime(time.Unix(100, 0).UTC())
@@ -52,8 +54,18 @@ func TestInitializePCSGenerationBaseline(t *testing.T) {
 			wantInitialized: true, wantCurrent: "legacy", wantApplied: "applied", wantTarget: "applied",
 		},
 		{
+			name: "active empty target is filled from the applied baseline", currentHash: new("legacy"), appliedHash: new("applied"),
+			progress:        &grovecorev1beta1.PodCliqueSetUpdateProgress{UpdateStartedAt: startedAt, TargetSchedulingConfigurationHash: new("")},
+			wantInitialized: true, wantCurrent: "legacy", wantApplied: "applied", wantTarget: "applied",
+		},
+		{
+			name: "empty target does not reconstruct the applied baseline", currentHash: new("legacy"),
+			progress:        &grovecorev1beta1.PodCliqueSetUpdateProgress{UpdateStartedAt: startedAt, TargetSchedulingConfigurationHash: new("")},
+			wantInitialized: true, wantCurrent: "legacy", wantApplied: "desired", wantTarget: "desired",
+		},
+		{
 			name: "recorded target reconstructs missing applied metadata", currentHash: new("legacy"),
-			progress:        &grovecorev1beta1.PodCliqueSetUpdateProgress{UpdateStartedAt: startedAt, TargetSchedulingConfigurationHash: "recorded"},
+			progress:        &grovecorev1beta1.PodCliqueSetUpdateProgress{UpdateStartedAt: startedAt, TargetSchedulingConfigurationHash: new("recorded")},
 			wantInitialized: true, wantCurrent: "legacy", wantApplied: "recorded", wantTarget: "recorded",
 		},
 		{
@@ -63,12 +75,12 @@ func TestInitializePCSGenerationBaseline(t *testing.T) {
 		},
 		{
 			name: "completed history is preserved", currentHash: new("legacy"),
-			progress:        &grovecorev1beta1.PodCliqueSetUpdateProgress{UpdateStartedAt: startedAt, UpdateEndedAt: &startedAt, TargetSchedulingConfigurationHash: "recorded"},
+			progress:        &grovecorev1beta1.PodCliqueSetUpdateProgress{UpdateStartedAt: startedAt, UpdateEndedAt: &startedAt, TargetSchedulingConfigurationHash: new("recorded")},
 			wantInitialized: true, wantCurrent: "legacy", wantApplied: "recorded", wantTarget: "recorded",
 		},
 		{
 			name: "existing fields are not overwritten", currentHash: new("combined"), appliedHash: new("applied"),
-			progress:    &grovecorev1beta1.PodCliqueSetUpdateProgress{UpdateStartedAt: startedAt, TargetSchedulingConfigurationHash: "target"},
+			progress:    &grovecorev1beta1.PodCliqueSetUpdateProgress{UpdateStartedAt: startedAt, TargetSchedulingConfigurationHash: new("target")},
 			wantCurrent: "combined", wantApplied: "applied", wantTarget: "target",
 		},
 	}
@@ -87,7 +99,7 @@ func TestInitializePCSGenerationBaseline(t *testing.T) {
 				assert.Nil(t, pcs.Status.UpdateProgress)
 			} else {
 				wantProgress := tc.progress.DeepCopy()
-				wantProgress.TargetSchedulingConfigurationHash = tc.wantTarget
+				wantProgress.TargetSchedulingConfigurationHash = new(tc.wantTarget)
 				assert.Equal(t, wantProgress, pcs.Status.UpdateProgress)
 			}
 			assert.False(t, initializePCSGenerationBaseline(pcs, "new-desired", "new-combined"), "baseline initialization is idempotent")
@@ -95,6 +107,7 @@ func TestInitializePCSGenerationBaseline(t *testing.T) {
 	}
 }
 
+// TestPreparePCSGenerationChange verifies generation detection and preparation of the appropriate update mode.
 func TestPreparePCSGenerationChange(t *testing.T) {
 	t.Parallel()
 	startedAt := metav1.NewTime(time.Unix(100, 0).UTC())
@@ -114,21 +127,21 @@ func TestPreparePCSGenerationChange(t *testing.T) {
 		}},
 		{name: "active legacy update keeps selections and history", configure: func(pcs *grovecorev1beta1.PodCliqueSet) {
 			pcs.Status.UpdateProgress = &grovecorev1beta1.PodCliqueSetUpdateProgress{
-				TargetSchedulingConfigurationHash: *pcs.Status.AppliedSchedulingConfigurationHash,
+				TargetSchedulingConfigurationHash: new(*pcs.Status.AppliedSchedulingConfigurationHash),
 				UpdateStartedAt:                   startedAt,
 				CurrentlyUpdating:                 []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{ReplicaIndex: 0, UpdateStartedAt: startedAt, InFlightEpochs: []string{"epoch"}, Message: new("waiting")}},
 			}
 		}},
 		{name: "completed legacy update is not converted later", configure: func(pcs *grovecorev1beta1.PodCliqueSet) {
 			pcs.Status.UpdateProgress = &grovecorev1beta1.PodCliqueSetUpdateProgress{
-				TargetSchedulingConfigurationHash: *pcs.Status.AppliedSchedulingConfigurationHash,
+				TargetSchedulingConfigurationHash: new(*pcs.Status.AppliedSchedulingConfigurationHash),
 				UpdateStartedAt:                   startedAt, UpdateEndedAt: &startedAt,
 			}
 		}},
 		{name: "OnDelete recreation compares its active target", configure: func(pcs *grovecorev1beta1.PodCliqueSet) {
 			pcs.Spec.UpdateStrategy.Type = grovecorev1beta1.OnDeleteStrategy
 			pcs.Status.UpdateProgress = &grovecorev1beta1.PodCliqueSetUpdateProgress{
-				RequiresReplicaRecreation: true, TargetSchedulingConfigurationHash: *pcs.Status.AppliedSchedulingConfigurationHash,
+				RequiresReplicaRecreation: new(true), TargetSchedulingConfigurationHash: new(*pcs.Status.AppliedSchedulingConfigurationHash),
 				UpdateStartedAt: startedAt,
 			}
 			pcs.Status.AppliedSchedulingConfigurationHash = new("previous-scheduling")
@@ -153,7 +166,7 @@ func TestPreparePCSGenerationChange(t *testing.T) {
 		}},
 		{name: "recreation remains required on scheduling rollback", wantUpdate: true, wantRecreate: true, configure: func(pcs *grovecorev1beta1.PodCliqueSet) {
 			pcs.Status.UpdateProgress = &grovecorev1beta1.PodCliqueSetUpdateProgress{
-				RequiresReplicaRecreation: true, TargetSchedulingConfigurationHash: "superseded-scheduling", UpdateStartedAt: startedAt,
+				RequiresReplicaRecreation: new(true), TargetSchedulingConfigurationHash: new("superseded-scheduling"), UpdateStartedAt: startedAt,
 			}
 		}},
 	}
@@ -184,9 +197,9 @@ func TestPreparePCSGenerationChange(t *testing.T) {
 			assert.Zero(t, pcs.Status.UpdatedReplicas)
 			assert.Equal(t, before.Status.AppliedSchedulingConfigurationHash, pcs.Status.AppliedSchedulingConfigurationHash)
 			require.NotNil(t, pcs.Status.UpdateProgress)
-			assert.Equal(t, before.Status.CurrentGenerationHash, pcs.Status.UpdateProgress.PreviousPodCliqueSetGenerationHash)
-			assert.Equal(t, targetSchedulingHash, pcs.Status.UpdateProgress.TargetSchedulingConfigurationHash)
-			assert.Equal(t, tc.wantRecreate, pcs.Status.UpdateProgress.RequiresReplicaRecreation)
+			assert.Equal(t, before.Status.CurrentGenerationHash, pcs.Status.UpdateProgress.PreviousGenerationHash)
+			assert.Equal(t, new(targetSchedulingHash), pcs.Status.UpdateProgress.TargetSchedulingConfigurationHash)
+			assert.Equal(t, new(tc.wantRecreate), pcs.Status.UpdateProgress.RequiresReplicaRecreation)
 			assert.Equal(t, reconcileTime, pcs.Status.UpdateProgress.UpdateStartedAt)
 			assert.Equal(t, tc.wantEnded, pcs.Status.UpdateProgress.UpdateEndedAt != nil)
 			after := pcs.DeepCopy()
@@ -198,6 +211,7 @@ func TestPreparePCSGenerationChange(t *testing.T) {
 	}
 }
 
+// TestBaselineDoesNotSwallowNewWorkloadEdit verifies that legacy initialization preserves a pending workload update.
 func TestBaselineDoesNotSwallowNewWorkloadEdit(t *testing.T) {
 	t.Parallel()
 	pcs := generationTestPCS()
@@ -217,7 +231,7 @@ func TestBaselineDoesNotSwallowNewWorkloadEdit(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, initialized)
 	require.NotNil(t, pcs.Status.UpdateProgress)
-	assert.Equal(t, new(legacyHash), pcs.Status.UpdateProgress.PreviousPodCliqueSetGenerationHash)
+	assert.Equal(t, new(legacyHash), pcs.Status.UpdateProgress.PreviousGenerationHash)
 	assert.NotEqual(t, new(legacyHash), pcs.Status.CurrentGenerationHash)
 }
 

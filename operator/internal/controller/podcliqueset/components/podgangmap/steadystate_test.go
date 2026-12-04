@@ -417,10 +417,10 @@ func TestReconcileEntriesScalesStandalonePodCliqueDuringReplicaRecreation(t *tes
 				WithPodCliqueSetGenerationHash(new("S1")).
 				WithAppliedSchedulingConfigurationHash(new("scheduling-S0")).
 				WithUpdateProgress(&grovecorev1beta1.PodCliqueSetUpdateProgress{
-					RequiresReplicaRecreation:          true,
-					TargetSchedulingConfigurationHash:  "scheduling-S1",
-					PreviousPodCliqueSetGenerationHash: new("S0"),
-					UpdateStartedAt:                    startedAt,
+					RequiresReplicaRecreation:         new(true),
+					TargetSchedulingConfigurationHash: new("scheduling-S1"),
+					PreviousGenerationHash:            new("S0"),
+					UpdateStartedAt:                   startedAt,
 					CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{
 						{
 							ReplicaIndex:    0,
@@ -896,7 +896,7 @@ func TestReconcileEntriesPreservesScaleOutIdentity(t *testing.T) {
 				WithPodCliqueSetGenerationHash(ptr.To("new")).
 				WithUpdateStrategy(&grovecorev1beta1.PodCliqueSetUpdateStrategy{Type: tc.strategy}).Build()
 			if tc.coherentUpdating || tc.recreation {
-				pcs.Status.UpdateProgress = &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: tc.recreation}
+				pcs.Status.UpdateProgress = &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: new(tc.recreation)}
 			}
 			entries := []grovecorev1beta1.PodGangEntry{
 				testutils.NewPodGangEntryBuilder(tc.anchorHash, "100").WithRole(grovecorev1beta1.PodGangEntryRoleAnchor).

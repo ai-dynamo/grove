@@ -53,6 +53,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -440,10 +441,10 @@ func Test_VUPG4_MinAvailableChangeAfterLegacyUpgrade(t *testing.T) {
 			target, err := updateutils.GetPCS(tc, tc.Workload.Name)
 			require.NoError(t, err)
 			require.NotNil(t, target.Status.UpdateProgress)
-			require.True(t, target.Status.UpdateProgress.RequiresReplicaRecreation)
+			require.True(t, ptr.Deref(target.Status.UpdateProgress.RequiresReplicaRecreation, false))
 			require.Nil(t, target.Status.UpdateProgress.UpdateEndedAt)
-			require.NotEmpty(t, target.Status.UpdateProgress.TargetSchedulingConfigurationHash)
-			require.NotEqual(t, *initialized.Status.AppliedSchedulingConfigurationHash, target.Status.UpdateProgress.TargetSchedulingConfigurationHash)
+			require.NotEmpty(t, ptr.Deref(target.Status.UpdateProgress.TargetSchedulingConfigurationHash, ""))
+			require.NotEqual(t, *initialized.Status.AppliedSchedulingConfigurationHash, ptr.Deref(target.Status.UpdateProgress.TargetSchedulingConfigurationHash, ""))
 			require.Equal(t, initialized.Status.AppliedSchedulingConfigurationHash, target.Status.AppliedSchedulingConfigurationHash)
 
 			require.EventuallyWithT(t, func(c *assert.CollectT) {
@@ -479,7 +480,7 @@ func Test_VUPG4_MinAvailableChangeAfterLegacyUpgrade(t *testing.T) {
 			completed, err := updateutils.GetPCS(tc, tc.Workload.Name)
 			require.NoError(t, err)
 			require.Equal(t, target.Status.CurrentGenerationHash, completed.Status.CurrentGenerationHash)
-			require.Equal(t, new(target.Status.UpdateProgress.TargetSchedulingConfigurationHash), completed.Status.AppliedSchedulingConfigurationHash)
+			require.Equal(t, new(ptr.Deref(target.Status.UpdateProgress.TargetSchedulingConfigurationHash, "")), completed.Status.AppliedSchedulingConfigurationHash)
 			require.Equal(t, int32(1), completed.Status.AvailableReplicas)
 			require.NoError(t, tc.Client.Get(tc.Ctx, client.ObjectKeyFromObject(&beforePCLQ), &pclq))
 			require.NoError(t, tc.Client.Get(tc.Ctx, client.ObjectKeyFromObject(&beforePCSG), &pcsg))
@@ -603,7 +604,7 @@ func Test_VUPG5_UpgradeDuringLegacyUpdatePreservesGeneration(t *testing.T) {
 					require.Nil(t, beforePCS.Status.AppliedSchedulingConfigurationHash)
 					require.NotNil(t, beforePCS.Status.UpdateProgress)
 					require.Nil(t, beforePCS.Status.UpdateProgress.UpdateEndedAt)
-					require.Empty(t, beforePCS.Status.UpdateProgress.TargetSchedulingConfigurationHash)
+					require.Empty(t, ptr.Deref(beforePCS.Status.UpdateProgress.TargetSchedulingConfigurationHash, ""))
 					require.Len(t, beforePCS.Status.UpdateProgress.CurrentlyUpdating, 1)
 					require.Equal(t, int32(0), beforePCS.Status.UpdateProgress.CurrentlyUpdating[0].ReplicaIndex)
 					require.Nil(t, beforePCS.Status.UpdateProgress.CurrentlyUpdating[0].UpdateEndedAt)
@@ -625,7 +626,7 @@ func Test_VUPG5_UpgradeDuringLegacyUpdatePreservesGeneration(t *testing.T) {
 						require.NoError(c, err)
 						require.NotNil(c, pcs.Status.AppliedSchedulingConfigurationHash)
 						require.NotNil(c, pcs.Status.UpdateProgress)
-						assert.Equal(c, *pcs.Status.AppliedSchedulingConfigurationHash, pcs.Status.UpdateProgress.TargetSchedulingConfigurationHash)
+						assert.Equal(c, *pcs.Status.AppliedSchedulingConfigurationHash, ptr.Deref(pcs.Status.UpdateProgress.TargetSchedulingConfigurationHash, ""))
 					}, tc.Timeout, tc.Interval)
 					requirePCSLabelPropagation(t, tc, "while-held")
 					resumed, err := updateutils.GetPCS(tc, tc.Workload.Name)
@@ -687,8 +688,8 @@ func assertLegacyUpdateIdentity(t *testing.T, before, after *grovev1beta1.PodCli
 	require.Equal(t, before.Status.CurrentGenerationHash, after.Status.CurrentGenerationHash)
 	require.NotNil(t, after.Status.UpdateProgress)
 	require.Equal(t, before.Status.UpdateProgress.UpdateStartedAt, after.Status.UpdateProgress.UpdateStartedAt)
-	require.Equal(t, before.Status.UpdateProgress.PreviousPodCliqueSetGenerationHash, after.Status.UpdateProgress.PreviousPodCliqueSetGenerationHash)
-	require.False(t, after.Status.UpdateProgress.RequiresReplicaRecreation)
+	require.Equal(t, before.Status.UpdateProgress.PreviousGenerationHash, after.Status.UpdateProgress.PreviousGenerationHash)
+	require.False(t, ptr.Deref(after.Status.UpdateProgress.RequiresReplicaRecreation, false))
 }
 
 // requirePCSLabelPropagation applies a label and waits until every PodGang carries it.

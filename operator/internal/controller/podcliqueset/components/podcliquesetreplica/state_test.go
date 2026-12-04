@@ -114,7 +114,7 @@ func TestComputePCSReplicaStateBeforeFirstCompletedReconcile(t *testing.T) {
 				if tc.replicaUpdateCompleted {
 					replicaUpdateProgress.UpdateEndedAt = &progressTimestamp
 				}
-				updateProgress = &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: true, CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{replicaUpdateProgress}}
+				updateProgress = &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: new(true), CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{replicaUpdateProgress}}
 				if tc.pcsUpdateCompleted {
 					updateProgress.UpdateEndedAt = &progressTimestamp
 				}
@@ -154,6 +154,7 @@ func TestComputePCSReplicaStateBeforeFirstCompletedReconcile(t *testing.T) {
 	}
 }
 
+// TestComputeInitialPCSReplicaProvisioningIndices verifies initial provisioning accounts for recorded replica work.
 func TestComputeInitialPCSReplicaProvisioningIndices(t *testing.T) {
 	t.Parallel()
 	cleanupTime := metav1.NewTime(time.Unix(150, 0).UTC())
@@ -211,7 +212,7 @@ func TestComputeInitialPCSReplicaProvisioningIndices(t *testing.T) {
 				WithReplicas(tc.desiredReplicas).
 				WithGeneration(1).
 				WithObservedGeneration(tc.observedGeneration).
-				WithUpdateProgress((&grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: true, CurrentlyUpdating: tc.progress}).DeepCopy()).Build()
+				WithUpdateProgress((&grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: new(true), CurrentlyUpdating: tc.progress}).DeepCopy()).Build()
 			replicaInfos := make(pcsReplicaInfoByIndex, len(tc.observedIndices))
 			for _, pcsReplicaIndex := range tc.observedIndices {
 				replicaInfos[pcsReplicaIndex] = pcsReplicaInfo{index: pcsReplicaIndex}
@@ -247,6 +248,7 @@ func TestComputePCSReplicaIndicesAfterScaling(t *testing.T) {
 	assert.Equal(t, sets.New(0, 2), existing, "input set must not be mutated")
 }
 
+// TestComputePCSReplicaStateReplacementOverlay verifies replacement progress contributes to computed replica state.
 func TestComputePCSReplicaStateReplacementOverlay(t *testing.T) {
 	observedPCS := func() *grovecorev1beta1.PodCliqueSet {
 		return &grovecorev1beta1.PodCliqueSet{
@@ -257,7 +259,7 @@ func TestComputePCSReplicaStateReplacementOverlay(t *testing.T) {
 	}
 	withReplacements := func(pcs *grovecorev1beta1.PodCliqueSet, entries ...grovecorev1beta1.PodCliqueSetReplicaUpdateProgress) *grovecorev1beta1.PodCliqueSet {
 		pcs.Status.UpdateProgress = &grovecorev1beta1.PodCliqueSetUpdateProgress{
-			RequiresReplicaRecreation: true,
+			RequiresReplicaRecreation: new(true),
 			CurrentlyUpdating:         entries,
 		}
 		return pcs
@@ -545,7 +547,7 @@ func TestComputePCSReplicaStateRetiredSourceCleanup(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			progress := &grovecorev1beta1.PodCliqueSetUpdateProgress{
-				RequiresReplicaRecreation: true,
+				RequiresReplicaRecreation: new(true),
 				CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{
 					ReplicaIndex: tc.sourcePCSReplicaIndex,
 					Replacement: &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{

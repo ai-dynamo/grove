@@ -45,6 +45,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/tools/record"
 	clocktesting "k8s.io/utils/clock/testing"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -149,6 +150,8 @@ func TestSyncPersistsScaleOutFromZeroAndPopulatesState(t *testing.T) {
 	}, pcs.Status.ScalingProgress)
 }
 
+// TestSyncGathersEachReplicaResourceTypeOnceForCoherentUpdate verifies resource discovery is shared across update
+// planning.
 func TestSyncGathersEachReplicaResourceTypeOnceForCoherentUpdate(t *testing.T) {
 	pcs := coherentTestPCS([]string{"frontend"}, nil)
 	pcs.Spec.Replicas = 0
@@ -156,7 +159,7 @@ func TestSyncGathersEachReplicaResourceTypeOnceForCoherentUpdate(t *testing.T) {
 	_, schedulingHash, generationHash := computePCSHashes(pcs)
 	pcs.Status.CurrentGenerationHash = new(generationHash)
 	pcs.Status.AppliedSchedulingConfigurationHash = new(schedulingHash)
-	pcs.Status.UpdateProgress.TargetSchedulingConfigurationHash = schedulingHash
+	pcs.Status.UpdateProgress.TargetSchedulingConfigurationHash = new(schedulingHash)
 	scheme := runtime.NewScheme()
 	require.NoError(t, grovecorev1beta1.AddToScheme(scheme))
 	require.NoError(t, corev1.AddToScheme(scheme))
@@ -345,8 +348,8 @@ func TestSyncGenerationFailureIsolationAndRetry(t *testing.T) {
 					Code: "PREVIOUS_ERROR", Description: "previous reconciliation failed", ObservedAt: cleanupCompletedAt,
 				}).
 				WithUpdateProgress(&grovecorev1beta1.PodCliqueSetUpdateProgress{
-					RequiresReplicaRecreation:         true,
-					TargetSchedulingConfigurationHash: "superseded-scheduling",
+					RequiresReplicaRecreation:         new(true),
+					TargetSchedulingConfigurationHash: new("superseded-scheduling"),
 					UpdateStartedAt:                   cleanupCompletedAt,
 					CurrentlyUpdating:                 []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{*tc.progress.DeepCopy()},
 				}).Build()
@@ -397,9 +400,9 @@ func TestSyncGenerationFailureIsolationAndRetry(t *testing.T) {
 			assert.Equal(t, targetGenerationHash, *updatedPCS.Status.CurrentGenerationHash)
 			assert.Equal(t, before.Status.AppliedSchedulingConfigurationHash, updatedPCS.Status.AppliedSchedulingConfigurationHash)
 			require.NotNil(t, updatedPCS.Status.UpdateProgress)
-			assert.True(t, updatedPCS.Status.UpdateProgress.RequiresReplicaRecreation)
-			assert.Equal(t, targetSchedulingHash, updatedPCS.Status.UpdateProgress.TargetSchedulingConfigurationHash)
-			assert.Equal(t, before.Status.CurrentGenerationHash, updatedPCS.Status.UpdateProgress.PreviousPodCliqueSetGenerationHash)
+			assert.True(t, ptr.Deref(updatedPCS.Status.UpdateProgress.RequiresReplicaRecreation, false))
+			assert.Equal(t, targetSchedulingHash, ptr.Deref(updatedPCS.Status.UpdateProgress.TargetSchedulingConfigurationHash, ""))
+			assert.Equal(t, before.Status.CurrentGenerationHash, updatedPCS.Status.UpdateProgress.PreviousGenerationHash)
 			require.Len(t, updatedPCS.Status.UpdateProgress.CurrentlyUpdating, 1)
 			updatedProgress := updatedPCS.Status.UpdateProgress.CurrentlyUpdating[0]
 			assert.Equal(t, int32(1), updatedProgress.ReplicaIndex)
@@ -416,6 +419,7 @@ func TestSyncGenerationFailureIsolationAndRetry(t *testing.T) {
 	}
 }
 
+// TestSyncCombinesGenerationScalingAndUpdateSelection verifies coordinated generation, scaling, and update planning.
 func TestSyncCombinesGenerationScalingAndUpdateSelection(t *testing.T) {
 	for _, strategy := range []grovecorev1beta1.UpdateStrategyType{grovecorev1beta1.RollingRecreateStrategy, grovecorev1beta1.CoherentStrategy, grovecorev1beta1.OnDeleteStrategy} {
 		for _, resume := range []bool{false, true} {
@@ -437,13 +441,13 @@ func TestSyncCombinesGenerationScalingAndUpdateSelection(t *testing.T) {
 					_, schedulingHash, generationHash := computePCSHashes(pcs)
 					pcs.Status.UpdateProgress = &grovecorev1beta1.PodCliqueSetUpdateProgress{
 						UpdateStartedAt:                   metav1.NewTime(time.Unix(100, 0).UTC()),
-						TargetSchedulingConfigurationHash: oldScheduling,
+						TargetSchedulingConfigurationHash: new(oldScheduling),
 						CurrentlyUpdating:                 []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{ReplicaIndex: 1}},
 					}
 					if resume {
 						pcs.Status.CurrentGenerationHash = new(generationHash)
-						pcs.Status.UpdateProgress.TargetSchedulingConfigurationHash = schedulingHash
-						pcs.Status.UpdateProgress.RequiresReplicaRecreation = true
+						pcs.Status.UpdateProgress.TargetSchedulingConfigurationHash = new(schedulingHash)
+						pcs.Status.UpdateProgress.RequiresReplicaRecreation = new(true)
 					}
 					cl := testutils.SetupFakeClient(children...)
 					r := lifecycleTestResource(cl)
@@ -467,7 +471,7 @@ func TestSyncCombinesGenerationScalingAndUpdateSelection(t *testing.T) {
 					assert.Equal(t, &pcssync.State{ExpectedReplicaIndices: []int{99}}, state)
 					assert.Equal(t, new(generationHash), pcs.Status.CurrentGenerationHash)
 					require.NotNil(t, pcs.Status.ScalingProgress)
-					assert.True(t, pcs.Status.UpdateProgress.RequiresReplicaRecreation)
+					assert.True(t, ptr.Deref(pcs.Status.UpdateProgress.RequiresReplicaRecreation, false))
 					if replicas == 0 {
 						assert.Equal(t, []int32{0, 1}, pcs.Status.ScalingProgress.ScaleInReplicaIndices)
 						assert.Empty(t, pcs.Status.UpdateProgress.CurrentlyUpdating)
@@ -636,6 +640,7 @@ func TestSyncPlanningFailureDiscardsPreparedProgress(t *testing.T) {
 	}
 }
 
+// TestSyncBootstrapCancellationUsesCurrentReplacementSource verifies cleanup retains the current replacement source.
 func TestSyncBootstrapCancellationUsesCurrentReplacementSource(t *testing.T) {
 	for _, supersede := range []bool{false, true} {
 		t.Run(fmt.Sprintf("supersede=%t", supersede), func(t *testing.T) {
@@ -645,7 +650,7 @@ func TestSyncBootstrapCancellationUsesCurrentReplacementSource(t *testing.T) {
 			pcs.Spec.Replicas = 0
 			cleanupTime := metav1.NewTime(time.Unix(100, 0).UTC())
 			pcs.Status.UpdateProgress = &grovecorev1beta1.PodCliqueSetUpdateProgress{
-				RequiresReplicaRecreation: true, TargetSchedulingConfigurationHash: *pcs.Status.AppliedSchedulingConfigurationHash,
+				RequiresReplicaRecreation: new(true), TargetSchedulingConfigurationHash: new(*pcs.Status.AppliedSchedulingConfigurationHash),
 				CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{ReplicaIndex: 2,
 					Replacement: &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{TargetReplicaIndex: 1, SourceCleanupCompletedAt: &cleanupTime}}},
 			}
@@ -741,12 +746,13 @@ func TestSyncBootstrapAllocationFollowsReplacementReservations(t *testing.T) {
 	}
 }
 
+// TestSyncUpdateAdvanceFailureDiscardsScaling verifies failed update planning does not persist scaling changes.
 func TestSyncUpdateAdvanceFailureDiscardsScaling(t *testing.T) {
 	t.Parallel()
 	pcs := lifecycleTestPCS()
 	pcs.Spec.UpdateStrategy = &grovecorev1beta1.PodCliqueSetUpdateStrategy{Type: grovecorev1beta1.CoherentStrategy}
 	pcs.Status.UpdateProgress = &grovecorev1beta1.PodCliqueSetUpdateProgress{
-		TargetSchedulingConfigurationHash: *pcs.Status.AppliedSchedulingConfigurationHash,
+		TargetSchedulingConfigurationHash: new(*pcs.Status.AppliedSchedulingConfigurationHash),
 		InScopeStandalonePodCliques:       []string{"worker"},
 		CurrentlyUpdating:                 []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{ReplicaIndex: 0}},
 	}

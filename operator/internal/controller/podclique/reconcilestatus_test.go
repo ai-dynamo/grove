@@ -71,7 +71,7 @@ func TestMutateCurrentHashesDuringReplicaRecreation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			pcs, pclq, expectedTemplate := newPodCliqueHashConvergenceFixture(t)
-			pcs.Status.UpdateProgress = &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: true}
+			pcs.Status.UpdateProgress = &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: new(true)}
 			if tc.active {
 				pcs.Status.UpdateProgress.CurrentlyUpdating = []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{ReplicaIndex: 0, Replacement: &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{TargetReplicaIndex: 0}}}
 			}
@@ -708,7 +708,7 @@ func TestComputeMinAvailableBreachedConditionDisarmedForReplacement(t *testing.T
 		return &grovecorev1beta1.PodCliqueSet{
 			Status: grovecorev1beta1.PodCliqueSetStatus{
 				UpdateProgress: &grovecorev1beta1.PodCliqueSetUpdateProgress{
-					RequiresReplicaRecreation: true,
+					RequiresReplicaRecreation: new(true),
 					CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{
 						ReplicaIndex: 2,
 						Replacement:  &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{TargetReplicaIndex: 1},

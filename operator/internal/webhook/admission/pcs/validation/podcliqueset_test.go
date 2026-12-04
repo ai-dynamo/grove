@@ -2077,8 +2077,10 @@ func TestValidateTopologyConstraintsPCSTopologyName(t *testing.T) {
 	}
 }
 
+// TestPodTemplateUpdatesDuringReplicaRecreation verifies admission permits supported template changes during
+// recreation.
 func TestPodTemplateUpdatesDuringReplicaRecreation(t *testing.T) {
-	activeRecreation := &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: true}
+	activeRecreation := &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: new(true)}
 	completedRecreation := activeRecreation.DeepCopy()
 	completedRecreation.UpdateEndedAt = ptr.To(metav1.Now())
 	tests := []struct {

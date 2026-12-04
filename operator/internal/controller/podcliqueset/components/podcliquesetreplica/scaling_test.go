@@ -207,6 +207,7 @@ func TestSelectReplicaIndicesForScaleInRanksReplacementTargetsAndConvergedReplic
 	})
 }
 
+// TestComputePCSReplicaScalingWorkBeforeFirstCompletedReconcile verifies scaling before initial convergence.
 func TestComputePCSReplicaScalingWorkBeforeFirstCompletedReconcile(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -253,7 +254,7 @@ func TestComputePCSReplicaScalingWorkBeforeFirstCompletedReconcile(t *testing.T)
 				WithReplicas(tc.desiredReplicas).
 				WithStandaloneClique("worker").
 				WithPodCliqueSetGenerationHash(new("current")).
-				WithUpdateProgress((&grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: true, CurrentlyUpdating: tc.progress}).DeepCopy()).Build()
+				WithUpdateProgress((&grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: new(true), CurrentlyUpdating: tc.progress}).DeepCopy()).Build()
 			groups := groupPCSReplicaReplacements(pcs.Status.UpdateProgress)
 			activeTargets := activeReplacementTargetToSource(groups.active)
 			replicaInfos := make(pcsReplicaInfoByIndex, len(tc.observedIndices))
@@ -278,6 +279,7 @@ func TestComputePCSReplicaScalingWorkBeforeFirstCompletedReconcile(t *testing.T)
 	}
 }
 
+// TestComputePCSReplicaScalingWorkDuringRecreation verifies scaling respects active replacement work.
 func TestComputePCSReplicaScalingWorkDuringRecreation(t *testing.T) {
 	tests := []struct {
 		name            string
@@ -365,7 +367,7 @@ func TestComputePCSReplicaScalingWorkDuringRecreation(t *testing.T) {
 				Build()
 			pcs.Status.ObservedGeneration = new(pcs.Generation)
 			pcs.Status.UpdateProgress = &grovecorev1beta1.PodCliqueSetUpdateProgress{
-				RequiresReplicaRecreation: true,
+				RequiresReplicaRecreation: new(true),
 				CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{
 					ReplicaIndex: 0,
 					Replacement:  &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{TargetReplicaIndex: 0},
@@ -402,11 +404,13 @@ func TestComputePCSReplicaScalingWorkDuringRecreation(t *testing.T) {
 	}
 }
 
+// TestComputePCSReplicaScalingWorkCancelsReplacementWhenScaleInSelectsTarget verifies replacement cancellation on
+// scale-in.
 func TestComputePCSReplicaScalingWorkCancelsReplacementWhenScaleInSelectsTarget(t *testing.T) {
 	pcs := rollingUpdateTestPCS()
 	pcs.Status.ObservedGeneration = new(pcs.Generation)
 	pcs.Spec.Replicas = 1
-	pcs.Status.UpdateProgress.RequiresReplicaRecreation = true
+	pcs.Status.UpdateProgress.RequiresReplicaRecreation = new(true)
 	pcs.Status.UpdateProgress.CurrentlyUpdating = []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{
 		{ReplicaIndex: 0, Replacement: &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{TargetReplicaIndex: 2}},
 	}
@@ -524,7 +528,7 @@ func TestComputePCSReplicaScalingWorkKeepsRetiredCleanupSeparate(t *testing.T) {
 				WithPodCliqueSetGenerationHash(new("current")).
 				WithObservedGeneration(new(int64(0))).
 				WithUpdateProgress(&grovecorev1beta1.PodCliqueSetUpdateProgress{
-					RequiresReplicaRecreation: true,
+					RequiresReplicaRecreation: new(true),
 					CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{
 						ReplicaIndex: 1, Replacement: replacementProgress,
 					}},
@@ -831,9 +835,9 @@ func TestPreparePCSReplicaScalingCancelsReadyReplacementBeforeCompletion(t *test
 		WithAppliedSchedulingConfigurationHash(new("superseded")).
 		WithScalingProgress(&grovecorev1beta1.PodCliqueSetScalingProgress{ScaleInReplicaIndices: []int32{1}}).
 		WithUpdateProgress(&grovecorev1beta1.PodCliqueSetUpdateProgress{
-			RequiresReplicaRecreation:         true,
+			RequiresReplicaRecreation:         new(true),
 			UpdateStartedAt:                   cleanupCompletedAt,
-			TargetSchedulingConfigurationHash: "target-scheduling",
+			TargetSchedulingConfigurationHash: new("target-scheduling"),
 			CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{
 				ReplicaIndex: 1,
 				Replacement: &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{
@@ -864,10 +868,11 @@ func TestPreparePCSReplicaScalingCancelsReadyReplacementBeforeCompletion(t *test
 	assert.Equal(t, "superseded", *pcs.Status.AppliedSchedulingConfigurationHash)
 }
 
+// TestPreparePCSReplicaScaling verifies preparation of PCS replica scaling progress.
 func TestPreparePCSReplicaScaling(t *testing.T) {
 	priorTime := metav1.NewTime(time.Unix(100, 0).UTC())
 	replacementProgress := &grovecorev1beta1.PodCliqueSetUpdateProgress{
-		RequiresReplicaRecreation: true,
+		RequiresReplicaRecreation: new(true),
 		CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{ReplicaIndex: 2, UpdateStartedAt: priorTime,
 			Replacement: &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{TargetReplicaIndex: 1, SourceCleanupCompletedAt: &priorTime, RetiredSourceReplicaIndices: []int32{4}}}},
 	}

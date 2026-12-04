@@ -102,7 +102,7 @@ func TestPCSReplicaInfoRecordedUpdateCompletion(t *testing.T) {
 			var progress *grovecorev1beta1.PodCliqueSetUpdateProgress
 			if tc.currentlyUpdating != nil {
 				progress = &grovecorev1beta1.PodCliqueSetUpdateProgress{
-					RequiresReplicaRecreation: true,
+					RequiresReplicaRecreation: new(true),
 					CurrentlyUpdating:         tc.currentlyUpdating,
 				}
 			}
@@ -119,6 +119,7 @@ func TestPCSReplicaInfoRecordedUpdateCompletion(t *testing.T) {
 	}
 }
 
+// TestPCSReplicaInfoUnfinishedRecreationAvailability verifies availability during incomplete recreation.
 func TestPCSReplicaInfoUnfinishedRecreationAvailability(t *testing.T) {
 	t.Parallel()
 	deletingAt := metav1.NewTime(time.Unix(175, 0).UTC())
@@ -138,7 +139,7 @@ func TestPCSReplicaInfoUnfinishedRecreationAvailability(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			pcs := rollingUpdateTestPCS()
-			pcs.Status.UpdateProgress.RequiresReplicaRecreation = tc.requiresReplicaRecreation
+			pcs.Status.UpdateProgress.RequiresReplicaRecreation = new(tc.requiresReplicaRecreation)
 			info := pcsReplicaInfo{index: 0}
 			if tc.includeResources {
 				info = rollingUpdateReplicaInfo(pcs, 0, true)

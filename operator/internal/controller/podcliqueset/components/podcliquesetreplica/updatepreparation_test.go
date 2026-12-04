@@ -33,6 +33,7 @@ const (
 	testNamespace = "default"
 )
 
+// TestPreparePCSUpdateProgress verifies update initialization and preservation of pending replacement cleanup.
 func TestPreparePCSUpdateProgress(t *testing.T) {
 	tests := []struct {
 		name                            string
@@ -202,10 +203,10 @@ func TestPreparePCSUpdateProgress(t *testing.T) {
 			// Verify UpdateProgress is set
 			require.NotNil(t, updatedPCS.Status.UpdateProgress, "UpdateProgress should be set")
 			assert.NotEmpty(t, updatedPCS.Status.UpdateProgress.UpdateStartedAt, "UpdateStartedAt should be set")
-			assert.Equal(t, tt.expectRequiresReplicaRecreation, updatedPCS.Status.UpdateProgress.RequiresReplicaRecreation)
-			assert.Equal(t, targetSchedulingConfigurationHash, updatedPCS.Status.UpdateProgress.TargetSchedulingConfigurationHash)
-			require.NotNil(t, updatedPCS.Status.UpdateProgress.PreviousPodCliqueSetGenerationHash)
-			assert.Equal(t, "old-hash", *updatedPCS.Status.UpdateProgress.PreviousPodCliqueSetGenerationHash)
+			assert.Equal(t, new(tt.expectRequiresReplicaRecreation), updatedPCS.Status.UpdateProgress.RequiresReplicaRecreation)
+			assert.Equal(t, new(targetSchedulingConfigurationHash), updatedPCS.Status.UpdateProgress.TargetSchedulingConfigurationHash)
+			require.NotNil(t, updatedPCS.Status.UpdateProgress.PreviousGenerationHash)
+			assert.Equal(t, "old-hash", *updatedPCS.Status.UpdateProgress.PreviousGenerationHash)
 
 			// Verify UpdateEndedAt based on strategy
 			if tt.expectUpdateEndedAtSet {
@@ -228,6 +229,7 @@ func TestPreparePCSUpdateProgress(t *testing.T) {
 	}
 }
 
+// TestRequiresPCSReplicaRecreation verifies scheduling-change detection and preservation of active recreation.
 func TestRequiresPCSReplicaRecreation(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -242,7 +244,7 @@ func TestRequiresPCSReplicaRecreation(t *testing.T) {
 			name: "scheduling rollback preserves active recreation",
 			pcs: &grovecorev1beta1.PodCliqueSet{Status: grovecorev1beta1.PodCliqueSetStatus{
 				AppliedSchedulingConfigurationHash: new("applied"),
-				UpdateProgress:                     &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: true},
+				UpdateProgress:                     &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: new(true)},
 			}},
 			targetHash: "applied",
 			want:       true,

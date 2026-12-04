@@ -34,12 +34,13 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
+// TestComputePCSReplicaCleanupIndices verifies ordinary and replacement cleanup obligations are combined.
 func TestComputePCSReplicaCleanupIndices(t *testing.T) {
 	at := metav1.NewTime(time.Unix(100, 0).UTC())
 
 	newProgress := func(source, target int32) *grovecorev1beta1.PodCliqueSetUpdateProgress {
 		return &grovecorev1beta1.PodCliqueSetUpdateProgress{
-			RequiresReplicaRecreation: true,
+			RequiresReplicaRecreation: new(true),
 			CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{
 				ReplicaIndex: source,
 				Replacement: &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{
@@ -67,7 +68,7 @@ func TestComputePCSReplicaCleanupIndices(t *testing.T) {
 	retired.CurrentlyUpdating[0].Replacement.RetiredSourceReplicaIndices = []int32{3, 4}
 
 	ordinaryUpdate := differentIndex.DeepCopy()
-	ordinaryUpdate.RequiresReplicaRecreation = false
+	ordinaryUpdate.RequiresReplicaRecreation = new(false)
 
 	ordinarySelection := differentIndex.DeepCopy()
 	ordinarySelection.CurrentlyUpdating[0].Replacement = nil
@@ -142,6 +143,7 @@ func TestComputePCSReplicaCleanupIndices(t *testing.T) {
 	}
 }
 
+// TestShouldPreservePCSReplicaRevision verifies which replicas retain their existing revision during updates.
 func TestShouldPreservePCSReplicaRevision(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -156,9 +158,9 @@ func TestShouldPreservePCSReplicaRevision(t *testing.T) {
 		{name: "coherent unselected replica", strategy: grovecorev1beta1.CoherentStrategy, progress: &grovecorev1beta1.PodCliqueSetUpdateProgress{}, want: true},
 		{name: "coherent selected replica", strategy: grovecorev1beta1.CoherentStrategy, progress: &grovecorev1beta1.PodCliqueSetUpdateProgress{CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{ReplicaIndex: 0}}}},
 		{name: "completed overall update does not freeze", strategy: grovecorev1beta1.CoherentStrategy, progress: &grovecorev1beta1.PodCliqueSetUpdateProgress{UpdateEndedAt: new(metav1.Now())}},
-		{name: "recreation source is frozen with different target", progress: &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: true, CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{ReplicaIndex: 0, Replacement: &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{TargetReplicaIndex: 2}}}}, want: true},
-		{name: "different-index replacement target applies revision", index: 2, progress: &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: true, CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{ReplicaIndex: 0, Replacement: &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{TargetReplicaIndex: 2}}}}},
-		{name: "recreation overrides coherent selected source", strategy: grovecorev1beta1.CoherentStrategy, progress: &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: true, CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{ReplicaIndex: 0, Replacement: &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{TargetReplicaIndex: 2}}}}, want: true},
+		{name: "recreation source is frozen with different target", progress: &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: new(true), CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{ReplicaIndex: 0, Replacement: &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{TargetReplicaIndex: 2}}}}, want: true},
+		{name: "different-index replacement target applies revision", index: 2, progress: &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: new(true), CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{ReplicaIndex: 0, Replacement: &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{TargetReplicaIndex: 2}}}}},
+		{name: "recreation overrides coherent selected source", strategy: grovecorev1beta1.CoherentStrategy, progress: &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: new(true), CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{ReplicaIndex: 0, Replacement: &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{TargetReplicaIndex: 2}}}}, want: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -378,6 +380,7 @@ func TestIsCoherentStrategy(t *testing.T) {
 	}
 }
 
+// TestIsCoherentUpdateInProgress verifies active coherent updates exclude replica recreation.
 func TestIsCoherentUpdateInProgress(t *testing.T) {
 	coherent := &grovecorev1beta1.PodCliqueSetUpdateStrategy{Type: grovecorev1beta1.CoherentStrategy}
 	endedAt := metav1.Now()
@@ -390,7 +393,7 @@ func TestIsCoherentUpdateInProgress(t *testing.T) {
 		{"not Coherent", &grovecorev1beta1.PodCliqueSetUpdateStrategy{Type: grovecorev1beta1.RollingRecreateStrategy}, &grovecorev1beta1.PodCliqueSetUpdateProgress{}, false},
 		{"Coherent with no UpdateProgress", coherent, nil, false},
 		{"Coherent with an in-flight update", coherent, &grovecorev1beta1.PodCliqueSetUpdateProgress{}, true},
-		{"Coherent with PCS replica recreation in progress", coherent, &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: true}, false},
+		{"Coherent with PCS replica recreation in progress", coherent, &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: new(true)}, false},
 		{"Coherent with an ended update", coherent, &grovecorev1beta1.PodCliqueSetUpdateProgress{UpdateEndedAt: &endedAt}, false},
 	}
 	for _, tc := range testCases {
@@ -403,6 +406,7 @@ func TestIsCoherentUpdateInProgress(t *testing.T) {
 	}
 }
 
+// TestIsPCSReplicaRecreationInProgress verifies omitted and false flags do not request recreation.
 func TestIsPCSReplicaRecreationInProgress(t *testing.T) {
 	endedAt := metav1.Now()
 	tests := []struct {
@@ -411,9 +415,10 @@ func TestIsPCSReplicaRecreationInProgress(t *testing.T) {
 		want     bool
 	}{
 		{name: "no update progress"},
-		{name: "ordinary update", progress: &grovecorev1beta1.PodCliqueSetUpdateProgress{}},
-		{name: "recreation in progress", progress: &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: true}, want: true},
-		{name: "completed recreation", progress: &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: true, UpdateEndedAt: &endedAt}},
+		{name: "omitted recreation flag", progress: &grovecorev1beta1.PodCliqueSetUpdateProgress{}},
+		{name: "explicit false recreation flag", progress: &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: new(false)}},
+		{name: "recreation in progress", progress: &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: new(true)}, want: true},
+		{name: "completed recreation", progress: &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: new(true), UpdateEndedAt: &endedAt}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -447,6 +452,7 @@ func TestIsRollingUpdateInProgress(t *testing.T) {
 	}
 }
 
+// TestIsRollingRecreateUpdateInProgress verifies active rolling updates exclude replica recreation.
 func TestIsRollingRecreateUpdateInProgress(t *testing.T) {
 	testCases := []struct {
 		description string
@@ -455,7 +461,7 @@ func TestIsRollingRecreateUpdateInProgress(t *testing.T) {
 		want        bool
 	}{
 		{"RollingRecreate with an in-flight update", &grovecorev1beta1.PodCliqueSetUpdateStrategy{Type: grovecorev1beta1.RollingRecreateStrategy}, &grovecorev1beta1.PodCliqueSetUpdateProgress{}, true},
-		{"RollingRecreate with PCS replica recreation in progress", &grovecorev1beta1.PodCliqueSetUpdateStrategy{Type: grovecorev1beta1.RollingRecreateStrategy}, &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: true}, false},
+		{"RollingRecreate with PCS replica recreation in progress", &grovecorev1beta1.PodCliqueSetUpdateStrategy{Type: grovecorev1beta1.RollingRecreateStrategy}, &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: new(true)}, false},
 		{"a nil UpdateStrategy defaults to RollingRecreate and is RollingRecreate", nil, &grovecorev1beta1.PodCliqueSetUpdateProgress{}, true},
 		{"Coherent with an in-flight update is not RollingRecreate", &grovecorev1beta1.PodCliqueSetUpdateStrategy{Type: grovecorev1beta1.CoherentStrategy}, &grovecorev1beta1.PodCliqueSetUpdateProgress{}, false},
 		{"OnDelete with an in-flight update is not RollingRecreate", &grovecorev1beta1.PodCliqueSetUpdateStrategy{Type: grovecorev1beta1.OnDeleteStrategy}, &grovecorev1beta1.PodCliqueSetUpdateProgress{}, false},
