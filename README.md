@@ -87,7 +87,7 @@ You choose the scheduler per PodCliqueSet with `podSpec.schedulerName`. KAI Sche
 - **RL and hybrid training/serving pipelines** ***(verl, Ray, etc.)***
 - **Single-node, disaggregated inference**: [Visualization](docs/assets/singlenode-disaggregated.excalidraw.png)
 - **Agentic pipelines of models**: [Visualization](docs/assets/agentic-pipeline.excalidraw.png)
-- **Aggregated single-node or single-GPU inference**: [Visualization](docs/assets/singlenode-aggregated.excalidraw.png)
+- **Aggregated single-node or single-accelerator inference**: [Visualization](docs/assets/singlenode-aggregated.excalidraw.png)
 
 ## Roadmap
 
