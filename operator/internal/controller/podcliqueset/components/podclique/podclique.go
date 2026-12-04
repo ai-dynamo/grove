@@ -44,11 +44,18 @@ import (
 )
 
 const (
-	errListPodClique               grovecorev1beta1.ErrorCode = "ERR_LIST_PODCLIQUE"
-	errSyncPodClique               grovecorev1beta1.ErrorCode = "ERR_SYNC_PODCLIQUE"
-	errDeletePodClique             grovecorev1beta1.ErrorCode = "ERR_DELETE_PODCLIQUE"
-	errCodeListPodCliques          grovecorev1beta1.ErrorCode = "ERR_LIST_PODCLIQUES"
-	errCodeCreateOrUpdatePodClique grovecorev1beta1.ErrorCode = "ERR_CREATE_OR_UPDATE_PODCLIQUE"
+	errCodeListPodCliques                   grovecorev1beta1.ErrorCode = "ERR_LIST_PODCLIQUES"
+	errCodeDeletePodCliques                 grovecorev1beta1.ErrorCode = "ERR_DELETE_PODCLIQUES"
+	errCodeCreateOrPatchPodClique           grovecorev1beta1.ErrorCode = "ERR_CREATE_OR_PATCH_PODCLIQUE"
+	errCodeSetControllerReference           grovecorev1beta1.ErrorCode = "ERR_SET_CONTROLLER_REFERENCE"
+	errCodeGetPCSReplicaIndex               grovecorev1beta1.ErrorCode = "ERR_GET_PCS_REPLICA_INDEX"
+	errCodeGroupPodCliquesByPCSReplicaIndex grovecorev1beta1.ErrorCode = "ERR_GROUP_PODCLIQUES_BY_PCS_REPLICA_INDEX"
+	errCodePodCliqueTemplateNotFound        grovecorev1beta1.ErrorCode = "ERR_PODCLIQUE_TEMPLATE_NOT_FOUND"
+)
+
+var (
+	_ component.Operator[grovecorev1beta1.PodCliqueSet, pcssync.State, pcssync.Result] = (*_resource)(nil)
+	_ component.PCSReplicaResourceObserver                                             = (*_resource)(nil)
 )
 
 type _resource struct {
@@ -84,23 +91,76 @@ func (r _resource) GetExistingResourceNames(ctx context.Context, logger logr.Log
 	return k8sutils.FilterMapOwnedResourceNames(pcsObjMeta, pclqList.Items), nil
 }
 
-// Sync synchronizes all resources that the PodClique Operator manages.
-func (r _resource) Sync(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, state *pcssync.State) (pcssync.Result, error) {
-	pclqsByReplicaIndex, err := componentutils.GetStandalonePCLQsByPCSReplicaIndex(ctx, r.client, pcs.ObjectMeta)
+// ReplicaIndicesWithRemainingResources returns the requested PCS replica indices
+// that still have standalone PodCliques controlled by the PCS. Terminating
+// PodCliques count as remaining. PCSG-owned PodCliques are outside this scope.
+func (r _resource) ReplicaIndicesWithRemainingResources(
+	ctx context.Context,
+	pcsObjectMeta metav1.ObjectMeta,
+	pcsReplicaIndices []int,
+) ([]int, error) {
+	if len(pcsReplicaIndices) == 0 {
+		return nil, nil
+	}
+
+	standalonePCLQs, err := componentutils.GetPodCliquesWithParentPCS(ctx, r.client, pcsObjectMeta)
 	if err != nil {
-		return pcssync.Result{}, groveerr.WrapError(err,
-			errSyncPodClique,
-			component.OperationSync,
-			fmt.Sprintf("Unable to fetch existing PodCliques for PodCliqueSet: %v", client.ObjectKeyFromObject(pcs)),
+		return nil, groveerr.WrapError(
+			err,
+			errCodeListPodCliques,
+			component.OperationObservePCSReplicaResources,
+			fmt.Sprintf("failed to list standalone PodCliques for PodCliqueSet %v", k8sutils.GetObjectKeyFromObjectMeta(pcsObjectMeta)),
 		)
 	}
 
-	replicaIndicesAwaitingResourceCleanup, err := r.triggerDeletionOfScaleInPCLQs(ctx, logger, pcs, pclqsByReplicaIndex, state.ScaleInReplicaIndices)
+	return componentutils.CollectPCSReplicaIndicesWithRemainingResources(pcsReplicaIndices, standalonePCLQs, getPCSReplicaIndexForPodClique)
+}
+
+// getPCSReplicaIndexForPodClique resolves the PCS replica index of a standalone
+// PodClique already selected by namespace, labels, and PCS controller UID.
+// Successful resolution returns inScope=true because it belongs to this
+// observation scope; requested-index membership is checked by the collector.
+func getPCSReplicaIndexForPodClique(pclq *grovecorev1beta1.PodClique) (pcsReplicaIndex int, inScope bool, err error) {
+	pcsReplicaIndex, err = k8sutils.GetPodCliqueSetReplicaIndex(pclq.ObjectMeta)
+	if err != nil {
+		return 0, false, groveerr.WrapError(
+			err, errCodeGetPCSReplicaIndex, component.OperationObservePCSReplicaResources,
+			fmt.Sprintf("failed to get PCS replica index from PodClique %v", client.ObjectKeyFromObject(pclq)),
+		)
+	}
+	return pcsReplicaIndex, true, nil
+}
+
+// Sync synchronizes all resources that the PodClique Operator manages.
+func (r _resource) Sync(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, state *pcssync.State) (pcssync.Result, error) {
+	standalonePCLQs, err := componentutils.GetPodCliquesWithParentPCS(
+		ctx, r.client, pcs.ObjectMeta,
+	)
+	if err != nil {
+		return pcssync.Result{}, groveerr.WrapError(
+			err, errCodeListPodCliques, component.OperationSync,
+			fmt.Sprintf("failed to list standalone PodCliques for PodCliqueSet %v",
+				client.ObjectKeyFromObject(pcs)),
+		)
+	}
+
+	pclqsByPCSReplicaIndex, err := componentutils.GroupPCLQsByPCSReplicaIndex(standalonePCLQs)
+	if err != nil {
+		return pcssync.Result{}, groveerr.WrapError(
+			err, errCodeGroupPodCliquesByPCSReplicaIndex, component.OperationSync,
+			fmt.Sprintf("failed to group standalone PodCliques for PodCliqueSet %v",
+				client.ObjectKeyFromObject(pcs)),
+		)
+	}
+
+	err = r.triggerDeletionOfScaleInPCLQs(
+		ctx, logger, pcs, pclqsByPCSReplicaIndex, state.ScaleInReplicaIndices,
+	)
 	if err != nil {
 		return pcssync.Result{}, err
 	}
 	var existingPCLQFQNs []string
-	for _, pclqs := range pclqsByReplicaIndex {
+	for _, pclqs := range pclqsByPCSReplicaIndex {
 		for _, pclq := range pclqs {
 			existingPCLQFQNs = append(existingPCLQFQNs, pclq.Name)
 		}
@@ -109,33 +169,29 @@ func (r _resource) Sync(ctx context.Context, logger logr.Logger, pcs *grovecorev
 		return pcssync.Result{}, err
 	}
 
-	return pcssync.Result{
-		CleanedUpReplicaIndices: componentutils.ComputeCleanedUpReplicaIndices(state.ScaleInReplicaIndices, replicaIndicesAwaitingResourceCleanup),
-	}, nil
+	return pcssync.Result{}, nil
 }
 
-// triggerDeletionOfScaleInPCLQs deletes PodCliques for scale-in replica indices and returns the indices that still have PodCliques.
-func (r _resource) triggerDeletionOfScaleInPCLQs(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, pclqsByReplicaIndex map[int][]grovecorev1beta1.PodClique, scaleInReplicaIndices []int) ([]int, error) {
-	var (
-		deletionCandidateNames                []string
-		replicaIndicesAwaitingResourceCleanup []int
-	)
-	for _, replicaIndex := range scaleInReplicaIndices {
-		pclqs := pclqsByReplicaIndex[replicaIndex]
-		if len(pclqs) == 0 {
-			continue
-		}
-		replicaIndicesAwaitingResourceCleanup = append(replicaIndicesAwaitingResourceCleanup, replicaIndex)
-		for _, pclq := range pclqs {
+// triggerDeletionOfScaleInPCLQs deletes standalone PodCliques for the supplied
+// PCS replica cleanup indices.
+func (r _resource) triggerDeletionOfScaleInPCLQs(
+	ctx context.Context,
+	logger logr.Logger,
+	pcs *grovecorev1beta1.PodCliqueSet,
+	pclqsByPCSReplicaIndex map[int][]grovecorev1beta1.PodClique,
+	pcsReplicaIndices []int,
+) error {
+	var deletionCandidateNames []string
+	for _, pcsReplicaIndex := range pcsReplicaIndices {
+		for _, pclq := range pclqsByPCSReplicaIndex[pcsReplicaIndex] {
 			deletionCandidateNames = append(deletionCandidateNames, pclq.Name)
 		}
 	}
 
 	deletePCLQTasks := r.createDeleteTasks(logger, pcs, deletionCandidateNames)
-	if err := r.triggerDeletionOfPodCliques(ctx, logger, client.ObjectKeyFromObject(pcs), deletePCLQTasks); err != nil {
-		return nil, err
-	}
-	return replicaIndicesAwaitingResourceCleanup, nil
+	return r.triggerDeletionOfPodCliques(
+		ctx, logger, client.ObjectKeyFromObject(pcs), deletePCLQTasks,
+	)
 }
 
 // createOrUpdatePCLQs creates or updates all expected PodCliques for the PodCliqueSet.
@@ -161,11 +217,7 @@ func (r _resource) createOrUpdatePCLQs(ctx context.Context, logger logr.Logger, 
 		}
 	}
 	if runResult := utils.RunConcurrentlyAndWait(ctx, logger, tasks); runResult.HasErrors() {
-		return groveerr.WrapError(runResult.GetAggregatedError(),
-			errSyncPodClique,
-			component.OperationSync,
-			fmt.Sprintf("Error Create of PodCliques for PodCliqueSet: %v, run summary: %s", client.ObjectKeyFromObject(pcs), runResult.GetSummary()),
-		)
+		return runResult.GetAggregatedError()
 	}
 	return nil
 }
@@ -176,11 +228,7 @@ func (r _resource) triggerDeletionOfPodCliques(ctx context.Context, logger logr.
 		return nil
 	}
 	if runResult := utils.RunConcurrentlyAndWait(ctx, logger, deletionTasks); runResult.HasErrors() {
-		return groveerr.WrapError(runResult.GetAggregatedError(),
-			errDeletePodClique,
-			component.OperationSync,
-			fmt.Sprintf("Error deleting PodCliques for PodCliqueSet: %v", pcsObjKey.Name),
-		)
+		return runResult.GetAggregatedError()
 	}
 	logger.Info("Deleted PodCliques of PodCliqueSet", "pcsObjectKey", pcsObjKey)
 	return nil
@@ -201,7 +249,11 @@ func (r _resource) createDeleteTasks(logger logr.Logger, pcs *grovecorev1beta1.P
 				if err := client.IgnoreNotFound(r.client.Delete(ctx, pclq)); err != nil {
 					logger.Error(err, "failed to delete excess PodClique", "objectKey", pclqObjectKey)
 					r.eventRecorder.Eventf(pcs, corev1.EventTypeWarning, constants.ReasonPodCliqueDeleteFailed, "Error deleting PodClique %v: %v", pclqObjectKey, err)
-					return err
+					return groveerr.WrapError(err,
+						errCodeDeletePodCliques,
+						component.OperationSync,
+						fmt.Sprintf("failed to delete PodClique %v for PodCliqueSet %v", pclqObjectKey, client.ObjectKeyFromObject(pcs)),
+					)
 				}
 				logger.Info("Deleted PodClique", "pclqObjectKey", pclqObjectKey)
 				r.eventRecorder.Eventf(pcs, corev1.EventTypeNormal, constants.ReasonPodCliqueDeleteSuccessful, "Deleted PodClique: %s", pclqName)
@@ -218,11 +270,7 @@ func (r _resource) Delete(ctx context.Context, logger logr.Logger, pcsObjectMeta
 	logger.Info("Triggering deletion of PodCliques")
 	existingPCLQNames, err := r.GetExistingResourceNames(ctx, logger, pcsObjectMeta)
 	if err != nil {
-		return groveerr.WrapError(err,
-			errListPodClique,
-			component.OperationDelete,
-			fmt.Sprintf("Unable to fetch existing PodClique names for PodCliqueSet: %v", k8sutils.GetObjectKeyFromObjectMeta(pcsObjectMeta)),
-		)
+		return err
 	}
 	deleteTasks := make([]utils.Task, 0, len(existingPCLQNames))
 	for _, pclqName := range existingPCLQNames {
@@ -231,7 +279,11 @@ func (r _resource) Delete(ctx context.Context, logger logr.Logger, pcsObjectMeta
 			Name: "DeletePodClique-" + pclqName,
 			Fn: func(ctx context.Context) error {
 				if err := client.IgnoreNotFound(r.client.Delete(ctx, emptyPodClique(pclqObjectKey))); err != nil {
-					return fmt.Errorf("failed to delete PodClique: %v for PodCliqueSet: %v with error: %w", pclqObjectKey, k8sutils.GetObjectKeyFromObjectMeta(pcsObjectMeta), err)
+					return groveerr.WrapError(err,
+						errCodeDeletePodCliques,
+						component.OperationDelete,
+						fmt.Sprintf("failed to delete PodClique %v for PodCliqueSet %v", pclqObjectKey, k8sutils.GetObjectKeyFromObjectMeta(pcsObjectMeta)),
+					)
 				}
 				return nil
 			},
@@ -240,11 +292,7 @@ func (r _resource) Delete(ctx context.Context, logger logr.Logger, pcsObjectMeta
 	}
 	if runResult := utils.RunConcurrentlyAndWait(ctx, logger, deleteTasks); runResult.HasErrors() {
 		logger.Error(runResult.GetAggregatedError(), "Error deleting PodCliques", "run summary", runResult.GetSummary())
-		return groveerr.WrapError(runResult.GetAggregatedError(),
-			errDeletePodClique,
-			component.OperationDelete,
-			fmt.Sprintf("Error deleting PodCliques for PodCliqueSet: %v", k8sutils.GetObjectKeyFromObjectMeta(pcsObjectMeta)),
-		)
+		return runResult.GetAggregatedError()
 	}
 
 	logger.Info("Deleted PodCliques")
@@ -263,7 +311,7 @@ func (r _resource) doCreateOrUpdate(ctx context.Context, logger logr.Logger, pcs
 	if err != nil {
 		r.eventRecorder.Eventf(pcs, corev1.EventTypeWarning, constants.ReasonPodCliqueCreateOrUpdateFailed, "PodClique %v creation or updation failed: %v", pclqObjectKey, err)
 		return groveerr.WrapError(err,
-			errCodeCreateOrUpdatePodClique,
+			errCodeCreateOrPatchPodClique,
 			component.OperationSync,
 			fmt.Sprintf("Error creating or updating PodClique: %v for PodCliqueSet: %v", pclqObjectKey, pcsObjKey),
 		)
@@ -281,7 +329,7 @@ func (r _resource) buildResource(logger logr.Logger, pcs *grovecorev1beta1.PodCl
 	cliqueName := apicommon.ExtractPodCliqueNameFromStandalonePCLQFQN(pclq.Name, apicommon.ResourceNameReplica{Name: pcs.Name, Replica: pcsReplica})
 	pclqTemplate := componentutils.FindPodCliqueTemplateSpecByName(pcs, cliqueName)
 	if pclqTemplate == nil {
-		return groveerr.New(errSyncPodClique, component.OperationSync,
+		return groveerr.New(errCodePodCliqueTemplateNotFound, component.OperationSync,
 			fmt.Sprintf("PodCliqueTemplateSpec %q not found in PodCliqueSet: %v for PodClique: %v", cliqueName, client.ObjectKeyFromObject(pcs), client.ObjectKeyFromObject(pclq)),
 		)
 	}
@@ -316,7 +364,7 @@ func (r _resource) buildResource(logger logr.Logger, pcs *grovecorev1beta1.PodCl
 func (r _resource) setPodCliqueObjectMeta(pcs *grovecorev1beta1.PodCliqueSet, pcsReplica int, pclqTemplate *grovecorev1beta1.PodCliqueTemplateSpec, preserveRevision bool, pclq *grovecorev1beta1.PodClique) error {
 	pclqObjectKey := client.ObjectKeyFromObject(pclq)
 	if err := controllerutil.SetControllerReference(pcs, pclq, r.scheme); err != nil {
-		return groveerr.WrapError(err, errSyncPodClique, component.OperationSync,
+		return groveerr.WrapError(err, errCodeSetControllerReference, component.OperationSync,
 			fmt.Sprintf("Error setting controller reference for PodClique: %v", pclqObjectKey),
 		)
 	}

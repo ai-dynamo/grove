@@ -49,10 +49,23 @@ type Reconciler struct {
 	pcsGenerationStatusExpectations pcsexpectations.GenerationHashes
 	scalingProgressExpectations     *pcsexpectations.ScalingProgress
 	currentlyUpdatingExpectations   *pcsexpectations.CurrentlyUpdating
+	// pcsgResourceObserver observes resources managed by the PCSG component registry.
+	pcsgResourceObserver component.PCSReplicaResourceObserver
+	// pclqResourceObserver observes resources managed by the PCLQ component registry.
+	pclqResourceObserver component.PCSReplicaResourceObserver
 }
 
 // NewReconciler creates a new reconciler for PodCliqueSet.
-func NewReconciler(mgr ctrl.Manager, controllerCfg configv1beta1.PodCliqueSetControllerConfiguration, topologyAwareSchedulingConfig configv1beta1.TopologyAwareSchedulingConfiguration, networkConfig configv1beta1.NetworkAcceleration, schedRegistry scheduler.Registry) *Reconciler {
+// The PCSG and PCLQ registry observers are required to confirm PCS replica cleanup.
+func NewReconciler(
+	mgr ctrl.Manager,
+	controllerCfg configv1beta1.PodCliqueSetControllerConfiguration,
+	topologyAwareSchedulingConfig configv1beta1.TopologyAwareSchedulingConfiguration,
+	networkConfig configv1beta1.NetworkAcceleration,
+	schedRegistry scheduler.Registry,
+	pcsgResourceObserver component.PCSReplicaResourceObserver,
+	pclqResourceObserver component.PCSReplicaResourceObserver,
+) *Reconciler {
 	eventRecorder := mgr.GetEventRecorderFor(controllerName)
 	client := mgr.GetClient()
 	scalingProgressExpectations := &pcsexpectations.ScalingProgress{}
@@ -65,6 +78,8 @@ func NewReconciler(mgr ctrl.Manager, controllerCfg configv1beta1.PodCliqueSetCon
 		reconcileStatusRecorder:       ctrlcommon.NewReconcileErrorRecorder(client),
 		scalingProgressExpectations:   scalingProgressExpectations,
 		currentlyUpdatingExpectations: currentlyUpdatingExpectations,
+		pcsgResourceObserver:          pcsgResourceObserver,
+		pclqResourceObserver:          pclqResourceObserver,
 	}
 	reconciler.operatorRegistry = pcscomponent.CreateOperatorRegistry(mgr, eventRecorder, topologyAwareSchedulingConfig, networkConfig, schedRegistry, scalingProgressExpectations, currentlyUpdatingExpectations, &reconciler.pcsGenerationStatusExpectations)
 	return reconciler

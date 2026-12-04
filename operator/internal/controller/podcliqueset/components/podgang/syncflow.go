@@ -19,7 +19,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
@@ -53,7 +52,6 @@ func (r _resource) prepareSyncFlow(ctx context.Context, logger logr.Logger, pcs 
 		pcs:                       pcs,
 		logger:                    logger,
 		expectedPCSReplicaIndices: state.ExpectedReplicaIndices,
-		scaleInPCSReplicaIndices:  state.ScaleInReplicaIndices,
 		existingPCLQPods:          make(map[string][]corev1.Pod),
 		unassignedPodsByPCLQ:      make(map[string][]corev1.Pod),
 	}
@@ -96,10 +94,6 @@ func (r _resource) prepareSyncFlow(ctx context.Context, logger logr.Logger, pcs 
 		)
 	}
 	ss.existingPodGangByName = componentutils.PodGangByName(ss.existingPodGangs)
-	ss.existingPodGangsByPCSReplicaIndex, err = podGangsByPCSReplicaIndex(ss.existingPodGangs)
-	if err != nil {
-		return nil, err
-	}
 
 	ss.existingPCLQPods, err = r.getExistingPodsByPCLQForPCS(ctx, pcsObjectKey)
 	if err != nil {
@@ -128,31 +122,6 @@ func (r _resource) getExistingPCLQsForPCS(ctx context.Context, pcs *grovecorev1b
 	// 2. By PCSG (scaling group member pclqs) - PCSG itself is owned by PCS
 	// Label matching ensures they belong to this PCS, no ownership filter needed.
 	return pclqList.Items, nil
-}
-
-// podGangsByPCSReplicaIndex groups epoch-scheme PodGangs by their PCS replica-index label.
-func podGangsByPCSReplicaIndex(podGangs []groveschedulerv1alpha1.PodGang) (map[int][]groveschedulerv1alpha1.PodGang, error) {
-	podGangsByPCSReplicaIndex := make(map[int][]groveschedulerv1alpha1.PodGang)
-	for _, podGang := range podGangs {
-		if !metav1.HasLabel(podGang.ObjectMeta, apicommon.LabelEpoch) {
-			continue
-		}
-		pcsReplicaIndexValue, exists := podGang.Labels[apicommon.LabelPodCliqueSetReplicaIndex]
-		if !exists {
-			return nil, groveerr.New(errCodeListPodGangs, component.OperationSync,
-				fmt.Sprintf("PodGang %s has no %s label", podGang.Name, apicommon.LabelPodCliqueSetReplicaIndex))
-		}
-		pcsReplicaIndex, err := strconv.Atoi(pcsReplicaIndexValue)
-		if err != nil {
-			return nil, groveerr.WrapError(err,
-				errCodeListPodGangs,
-				component.OperationSync,
-				fmt.Sprintf("PodGang %s has invalid %s label %q", podGang.Name, apicommon.LabelPodCliqueSetReplicaIndex, pcsReplicaIndexValue),
-			)
-		}
-		podGangsByPCSReplicaIndex[pcsReplicaIndex] = append(podGangsByPCSReplicaIndex[pcsReplicaIndex], podGang)
-	}
-	return podGangsByPCSReplicaIndex, nil
 }
 
 // resolveTopologyLevels returns the cluster topology levels used to translate topology constraints.
@@ -762,33 +731,20 @@ func (r _resource) createOrUpdatePodGang(ctx context.Context, ss *syncState, pgI
 // fallback because lazy mutation of syncState would race the moment the struct is shared
 // across goroutines.
 type syncState struct {
-	logger                            logr.Logger
-	pcs                               *grovecorev1beta1.PodCliqueSet
-	expectedPCSReplicaIndices         []int
-	scaleInPCSReplicaIndices          []int
-	existingPodGangsByPCSReplicaIndex map[int][]groveschedulerv1alpha1.PodGang
-	expectedPodGangs                  []*podGangInfo
-	existingPodGangs                  []groveschedulerv1alpha1.PodGang
-	existingPodGangByName             map[string]groveschedulerv1alpha1.PodGang
-	deletedPodGangNames               []string
-	existingPCLQPods                  map[string][]corev1.Pod
-	existingPCLQByName                map[string]grovecorev1beta1.PodClique
-	expectedPodGangByName             map[string]*podGangInfo
-	expectedPodGangNameSet            sets.Set[string]
-	unassignedPodsByPCLQ              map[string][]corev1.Pod
-	tasEnabled                        bool
-	topologyLevels                    []grovecorev1beta1.TopologyLevel
-}
-
-// getScaleInPCSReplicaIndicesAwaitingPodGangCleanup returns scale-in PCS replica indices for which at least one PodGang still exists.
-func (ss *syncState) getScaleInPCSReplicaIndicesAwaitingPodGangCleanup() []int {
-	var pcsReplicaIndicesAwaitingPodGangCleanup []int
-	for _, pcsReplicaIndex := range ss.scaleInPCSReplicaIndices {
-		if len(ss.existingPodGangsByPCSReplicaIndex[pcsReplicaIndex]) > 0 {
-			pcsReplicaIndicesAwaitingPodGangCleanup = append(pcsReplicaIndicesAwaitingPodGangCleanup, pcsReplicaIndex)
-		}
-	}
-	return pcsReplicaIndicesAwaitingPodGangCleanup
+	logger                    logr.Logger
+	pcs                       *grovecorev1beta1.PodCliqueSet
+	expectedPCSReplicaIndices []int
+	expectedPodGangs          []*podGangInfo
+	existingPodGangs          []groveschedulerv1alpha1.PodGang
+	existingPodGangByName     map[string]groveschedulerv1alpha1.PodGang
+	deletedPodGangNames       []string
+	existingPCLQPods          map[string][]corev1.Pod
+	existingPCLQByName        map[string]grovecorev1beta1.PodClique
+	expectedPodGangByName     map[string]*podGangInfo
+	expectedPodGangNameSet    sets.Set[string]
+	unassignedPodsByPCLQ      map[string][]corev1.Pod
+	tasEnabled                bool
+	topologyLevels            []grovecorev1beta1.TopologyLevel
 }
 
 func (ss *syncState) isExistingPodGang(podGangName string) bool {

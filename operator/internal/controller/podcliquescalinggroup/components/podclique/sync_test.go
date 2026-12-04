@@ -15,16 +15,24 @@
 package podclique
 
 import (
+	"strconv"
 	"testing"
 
+	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	"github.com/ai-dynamo/grove/operator/api/common/constants"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	groveclientscheme "github.com/ai-dynamo/grove/operator/internal/client"
 	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
+	"github.com/ai-dynamo/grove/operator/internal/resourceclaim"
 	testutils "github.com/ai-dynamo/grove/operator/test/utils"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	resourcev1 "k8s.io/api/resource/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 func TestPrepareSyncContextWaitsForPCSGenerationInitialization(t *testing.T) {
@@ -52,4 +60,200 @@ func TestGetExistingPCLQsExcludesPreviousOwnerUID(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, pclqs, 1)
 	assert.Equal(t, currentMember.Name, pclqs[0].Name)
+}
+
+func TestEnsurePCSGResourceClaimsLabelsNewClaimsWithPCSReplicaIndex(t *testing.T) {
+	t.Parallel()
+
+	ss := pcsgResourceClaimSyncSnapshot()
+	cl := testutils.NewTestClientBuilder().Build()
+	r := _resource{client: cl, scheme: cl.Scheme()}
+
+	require.NoError(t, r.ensurePCSGResourceClaims(t.Context(), ss))
+
+	expectedClaims := map[string]string{
+		resourceclaim.AllReplicasRCName(ss.pcsg.Name, "shared-gpu"):    "",
+		resourceclaim.PerReplicaRCName(ss.pcsg.Name, 0, "replica-gpu"): "0",
+		resourceclaim.PerReplicaRCName(ss.pcsg.Name, 1, "replica-gpu"): "1",
+	}
+	claims := &resourcev1.ResourceClaimList{}
+	require.NoError(t, cl.List(t.Context(), claims, client.InNamespace(ss.pcsg.Namespace)))
+	require.Len(t, claims.Items, len(expectedClaims))
+
+	for _, claim := range claims.Items {
+		expectedPCSGReplicaIndex, exists := expectedClaims[claim.Name]
+		require.True(t, exists, "unexpected ResourceClaim %q", claim.Name)
+		assert.Equal(t, "2", claim.Labels[apicommon.LabelPodCliqueSetReplicaIndex])
+		assert.Equal(t, ss.pcsg.Name, claim.Labels[apicommon.LabelPodCliqueScalingGroup])
+		assert.True(t, metav1.IsControlledBy(&claim, ss.pcsg))
+
+		if expectedPCSGReplicaIndex == "" {
+			assert.NotContains(t, claim.Labels, apicommon.LabelPodCliqueScalingGroupReplicaIndex)
+			continue
+		}
+		assert.Equal(t, expectedPCSGReplicaIndex, claim.Labels[apicommon.LabelPodCliqueScalingGroupReplicaIndex])
+	}
+}
+
+func TestEnsurePCSGResourceClaimsBackfillsPCSReplicaIndex(t *testing.T) {
+	t.Parallel()
+
+	ss := pcsgResourceClaimSyncSnapshot()
+	existingClaims := []*resourcev1.ResourceClaim{
+		legacyPCSGResourceClaim(ss, resourceclaim.AllReplicasRCName(ss.pcsg.Name, "shared-gpu"), nil),
+		legacyPCSGResourceClaim(ss, resourceclaim.PerReplicaRCName(ss.pcsg.Name, 0, "replica-gpu"), new(0)),
+		legacyPCSGResourceClaim(ss, resourceclaim.PerReplicaRCName(ss.pcsg.Name, 1, "replica-gpu"), new(1)),
+	}
+	clientBuilder := testutils.NewTestClientBuilder()
+	for _, claim := range existingClaims {
+		require.NotContains(t, claim.Labels, apicommon.LabelPodCliqueSetReplicaIndex)
+		clientBuilder.WithObjects(claim)
+	}
+	cl := clientBuilder.Build()
+	r := _resource{client: cl, scheme: cl.Scheme()}
+
+	require.NoError(t, r.ensurePCSGResourceClaims(t.Context(), ss))
+
+	for _, originalClaim := range existingClaims {
+		updatedClaim := &resourcev1.ResourceClaim{}
+		require.NoError(t, cl.Get(
+			t.Context(), client.ObjectKeyFromObject(originalClaim), updatedClaim,
+		))
+
+		assert.Equal(t, "2", updatedClaim.Labels[apicommon.LabelPodCliqueSetReplicaIndex])
+		for label, value := range originalClaim.Labels {
+			assert.Equal(t, value, updatedClaim.Labels[label], "label %q must be preserved", label)
+		}
+		assert.Equal(t, originalClaim.UID, updatedClaim.UID)
+		assert.Equal(t, originalClaim.Spec, updatedClaim.Spec)
+		assert.Equal(t, originalClaim.OwnerReferences, updatedClaim.OwnerReferences)
+		assert.Nil(t, updatedClaim.DeletionTimestamp)
+	}
+}
+
+func TestEnsurePCSGResourceClaimsDeletesUnlabeledStaleClaims(t *testing.T) {
+	t.Parallel()
+
+	ss := pcsgResourceClaimSyncSnapshot()
+	staleClaim := legacyPCSGResourceClaim(
+		ss,
+		resourceclaim.PerReplicaRCName(ss.pcsg.Name, 3, "replica-gpu"),
+		new(3),
+	)
+	require.NotContains(t, staleClaim.Labels, apicommon.LabelPodCliqueSetReplicaIndex)
+
+	cl := testutils.NewTestClientBuilder().WithObjects(staleClaim).Build()
+	r := _resource{client: cl, scheme: cl.Scheme()}
+
+	require.NoError(t, r.ensurePCSGResourceClaims(t.Context(), ss))
+
+	err := cl.Get(t.Context(), client.ObjectKeyFromObject(staleClaim), &resourcev1.ResourceClaim{})
+	require.True(t, apierrors.IsNotFound(err), "expected stale ResourceClaim to be absent, got %v", err)
+
+	for _, name := range []string{
+		resourceclaim.AllReplicasRCName(ss.pcsg.Name, "shared-gpu"),
+		resourceclaim.PerReplicaRCName(ss.pcsg.Name, 0, "replica-gpu"),
+		resourceclaim.PerReplicaRCName(ss.pcsg.Name, 1, "replica-gpu"),
+	} {
+		claim := &resourcev1.ResourceClaim{}
+		require.NoError(t, cl.Get(
+			t.Context(), client.ObjectKey{Name: name, Namespace: ss.pcsg.Namespace}, claim,
+		))
+		assert.Equal(t, "2", claim.Labels[apicommon.LabelPodCliqueSetReplicaIndex])
+		assert.Nil(t, claim.DeletionTimestamp)
+	}
+}
+
+func pcsgResourceClaimSyncSnapshot() *syncSnapshot {
+	const pcsReplicaIndex = 2
+
+	templateSpec := resourcev1.ResourceClaimTemplateSpec{
+		Spec: resourcev1.ResourceClaimSpec{
+			Devices: resourcev1.DeviceClaim{
+				Requests: []resourcev1.DeviceRequest{
+					{
+						Name: "gpu",
+						Exactly: &resourcev1.ExactDeviceRequest{
+							DeviceClassName: "test-gpu",
+							AllocationMode:  resourcev1.DeviceAllocationModeExactCount,
+							Count:           1,
+						},
+					},
+				},
+			},
+		},
+	}
+	pcsgConfig := grovecorev1beta1.PodCliqueScalingGroupConfig{
+		Name:         "workers",
+		CliqueNames:  []string{"worker"},
+		Replicas:     new(int32(2)),
+		MinAvailable: new(int32(1)),
+		ResourceSharing: []grovecorev1beta1.PCSGResourceSharingSpec{
+			{ResourceSharingSpec: grovecorev1beta1.ResourceSharingSpec{
+				Name: "shared-gpu", Scope: grovecorev1beta1.ResourceSharingScopeAllReplicas,
+			}},
+			{ResourceSharingSpec: grovecorev1beta1.ResourceSharingSpec{
+				Name: "replica-gpu", Scope: grovecorev1beta1.ResourceSharingScopePerReplica,
+			}},
+		},
+	}
+	pcs := testutils.NewPodCliqueSetBuilder("pcs", "default", "pcs-uid").
+		WithReplicas(3).
+		WithPodCliqueParameters("worker", 1, nil).
+		WithPodCliqueScalingGroupConfig(pcsgConfig).
+		WithResourceClaimTemplates(
+			grovecorev1beta1.ResourceClaimTemplateConfig{Name: "shared-gpu", TemplateSpec: templateSpec},
+			grovecorev1beta1.ResourceClaimTemplateConfig{Name: "replica-gpu", TemplateSpec: templateSpec},
+		).
+		Build()
+	pcsgName := apicommon.GeneratePodCliqueScalingGroupName(
+		apicommon.ResourceNameReplica{Name: pcs.Name, Replica: pcsReplicaIndex},
+		pcsgConfig.Name,
+	)
+	pcsg := testutils.NewPodCliqueScalingGroupBuilder(pcsgName, pcs.Namespace, pcs.Name, pcsReplicaIndex).
+		WithReplicas(2).
+		WithCliqueNames(pcsgConfig.CliqueNames).
+		WithOptions(func(group *grovecorev1beta1.PodCliqueScalingGroup) {
+			group.UID = "pcsg-uid"
+			group.OwnerReferences = []metav1.OwnerReference{
+				*metav1.NewControllerRef(pcs, grovecorev1beta1.SchemeGroupVersion.WithKind(constants.KindPodCliqueSet)),
+			}
+		}).
+		Build()
+
+	return &syncSnapshot{
+		pcs:             pcs,
+		pcsg:            pcsg,
+		pcsgConfig:      &pcs.Spec.Template.PodCliqueScalingGroupConfigs[0],
+		pcsReplicaIndex: pcsReplicaIndex,
+	}
+}
+
+func legacyPCSGResourceClaim(
+	ss *syncSnapshot,
+	name string,
+	pcsgReplicaIndex *int,
+) *resourcev1.ResourceClaim {
+	claimLabels := resourceclaim.ResourceClaimLabels(ss.pcs.Name)
+	claimLabels[apicommon.LabelPodCliqueScalingGroup] = ss.pcsg.Name
+	claimLabels["test.grove.io/preserve"] = "true"
+	if pcsgReplicaIndex != nil {
+		claimLabels[apicommon.LabelPodCliqueScalingGroupReplicaIndex] = strconv.Itoa(*pcsgReplicaIndex)
+	}
+
+	claimSpec := ss.pcs.Spec.Template.ResourceClaimTemplates[0].TemplateSpec.Spec.DeepCopy()
+	claimSpec.Devices.Requests[0].Name = "legacy-gpu"
+
+	return &resourcev1.ResourceClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: ss.pcsg.Namespace,
+			UID:       types.UID(name + "-uid"),
+			Labels:    claimLabels,
+			OwnerReferences: []metav1.OwnerReference{
+				*metav1.NewControllerRef(ss.pcsg, grovecorev1beta1.SchemeGroupVersion.WithKind(constants.KindPodCliqueScalingGroup)),
+			},
+		},
+		Spec: *claimSpec,
+	}
 }

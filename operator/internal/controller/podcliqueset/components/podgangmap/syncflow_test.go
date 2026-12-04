@@ -32,7 +32,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-func TestRunSyncFlowReplanContinuesIndependentReplicaWork(t *testing.T) {
+func TestSyncReplanContinuesIndependentReplicaWork(t *testing.T) {
 	t.Parallel()
 	pcs := testutils.NewPodCliqueSetBuilder("pcs", "default", "uid").
 		WithPodCliqueSetGenerationHash(new("v2")).
@@ -49,14 +49,12 @@ func TestRunSyncFlowReplanContinuesIndependentReplicaWork(t *testing.T) {
 	orphan := testutils.NewPodGangMapBuilder(pcs.Name, pcs.Namespace, pcs.UID, 2).Build()
 	cl := testutils.NewTestClientBuilder().WithObjects(pcs, pgm, orphan).Build()
 	r := _resource{client: cl, scheme: cl.Scheme(), clk: clocktesting.NewFakeClock(time.Unix(1000, 0).UTC())}
-	snapshot := &syncSnapshot{
-		logger: logr.Discard(), pcs: pcs, expectedPCSReplicaIndices: []int{0, 1}, scaleInPCSReplicaIndices: []int{2},
-		existingPGMsByPCSReplicaIndex: map[int]*grovecorev1beta1.PodGangMap{0: pgm, 2: orphan},
-		mvuTemplate:                   &mvuTemplate{pcsgs: map[string]int32{"decode": 2}},
-	}
 	before := pgm.DeepCopy()
 
-	result, err := r.runSyncFlow(t.Context(), snapshot)
+	result, err := r.Sync(t.Context(), logr.Discard(), pcs, &pcssync.State{
+		ExpectedReplicaIndices: []int{0, 1},
+		ScaleInReplicaIndices:  []int{2},
+	})
 
 	require.NoError(t, err)
 	assert.Equal(t, pcssync.Result{RequeueAfter: new(constants.ComponentSyncRetryInterval), StopAndRequeue: true}, result)

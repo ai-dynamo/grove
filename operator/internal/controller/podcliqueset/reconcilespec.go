@@ -27,6 +27,7 @@ import (
 	"github.com/ai-dynamo/grove/operator/internal/controller/common/component"
 	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/sync"
 	ctrlutils "github.com/ai-dynamo/grove/operator/internal/controller/utils"
+	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
 	"github.com/ai-dynamo/grove/operator/internal/utils"
 
 	"github.com/go-logr/logr"
@@ -36,6 +37,11 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+)
+
+const (
+	errCodePCSReplicaResourceObserverMissing grovecorev1beta1.ErrorCode = "ERR_PCS_REPLICA_RESOURCE_OBSERVER_MISSING"
+	errCodeObservePCSReplicaResources        grovecorev1beta1.ErrorCode = "ERR_OBSERVE_PCS_REPLICA_RESOURCES"
 )
 
 // reconcileSpec performs the main reconciliation logic for PodCliqueSet spec changes
@@ -70,22 +76,20 @@ func (r *Reconciler) ensureFinalizer(ctx context.Context, logger logr.Logger, pc
 	return ctrlcommon.ContinueReconcile()
 }
 
-// syncPodCliqueSetResources synchronizes all managed child resources. Components are
-// sync'd in dependency-ordered groups; within each group sync runs concurrently.
+// syncPodCliqueSetResources synchronizes managed resources in dependency-ordered
+// groups, with concurrent execution within each group. Post-sync observation
+// confirms cleanup before a soft component requeue is honored.
 func (r *Reconciler) syncPodCliqueSetResources(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, state *pcssync.State) ctrlcommon.ReconcileStepResult {
-	syncResults := make(map[component.Kind]pcssync.Result)
 	var requeueAfter *time.Duration
 	for groupIdx, group := range getKindSyncGroups() {
 		componentSyncResults, err := r.syncKindGroup(ctx, logger, pcs, state, group, groupIdx)
 		if err != nil {
 			return ctrlcommon.ReconcileWithErrors("error syncing managed resources", err)
 		}
-		for _, componentResult := range componentSyncResults {
-			syncResult := componentResult.result
+		for _, syncResult := range componentSyncResults {
 			if syncResult.StopAndRequeue {
 				return ctrlcommon.ReconcileAfter(*syncResult.RequeueAfter, "waiting for PCS component synchronization")
 			}
-			syncResults[componentResult.kind] = syncResult
 			if delay := syncResult.RequeueAfter; delay != nil {
 				if requeueAfter == nil || *delay < *requeueAfter {
 					requeueAfter = delay
@@ -94,12 +98,13 @@ func (r *Reconciler) syncPodCliqueSetResources(ctx context.Context, logger logr.
 		}
 	}
 
-	// Post-sync cleanup runs before honoring a soft component requeue, because an in-progress PCS replica
-	// recreation depends on it to confirm source cleanup and retire drained replacements.
-	// Reaching here means no group hard-stopped, so every registered replica-scoped participant was dispatched
-	// and its result (if any) is recorded. The PodCliqueSetReplica orchestrator is not a replica-scoped
-	// participant, so its in-progress requeue does not gate this cleanup.
-	cleanedUpReplicaIndices := r.cleanedUpScaleInReplicaIndices(syncResults)
+	// Use one confirmed set for scaling and replacement cleanup. A soft retry
+	// must not prevent independently drained PCS replica indices from progressing.
+	cleanedUpReplicaIndices, err := r.getCleanedUpPCSReplicaIndices(ctx, pcs, state.ScaleInReplicaIndices)
+	if err != nil {
+		return ctrlcommon.ReconcileWithErrors("error observing PCS replica cleanup", err)
+	}
+
 	originalPCS := pcs.DeepCopy()
 	completedScaleInReplicaIndices := removeCompletedScaleInPCSReplicaIndices(logger, pcs, cleanedUpReplicaIndices)
 	recordReplacementCleanupWork(logger, pcs, cleanedUpReplicaIndices)
@@ -111,45 +116,82 @@ func (r *Reconciler) syncPodCliqueSetResources(ctx context.Context, logger logr.
 	if cleanupStatusChanged {
 		return ctrlcommon.ReconcileAfter(constants.InformerCacheSyncRetryInterval, fmt.Sprintf("waiting for updated cleanup progress to become visible in the informer cache for PodCliqueSet: %v", client.ObjectKeyFromObject(pcs)))
 	}
+	// Parent resources may disappear before their descendants. Retry observation
+	// even when no remaining parent can trigger a PCS reconciliation.
+	// Resource synchronization has already run, including creation at other indices.
+	cleanupPending := cleanedUpReplicaIndices.Len() < len(state.ScaleInReplicaIndices)
+	if cleanupPending {
+		cleanupRetryAfter := constants.ComponentSyncRetryInterval
+		if requeueAfter != nil {
+			cleanupRetryAfter = min(cleanupRetryAfter, *requeueAfter)
+		}
+		return ctrlcommon.ReconcileAfter(
+			cleanupRetryAfter,
+			"waiting for PCS replica resource cleanup",
+		)
+	}
 	if requeueAfter != nil {
 		return ctrlcommon.ReconcileAfter(*requeueAfter, "waiting for PCS component synchronization")
 	}
 	return ctrlcommon.ContinueReconcile()
 }
 
-// cleanedUpScaleInReplicaIndices returns the scale-in replica indices that every applicable replica-scoped
-// participant confirmed cleaned up this reconcile. It returns an empty set when any registered replica-scoped
-// participant produced no Result this reconcile, for example because it failed or was not dispatched, because
-// coverage is then incomplete and no index may be released. A participant that reported NotApplicable manages no
-// resources for this PodCliqueSet and is excluded from coverage, so it neither confirms nor blocks a release.
-func (r *Reconciler) cleanedUpScaleInReplicaIndices(syncResults map[component.Kind]pcssync.Result) sets.Set[int32] {
-	participants := r.operatorRegistry.ReplicaScopedKinds()
-	// Coverage gate. Every registered replica-scoped participant must have produced a Result this reconcile.
-	for kind := range participants {
-		if _, reported := syncResults[kind]; !reported {
-			return sets.New[int32]()
-		}
+// getCleanedUpPCSReplicaIndices returns requested PCS replica indices with no
+// remaining resources across the PCS, PCSG, and PCLQ component observers.
+// Ordinary scale-in and recreation cleanup use the same observation contract.
+// Missing observers and observation errors return no confirmed indices.
+// Neither the PCS nor the supplied indices are modified.
+func (r *Reconciler) getCleanedUpPCSReplicaIndices(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, pcsReplicaIndices []int) (sets.Set[int32], error) {
+	confirmedPCSReplicaIndices := sets.New[int32]()
+	if len(pcsReplicaIndices) == 0 {
+		return confirmedPCSReplicaIndices, nil
 	}
 
-	applicableParticipantCount := 0
-	doneCountByReplicaIndex := make(map[int32]int)
-	for kind, result := range syncResults {
-		if !participants.Has(kind) || result.NotApplicable {
-			continue
+	pcsReplicaResourceObservers := r.getPCSReplicaResourceObservers()
+	remainingPCSReplicaIndices := sets.New[int]()
+	for _, pcsReplicaResourceObserver := range pcsReplicaResourceObservers {
+		if pcsReplicaResourceObserver == nil {
+			return nil, groveerr.New(
+				errCodePCSReplicaResourceObserverMissing,
+				component.OperationObservePCSReplicaResources,
+				fmt.Sprintf(
+					"required PCS replica resource observer is missing for PodCliqueSet %v", client.ObjectKeyFromObject(pcs),
+				),
+			)
 		}
-		applicableParticipantCount++
-		for _, replicaIndex := range result.CleanedUpReplicaIndices {
-			doneCountByReplicaIndex[int32(replicaIndex)]++
+
+		pcsReplicaIndicesWithRemainingResources, err := pcsReplicaResourceObserver.ReplicaIndicesWithRemainingResources(ctx, pcs.ObjectMeta, pcsReplicaIndices)
+		if err != nil {
+			return nil, groveerr.WrapError(
+				err,
+				errCodeObservePCSReplicaResources,
+				component.OperationObservePCSReplicaResources,
+				fmt.Sprintf(
+					"failed to observe PCS replica resources for PodCliqueSet %v", client.ObjectKeyFromObject(pcs),
+				),
+			)
 		}
+		remainingPCSReplicaIndices.Insert(pcsReplicaIndicesWithRemainingResources...)
 	}
 
-	cleanedUp := sets.New[int32]()
-	for replicaIndex, doneCount := range doneCountByReplicaIndex {
-		if doneCount == applicableParticipantCount {
-			cleanedUp.Insert(replicaIndex)
+	for _, pcsReplicaIndex := range pcsReplicaIndices {
+		if !remainingPCSReplicaIndices.Has(pcsReplicaIndex) {
+			confirmedPCSReplicaIndices.Insert(int32(pcsReplicaIndex))
 		}
 	}
-	return cleanedUp
+	return confirmedPCSReplicaIndices, nil
+}
+
+// getPCSReplicaResourceObservers returns the required PCS replica resource
+// observers in parent-to-descendant order. Every observer receives the same
+// cleanup candidates. Missing dependencies remain in the slice so the caller
+// fails closed instead of silently omitting an observation scope.
+func (r *Reconciler) getPCSReplicaResourceObservers() []component.PCSReplicaResourceObserver {
+	return []component.PCSReplicaResourceObserver{
+		r.operatorRegistry,
+		r.pcsgResourceObserver,
+		r.pclqResourceObserver,
+	}
 }
 
 // removeCompletedScaleInPCSReplicaIndices removes replica indices whose resources have been cleaned up from the
@@ -178,7 +220,7 @@ func removeCompletedScaleInPCSReplicaIndices(logger logr.Logger, pcs *grovecorev
 	return completed
 }
 
-// recordReplacementCleanupWork advances in-memory replacement cleanup from participant-confirmed indices.
+// recordReplacementCleanupWork advances in-memory replacement cleanup from observation-confirmed indices.
 // It clears confirmed retired sources, records source cleanup, and removes canceled entries only
 // after all their cleanup obligations are satisfied. It never stamps UpdateEndedAt or persists status.
 // The caller persists all post-sync cleanup mutations together.
@@ -216,7 +258,7 @@ func recordReplacementCleanupWork(
 	}
 }
 
-// recordPCSReplicaReplacementCleanup updates one unfinished replacement from participant-confirmed cleanup.
+// recordPCSReplicaReplacementCleanup updates one unfinished replacement from observation-confirmed cleanup.
 // It returns whether the canceled entry can be removed. The caller excludes completed entries and entries
 // without replacement progress. Recording a new source-cleanup confirmation is logged immediately.
 func recordPCSReplicaReplacementCleanup(
@@ -241,7 +283,7 @@ func recordPCSReplicaReplacementCleanup(
 		return canceledCleanupComplete
 	}
 
-	// Record source cleanup only after participant confirmation, and preserve an existing timestamp.
+	// Record source cleanup only after absence observation, and preserve an existing timestamp.
 	// Repeated confirmation while the target is still converging must not cause another status write.
 	if replacement.SourceCleanupCompletedAt != nil ||
 		!cleanedUpReplicaIndices.Has(sourcePCSReplicaIndex) {
@@ -300,19 +342,18 @@ func (r *Reconciler) commitPCSCleanupStatus(
 	return true, nil
 }
 
-// componentSyncResult associates a component kind with the result returned
-// by its Sync operation.
-type componentSyncResult struct {
-	kind   component.Kind
-	result pcssync.Result
-}
-
-// syncKindGroup executes registered components concurrently and waits for every task.
-// Results follow the supplied group order, independent of task completion order.
-// Any failure discards the group's results and is returned to the caller.
-func (r *Reconciler) syncKindGroup(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, state *pcssync.State, group []component.Kind, groupIndex int) ([]componentSyncResult, error) {
+// syncKindGroup executes registered components concurrently and waits for every
+// task. Results follow group order. Any failure discards the group's results.
+func (r *Reconciler) syncKindGroup(
+	ctx context.Context,
+	logger logr.Logger,
+	pcs *grovecorev1beta1.PodCliqueSet,
+	state *pcssync.State,
+	group []component.Kind,
+	groupIndex int,
+) ([]pcssync.Result, error) {
 	tasks := make([]utils.Task, 0, len(group))
-	componentSyncResults := make([]componentSyncResult, 0, len(group))
+	componentSyncResults := make([]pcssync.Result, 0, len(group))
 	for _, kind := range group {
 		operator, err := r.operatorRegistry.GetOperator(kind)
 		if err != nil {
@@ -320,34 +361,50 @@ func (r *Reconciler) syncKindGroup(ctx context.Context, logger logr.Logger, pcs 
 			continue
 		}
 		resultIndex := len(componentSyncResults)
-		componentSyncResults = append(componentSyncResults, componentSyncResult{kind: kind})
+		componentSyncResults = append(componentSyncResults, pcssync.Result{})
 		tasks = append(tasks, utils.Task{
 			Name: fmt.Sprintf("SyncKind-%s", kind),
 			Fn: func(ctx context.Context) error {
-				logger.V(1).Info("Syncing PodCliqueSet resource", "kind", kind, "group", groupIndex)
-				result, err := operator.Sync(ctx, logger, pcs, state)
-				if err != nil {
-					return err
-				}
-				if result.StopAndRequeue && result.RequeueAfter == nil {
-					return fmt.Errorf("component %s requested StopAndRequeue without RequeueAfter", kind)
-				}
-				if result.RequeueAfter != nil && *result.RequeueAfter <= 0 {
-					return fmt.Errorf("component %s requested a non-positive RequeueAfter", kind)
-				}
-				// Each task owns one slot, and the result slice is not resized during execution.
-				componentSyncResults[resultIndex].result = result
-				return nil
+				var err error
+				componentSyncResults[resultIndex], err = syncPCSComponent(ctx, logger, pcs, state, kind, groupIndex, operator)
+				return err
 			},
 		})
 	}
 	if len(tasks) == 0 {
 		return nil, nil
 	}
+
+	// Each task owns one slot. The result slice is not resized during execution.
 	if runResult := utils.RunConcurrentlyAndWait(ctx, logger, tasks); runResult.HasErrors() {
 		return nil, runResult.GetAggregatedError()
 	}
 	return componentSyncResults, nil
+}
+
+// syncPCSComponent synchronizes one component and validates its retry controls.
+// A failed synchronization or invalid control result returns no usable result.
+func syncPCSComponent(
+	ctx context.Context,
+	logger logr.Logger,
+	pcs *grovecorev1beta1.PodCliqueSet,
+	state *pcssync.State,
+	kind component.Kind,
+	groupIndex int,
+	operator component.Operator[grovecorev1beta1.PodCliqueSet, pcssync.State, pcssync.Result],
+) (pcssync.Result, error) {
+	logger.V(1).Info("Syncing PodCliqueSet resource", "kind", kind, "group", groupIndex)
+	result, err := operator.Sync(ctx, logger, pcs, state)
+	if err != nil {
+		return pcssync.Result{}, err
+	}
+	if result.StopAndRequeue && result.RequeueAfter == nil {
+		return pcssync.Result{}, fmt.Errorf("component %s requested StopAndRequeue without RequeueAfter", kind)
+	}
+	if result.RequeueAfter != nil && *result.RequeueAfter <= 0 {
+		return pcssync.Result{}, fmt.Errorf("component %s requested a non-positive RequeueAfter", kind)
+	}
+	return result, nil
 }
 
 // updateObservedGeneration updates the status to reflect the current observed generation.

@@ -17,7 +17,6 @@ package service
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strconv"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
@@ -40,8 +39,14 @@ import (
 )
 
 const (
-	errSyncPodCliqueSetService   grovecorev1beta1.ErrorCode = "ERR_SYNC_PODCLIQUESET_SERVICE"
-	errDeletePodCliqueSetService grovecorev1beta1.ErrorCode = "ERR_DELETE_PODCLIQUESET_SERVICE"
+	errSyncPodCliqueSetService    grovecorev1beta1.ErrorCode = "ERR_SYNC_PODCLIQUESET_SERVICE"
+	errDeletePodCliqueSetService  grovecorev1beta1.ErrorCode = "ERR_DELETE_PODCLIQUESET_SERVICE"
+	errObservePodCliqueSetService grovecorev1beta1.ErrorCode = "ERR_OBSERVE_PODCLIQUESET_SERVICE"
+)
+
+var (
+	_ component.Operator[grovecorev1beta1.PodCliqueSet, pcssync.State, pcssync.Result] = (*_resource)(nil)
+	_ component.PCSReplicaResourceObserver                                             = (*_resource)(nil)
 )
 
 type _resource struct {
@@ -75,14 +80,54 @@ func (r _resource) GetExistingResourceNames(ctx context.Context, logger logr.Log
 	return k8sutils.FilterMapOwnedResourceNames(pcsObjMeta, serviceList.Items), nil
 }
 
+// ReplicaIndicesWithRemainingResources returns the requested PCS replica indices
+// that still have headless Services controlled by the PCS. Terminating Services
+// count as remaining.
+func (r _resource) ReplicaIndicesWithRemainingResources(
+	ctx context.Context,
+	pcsObjectMeta metav1.ObjectMeta,
+	pcsReplicaIndices []int,
+) ([]int, error) {
+	if len(pcsReplicaIndices) == 0 {
+		return nil, nil
+	}
+
+	servicesByPCSReplicaIndex, err := componentutils.GetHeadlessServicesByPCSReplicaIndex(ctx, r.client, pcsObjectMeta)
+	if err != nil {
+		return nil, groveerr.WrapError(
+			err,
+			errObservePodCliqueSetService,
+			component.OperationObservePCSReplicaResources,
+			fmt.Sprintf("failed to observe headless Services for PodCliqueSet %s/%s", pcsObjectMeta.Namespace, pcsObjectMeta.Name),
+		)
+	}
+
+	pcsReplicaIndicesWithRemainingResources := sets.New[int]()
+	for _, pcsReplicaIndex := range pcsReplicaIndices {
+		if len(servicesByPCSReplicaIndex[pcsReplicaIndex]) > 0 {
+			pcsReplicaIndicesWithRemainingResources.Insert(pcsReplicaIndex)
+		}
+	}
+	return sets.List(pcsReplicaIndicesWithRemainingResources), nil
+}
+
 // Sync synchronizes all resources that the Service Operator manages.
-func (r _resource) Sync(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, state *pcssync.State) (pcssync.Result, error) {
-	existingServicesByPCSReplicaIndex, err := componentutils.GetHeadlessServicesByPCSReplicaIndex(ctx, r.client, pcs.ObjectMeta)
+func (r _resource) Sync(
+	ctx context.Context,
+	logger logr.Logger,
+	pcs *grovecorev1beta1.PodCliqueSet,
+	state *pcssync.State,
+) (pcssync.Result, error) {
+	existingServicesByPCSReplicaIndex, err := componentutils.GetHeadlessServicesByPCSReplicaIndex(
+		ctx, r.client, pcs.ObjectMeta,
+	)
 	if err != nil {
 		return pcssync.Result{}, err
 	}
 
-	pcsReplicaIndicesAwaitingResourceCleanup, err := r.triggerDeletionOfExcessServices(ctx, logger, pcs, existingServicesByPCSReplicaIndex, state)
+	err = r.triggerDeletionOfExcessServices(
+		ctx, logger, pcs, existingServicesByPCSReplicaIndex, state.ExpectedReplicaIndices,
+	)
 	if err != nil {
 		return pcssync.Result{}, err
 	}
@@ -90,24 +135,21 @@ func (r _resource) Sync(ctx context.Context, logger logr.Logger, pcs *grovecorev
 		return pcssync.Result{}, err
 	}
 
-	return pcssync.Result{
-		CleanedUpReplicaIndices: componentutils.ComputeCleanedUpReplicaIndices(state.ScaleInReplicaIndices, pcsReplicaIndicesAwaitingResourceCleanup),
-	}, nil
+	return pcssync.Result{}, nil
 }
 
-// triggerDeletionOfExcessServices deletes Services outside the expected replica set and returns scale-in indices that still have Services.
-func (r _resource) triggerDeletionOfExcessServices(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, servicesByPCSReplicaIndex map[int][]corev1.Service, state *pcssync.State) ([]int, error) {
-	expectedPCSReplicaIndices := sets.New(state.ExpectedReplicaIndices...)
-	scaleInPCSReplicaIndices := sets.New(state.ScaleInReplicaIndices...)
-	var (
-		deleteTasks                              []utils.Task
-		pcsReplicaIndicesAwaitingResourceCleanup []int
-	)
+// triggerDeletionOfExcessServices deletes Services outside the expected PCS replica set.
+func (r _resource) triggerDeletionOfExcessServices(
+	ctx context.Context,
+	logger logr.Logger,
+	pcs *grovecorev1beta1.PodCliqueSet,
+	servicesByPCSReplicaIndex map[int][]corev1.Service,
+	expectedPCSReplicaIndices []int,
+) error {
+	expectedPCSReplicaIndexSet := sets.New(expectedPCSReplicaIndices...)
+	var deleteTasks []utils.Task
 	for pcsReplicaIndex, services := range servicesByPCSReplicaIndex {
-		if scaleInPCSReplicaIndices.Has(pcsReplicaIndex) && len(services) > 0 {
-			pcsReplicaIndicesAwaitingResourceCleanup = append(pcsReplicaIndicesAwaitingResourceCleanup, pcsReplicaIndex)
-		}
-		if expectedPCSReplicaIndices.Has(pcsReplicaIndex) {
+		if expectedPCSReplicaIndexSet.Has(pcsReplicaIndex) {
 			continue
 		}
 		for _, service := range services {
@@ -122,14 +164,14 @@ func (r _resource) triggerDeletionOfExcessServices(ctx context.Context, logger l
 	}
 
 	if runResult := utils.RunConcurrentlyAndWait(ctx, logger, deleteTasks); runResult.HasErrors() {
-		return nil, groveerr.WrapError(runResult.GetAggregatedError(),
+		return groveerr.WrapError(
+			runResult.GetAggregatedError(),
 			errDeletePodCliqueSetService,
 			component.OperationSync,
 			fmt.Sprintf("Error deleting Headless Services for PodCliqueSet: %v", client.ObjectKeyFromObject(pcs)),
 		)
 	}
-	slices.Sort(pcsReplicaIndicesAwaitingResourceCleanup)
-	return pcsReplicaIndicesAwaitingResourceCleanup, nil
+	return nil
 }
 
 // createOrUpdateServices creates or updates headless Services for the expected replica indices.

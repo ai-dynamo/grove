@@ -1350,20 +1350,6 @@ func TestComputeExpectedPodGangsUsesSparsePCSReplicaIndices(t *testing.T) {
 	assert.Equal(t, []int{0, 2, 4}, podGangSyncState.expectedPCSReplicaIndices)
 }
 
-func TestGetScaleInPCSReplicaIndicesAwaitingPodGangCleanup(t *testing.T) {
-	podGangSyncState := &syncState{
-		scaleInPCSReplicaIndices: []int{1, 3, 5},
-		existingPodGangsByPCSReplicaIndex: map[int][]groveschedulerv1alpha1.PodGang{
-			1: {{ObjectMeta: metav1.ObjectMeta{Name: "pcs-1-100"}}},
-			5: {{ObjectMeta: metav1.ObjectMeta{Name: "pcs-5-500"}}},
-		},
-	}
-
-	got := podGangSyncState.getScaleInPCSReplicaIndicesAwaitingPodGangCleanup()
-
-	assert.Equal(t, []int{1, 5}, got)
-}
-
 func TestComputeExpectedPodGangsClampsNonMinAvailableAnchorMinReplicas(t *testing.T) {
 	const (
 		pcsName   = "test-pcs"

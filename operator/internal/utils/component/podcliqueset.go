@@ -426,19 +426,46 @@ func GetStandalonePCLQReplicasFromPCSTemplateSpec(pcs *grovecorev1beta1.PodCliqu
 	return result
 }
 
-// ComputeCleanedUpReplicaIndices returns the scale-in replica indices that are not in the awaiting set, that is
-// the indices for which a component observes none of its managed resources. A component reports the result for
-// the scale-in indices it assessed during the current reconciliation.
-func ComputeCleanedUpReplicaIndices(scaleInReplicaIndices, awaitingReplicaIndices []int) []int {
-	awaiting := sets.New(awaitingReplicaIndices...)
-	cleanedUp := make([]int, 0, len(scaleInReplicaIndices))
-	for _, replicaIndex := range scaleInReplicaIndices {
-		if !awaiting.Has(replicaIndex) {
-			cleanedUp = append(cleanedUp, replicaIndex)
+// CollectPCSReplicaIndicesWithRemainingResources returns the sorted, unique
+// requested PCS replica indices associated with the supplied resources.
+//
+// pcsReplicaIndexForResource resolves an index and returns an inScope flag:
+//   - With a nil error, inScope=true means the resource belongs to this component's
+//     PCS-replica observation scope under its ownership and sharing-scope rules.
+//     The returned index is valid, including index 0.
+//   - With a nil error, inScope=false excludes the resource from this observation.
+//     It does not mean the resource is absent or that cleanup is complete.
+//   - inScope does not indicate membership in pcsReplicaIndices. The callback
+//     must return true for an in-scope resource even if its index was not requested;
+//     this helper performs the requested-index filtering separately.
+//   - A non-nil error fails the entire observation regardless of inScope. The
+//     error is returned unchanged and all previously collected indices are discarded.
+//
+// The callback must not mutate the resource. Nil or empty PCS replica indices
+// skip the callback entirely. Listing remains the caller's responsibility.
+func CollectPCSReplicaIndicesWithRemainingResources[T any](
+	pcsReplicaIndices []int,
+	resources []T,
+	pcsReplicaIndexForResource func(*T) (pcsReplicaIndex int, inScope bool, err error),
+) ([]int, error) {
+	if len(pcsReplicaIndices) == 0 {
+		return nil, nil
+	}
+
+	requestedPCSReplicaIndices := sets.New(pcsReplicaIndices...)
+	pcsReplicaIndicesWithRemainingResources := sets.New[int]()
+
+	for i := range resources {
+		pcsReplicaIndex, inScope, err := pcsReplicaIndexForResource(&resources[i])
+		if err != nil {
+			return nil, err
+		}
+		if inScope && requestedPCSReplicaIndices.Has(pcsReplicaIndex) {
+			pcsReplicaIndicesWithRemainingResources.Insert(pcsReplicaIndex)
 		}
 	}
-	slices.Sort(cleanedUp)
-	return cleanedUp
+
+	return sets.List(pcsReplicaIndicesWithRemainingResources), nil
 }
 
 // GetPCSGMinAvailableFromPCSTemplateSpec returns the MinAvailable replica count per PodCliqueScalingGroup from the PCS template spec.

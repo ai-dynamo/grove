@@ -41,7 +41,6 @@ type syncSnapshot struct {
 	logger                                   logr.Logger
 	pcs                                      *grovecorev1beta1.PodCliqueSet
 	expectedPCSReplicaIndices                []int
-	scaleInPCSReplicaIndices                 []int
 	existingStandalonePCLQsByPCSReplicaIndex map[int][]grovecorev1beta1.PodClique
 	existingPCSGsByPCSReplicaIndex           map[int][]grovecorev1beta1.PodCliqueScalingGroup
 	existingPGMsByPCSReplicaIndex            map[int]*grovecorev1beta1.PodGangMap
@@ -57,7 +56,6 @@ func (r _resource) takeSnapshot(ctx context.Context, logger logr.Logger, pcs *gr
 		logger:                    logger,
 		pcs:                       pcs,
 		expectedPCSReplicaIndices: state.ExpectedReplicaIndices,
-		scaleInPCSReplicaIndices:  state.ScaleInReplicaIndices,
 	}
 	syncSnap.existingStandalonePCLQsByPCSReplicaIndex, err = r.getExistingStandalonePCLQsByPCSReplicaIndex(ctx, pcs)
 	if err != nil {
@@ -120,9 +118,10 @@ func (r _resource) getExistingPGMsByPCSReplicaIndex(ctx context.Context, pcs *gr
 	pgmsByPCSReplicaIndex, err := componentutils.PodGangMapByPCSReplicaIndex(existingPGMs)
 	if err != nil {
 		return nil, groveerr.WrapError(err,
-			errCodeListPodGangMaps,
+			errCodeGroupPodGangMapsByPCSReplicaIndex,
 			component.OperationSync,
-			fmt.Sprintf("Error grouping PodGangMap by replica index for PodCliqueSet: %v", client.ObjectKeyFromObject(pcs)),
+			fmt.Sprintf("Error grouping PodGangMap by replica index for PodCliqueSet: %v",
+				client.ObjectKeyFromObject(pcs)),
 		)
 	}
 	return pgmsByPCSReplicaIndex, nil

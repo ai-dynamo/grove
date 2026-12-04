@@ -17,6 +17,7 @@ package podclique
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -176,6 +177,55 @@ func TestBuildResourceGenerationAndRevision(t *testing.T) {
 	}
 }
 
+func TestBuildResourceReportsMissingTemplate(t *testing.T) {
+	t.Parallel()
+
+	pcs := testutils.NewPodCliqueSetBuilder(
+		testPCSName, testPCSNamespace, uuid.NewUUID(),
+	).WithStandaloneClique("howl").Build()
+	pclq := testutils.NewPodCliqueBuilder(
+		pcs.Name, pcs.UID, "missing", pcs.Namespace, 0,
+	).Build()
+	originalPCLQ := pclq.DeepCopy()
+	r := _resource{scheme: groveclientscheme.Scheme}
+
+	err := r.buildResource(logr.Discard(), pcs, 0, false, pclq)
+
+	var templateError *groveerr.GroveError
+	require.ErrorAs(t, err, &templateError)
+	assert.Equal(t, errCodePodCliqueTemplateNotFound, templateError.Code)
+	assert.Equal(t, component.OperationSync, templateError.Operation)
+	assert.Nil(t, templateError.Cause)
+	assert.Equal(t, originalPCLQ, pclq)
+}
+
+func TestBuildResourceReportsControllerReferenceError(t *testing.T) {
+	t.Parallel()
+
+	pcs := testutils.NewPodCliqueSetBuilder(
+		testPCSName, testPCSNamespace, uuid.NewUUID(),
+	).
+		WithPodCliqueSetGenerationHash(new("current-generation")).
+		WithStandaloneClique("howl").
+		Build()
+	pclq := testutils.NewPodCliqueBuilder(
+		pcs.Name, "other-pcs-uid", "howl", pcs.Namespace, 0,
+	).WithOptions(func(pclq *grovecorev1beta1.PodClique) {
+		pclq.OwnerReferences[0].Name = "other-pcs"
+	}).Build()
+	originalPCLQ := pclq.DeepCopy()
+	r := _resource{scheme: groveclientscheme.Scheme}
+
+	err := r.buildResource(logr.Discard(), pcs, 0, true, pclq)
+
+	var referenceError *groveerr.GroveError
+	require.ErrorAs(t, err, &referenceError)
+	assert.Equal(t, errCodeSetControllerReference, referenceError.Code)
+	assert.Equal(t, component.OperationSync, referenceError.Operation)
+	assert.NotNil(t, referenceError.Cause)
+	assert.Equal(t, originalPCLQ, pclq)
+}
+
 func TestGetExistingResourceNames(t *testing.T) {
 	testCases := []struct {
 		description                 string
@@ -254,6 +304,392 @@ func TestGetExistingResourceNames(t *testing.T) {
 	}
 }
 
+func TestReplicaIndicesWithRemainingResources(t *testing.T) {
+	t.Parallel()
+
+	pcs := testutils.NewPodCliqueSetBuilder(
+		testPCSName, testPCSNamespace, uuid.NewUUID(),
+	).Build()
+
+	terminatingPCLQ := testutils.NewPodCliqueBuilder(
+		pcs.Name, pcs.UID, "howl", pcs.Namespace, 1,
+	).WithOptions(testutils.WithPCLQTerminating()).Build()
+
+	missingIndexPCLQ := testutils.NewPodCliqueBuilder(
+		pcs.Name, pcs.UID, "howl", pcs.Namespace, 1,
+	).WithOptions(func(pclq *grovecorev1beta1.PodClique) {
+		delete(pclq.Labels, apicommon.LabelPodCliqueSetReplicaIndex)
+	}).Build()
+
+	malformedIndexPCLQ := testutils.NewPodCliqueBuilder(
+		pcs.Name, pcs.UID, "howl", pcs.Namespace, 1,
+	).WithLabels(map[string]string{
+		apicommon.LabelPodCliqueSetReplicaIndex: "invalid",
+	}).Build()
+
+	previousOwnerPCLQ := testutils.NewPodCliqueBuilder(
+		pcs.Name, "previous-pcs-uid", "howl", pcs.Namespace, 1,
+	).WithOptions(func(pclq *grovecorev1beta1.PodClique) {
+		delete(pclq.Labels, apicommon.LabelPodCliqueSetReplicaIndex)
+	}).Build()
+
+	nonControllerPCLQ := testutils.NewPodCliqueBuilder(
+		pcs.Name, pcs.UID, "howl", pcs.Namespace, 1,
+	).WithOptions(func(pclq *grovecorev1beta1.PodClique) {
+		pclq.OwnerReferences[0].Controller = ptr.To(false)
+	}).Build()
+
+	pcsgOwnedPCLQ := testutils.NewPCSGPodCliqueBuilder(
+		"coyote-1-decode-0-worker", pcs.Namespace, pcs.Name,
+		"coyote-1-decode", 1, 0,
+	).WithOwnerReference(
+		apiconstants.KindPodCliqueScalingGroup, "coyote-1-decode", "pcsg-uid",
+	).WithOptions(func(pclq *grovecorev1beta1.PodClique) {
+		pclq.OwnerReferences[0].APIVersion = grovecorev1beta1.SchemeGroupVersion.String()
+		delete(pclq.Labels, apicommon.LabelPodCliqueSetReplicaIndex)
+	}).Build()
+
+	testCases := []struct {
+		name                                        string
+		pclqs                                       []client.Object
+		wantPCSReplicaIndicesWithRemainingResources []int
+		wantErrorCode                               grovecorev1beta1.ErrorCode
+	}{
+		{
+			name: "no PodCliques",
+		},
+		{
+			name: "returns sorted requested indices without duplicates",
+			pclqs: []client.Object{
+				testutils.NewPodCliqueBuilder(
+					pcs.Name, pcs.UID, "howl", pcs.Namespace, 4,
+				).Build(),
+				testutils.NewPodCliqueBuilder(
+					pcs.Name, pcs.UID, "howl", pcs.Namespace, 1,
+				).Build(),
+				testutils.NewPodCliqueBuilder(
+					pcs.Name, pcs.UID, "grin", pcs.Namespace, 1,
+				).Build(),
+				testutils.NewPodCliqueBuilder(
+					pcs.Name, pcs.UID, "howl", pcs.Namespace, 3,
+				).Build(),
+			},
+			wantPCSReplicaIndicesWithRemainingResources: []int{1, 4},
+		},
+		{
+			name:  "terminating PodClique remains present",
+			pclqs: []client.Object{terminatingPCLQ},
+			wantPCSReplicaIndicesWithRemainingResources: []int{1},
+		},
+		{
+			name:          "missing replica index prevents confirmation",
+			pclqs:         []client.Object{missingIndexPCLQ},
+			wantErrorCode: errCodeGetPCSReplicaIndex,
+		},
+		{
+			name:          "malformed replica index prevents confirmation",
+			pclqs:         []client.Object{malformedIndexPCLQ},
+			wantErrorCode: errCodeGetPCSReplicaIndex,
+		},
+		{
+			name:  "excludes previous PCS owner before validating labels",
+			pclqs: []client.Object{previousOwnerPCLQ},
+		},
+		{
+			name:  "excludes non-controller owner reference",
+			pclqs: []client.Object{nonControllerPCLQ},
+		},
+		{
+			name:  "excludes PCSG-owned PodClique before validating labels",
+			pclqs: []client.Object{pcsgOwnedPCLQ},
+		},
+		{
+			name: "excludes another namespace",
+			pclqs: []client.Object{
+				testutils.NewPodCliqueBuilder(
+					pcs.Name, pcs.UID, "howl", "other-namespace", 1,
+				).Build(),
+			},
+		},
+		{
+			name: "excludes another component",
+			pclqs: []client.Object{
+				testutils.NewPodCliqueBuilder(
+					pcs.Name, pcs.UID, "howl", pcs.Namespace, 1,
+				).WithLabels(map[string]string{
+					apicommon.LabelComponentKey: apicommon.LabelComponentNamePodGang,
+				}).Build(),
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cl := testutils.NewTestClientBuilder().WithObjects(tc.pclqs...).Build()
+			operator := New(cl, cl.Scheme(), record.NewFakeRecorder(10))
+			observer, ok := operator.(component.PCSReplicaResourceObserver)
+			require.True(t, ok)
+
+			pcsObjectMeta := *pcs.ObjectMeta.DeepCopy()
+			originalPCSObjectMeta := pcsObjectMeta.DeepCopy()
+			pcsReplicaIndices := []int{4, 0, 1, 4}
+			originalPCSReplicaIndices := slices.Clone(pcsReplicaIndices)
+
+			pclqsBeforeObservation := &grovecorev1beta1.PodCliqueList{}
+			require.NoError(t, cl.List(t.Context(), pclqsBeforeObservation))
+
+			pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
+				t.Context(), pcsObjectMeta, pcsReplicaIndices,
+			)
+
+			pclqsAfterObservation := &grovecorev1beta1.PodCliqueList{}
+			require.NoError(t, cl.List(t.Context(), pclqsAfterObservation))
+			assert.Equal(t, pclqsBeforeObservation, pclqsAfterObservation)
+			assert.Equal(t, *originalPCSObjectMeta, pcsObjectMeta)
+			assert.Equal(t, originalPCSReplicaIndices, pcsReplicaIndices)
+
+			if tc.wantErrorCode != "" {
+				var observationError *groveerr.GroveError
+				require.ErrorAs(t, err, &observationError)
+				assert.Equal(t, tc.wantErrorCode, observationError.Code)
+				assert.Equal(t, component.OperationObservePCSReplicaResources, observationError.Operation)
+				assert.NotNil(t, observationError.Cause)
+				assert.Nil(t, pcsReplicaIndicesWithRemainingResources)
+				return
+			}
+
+			require.NoError(t, err)
+			if len(tc.wantPCSReplicaIndicesWithRemainingResources) == 0 {
+				assert.Empty(t, pcsReplicaIndicesWithRemainingResources)
+				return
+			}
+			assert.Equal(t, tc.wantPCSReplicaIndicesWithRemainingResources, pcsReplicaIndicesWithRemainingResources)
+		})
+	}
+}
+
+func TestReplicaIndicesWithRemainingResourcesSkipsListingForEmptyPCSReplicaIndices(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name              string
+		pcsReplicaIndices []int
+	}{
+		{name: "nil PCS replica indices"},
+		{name: "empty PCS replica indices", pcsReplicaIndices: []int{}},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			pcs := testutils.NewPodCliqueSetBuilder(
+				testPCSName, testPCSNamespace, uuid.NewUUID(),
+			).Build()
+			cl := testutils.NewTestClientBuilder().
+				RecordErrorForObjectsMatchingLabels(
+					testutils.ClientMethodList,
+					client.ObjectKey{Namespace: pcs.Namespace},
+					grovecorev1beta1.SchemeGroupVersion.WithKind("PodCliqueList"),
+					nil,
+					apierrors.NewServiceUnavailable("PodClique list must not be called"),
+				).
+				Build()
+			operator := New(cl, cl.Scheme(), record.NewFakeRecorder(10))
+			observer, ok := operator.(component.PCSReplicaResourceObserver)
+			require.True(t, ok)
+
+			pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
+				t.Context(), pcs.ObjectMeta, tc.pcsReplicaIndices,
+			)
+
+			require.NoError(t, err)
+			assert.Empty(t, pcsReplicaIndicesWithRemainingResources)
+		})
+	}
+}
+
+func TestReplicaIndicesWithRemainingResourcesPropagatesListError(t *testing.T) {
+	t.Parallel()
+
+	pcs := testutils.NewPodCliqueSetBuilder(
+		testPCSName, testPCSNamespace, uuid.NewUUID(),
+	).Build()
+	listError := apierrors.NewServiceUnavailable("PodClique list failed")
+	cl := testutils.NewTestClientBuilder().
+		RecordErrorForObjectsMatchingLabels(
+			testutils.ClientMethodList,
+			client.ObjectKey{Namespace: pcs.Namespace},
+			grovecorev1beta1.SchemeGroupVersion.WithKind("PodCliqueList"),
+			nil,
+			listError,
+		).
+		Build()
+	operator := New(cl, cl.Scheme(), record.NewFakeRecorder(10))
+	observer, ok := operator.(component.PCSReplicaResourceObserver)
+	require.True(t, ok)
+
+	pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
+		t.Context(), pcs.ObjectMeta, []int{0},
+	)
+
+	var observationError *groveerr.GroveError
+	require.ErrorAs(t, err, &observationError)
+	assert.Equal(t, errCodeListPodCliques, observationError.Code)
+	assert.Equal(t, component.OperationObservePCSReplicaResources, observationError.Operation)
+	assert.ErrorIs(t, observationError.Cause, listError)
+	assert.Nil(t, pcsReplicaIndicesWithRemainingResources)
+}
+
+func TestSyncReportsListAndGroupingErrors(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name                 string
+		pcsReplicaIndexLabel string
+		listError            *apierrors.StatusError
+		wantErrorCode        grovecorev1beta1.ErrorCode
+	}{
+		{
+			name:                 "listing failure",
+			pcsReplicaIndexLabel: "0",
+			listError:            apierrors.NewServiceUnavailable("PodClique list failed"),
+			wantErrorCode:        errCodeListPodCliques,
+		},
+		{
+			name:                 "grouping failure",
+			pcsReplicaIndexLabel: "invalid",
+			wantErrorCode:        errCodeGroupPodCliquesByPCSReplicaIndex,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			pcs := testutils.NewPodCliqueSetBuilder(
+				testPCSName, testPCSNamespace, uuid.NewUUID(),
+			).Build()
+			pclq := testutils.NewPodCliqueBuilder(
+				pcs.Name, pcs.UID, "howl", pcs.Namespace, 0,
+			).WithLabels(map[string]string{
+				apicommon.LabelPodCliqueSetReplicaIndex: tc.pcsReplicaIndexLabel,
+			}).Build()
+			cl := testutils.NewTestClientBuilder().
+				WithObjects(pclq).
+				RecordErrorForObjectsMatchingLabels(
+					testutils.ClientMethodList,
+					client.ObjectKey{Namespace: pcs.Namespace},
+					grovecorev1beta1.SchemeGroupVersion.WithKind("PodCliqueList"),
+					nil,
+					tc.listError,
+				).
+				Build()
+			operator := New(cl, cl.Scheme(), record.NewFakeRecorder(10))
+
+			result, err := operator.Sync(
+				t.Context(), logr.Discard(), pcs, &pcssync.State{},
+			)
+
+			var syncError *groveerr.GroveError
+			require.ErrorAs(t, err, &syncError)
+			assert.Equal(t, tc.wantErrorCode, syncError.Code)
+			assert.Equal(t, component.OperationSync, syncError.Operation)
+			assert.NotNil(t, syncError.Cause)
+			if tc.listError != nil {
+				assert.ErrorIs(t, syncError.Cause, tc.listError)
+			}
+			assert.Equal(t, pcssync.Result{}, result)
+		})
+	}
+}
+
+func TestSyncPreservesPodCliqueTaskErrorCodes(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name                      string
+		failedMethod              testutils.ClientMethod
+		hasExistingPCLQ           bool
+		expectedPCSReplicaIndices []int
+		scaleInPCSReplicaIndices  []int
+		wantErrorCode             grovecorev1beta1.ErrorCode
+	}{
+		{
+			name:                      "create failure",
+			failedMethod:              testutils.ClientMethodCreate,
+			expectedPCSReplicaIndices: []int{0},
+			wantErrorCode:             errCodeCreateOrPatchPodClique,
+		},
+		{
+			name:                      "patch failure",
+			failedMethod:              testutils.ClientMethodPatch,
+			hasExistingPCLQ:           true,
+			expectedPCSReplicaIndices: []int{0},
+			wantErrorCode:             errCodeCreateOrPatchPodClique,
+		},
+		{
+			name:                     "delete failure",
+			failedMethod:             testutils.ClientMethodDelete,
+			hasExistingPCLQ:          true,
+			scaleInPCSReplicaIndices: []int{0},
+			wantErrorCode:            errCodeDeletePodCliques,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			pcs := testutils.NewPodCliqueSetBuilder(
+				testPCSName, testPCSNamespace, uuid.NewUUID(),
+			).
+				WithPodCliqueSetGenerationHash(new("current-generation")).
+				WithPodCliqueTemplateSpec(
+					testutils.NewPodCliqueTemplateSpecBuilder("howl").
+						WithReplicas(3).
+						WithMinAvailable(2).
+						Build(),
+				).
+				Build()
+			pclq := testutils.NewPodCliqueBuilder(
+				pcs.Name, pcs.UID, "howl", pcs.Namespace, 0,
+			).
+				WithReplicas(3).
+				WithMinAvailable(1).
+				Build()
+
+			taskError := apierrors.NewServiceUnavailable("PodClique operation failed")
+			clientBuilder := testutils.NewTestClientBuilder().
+				RecordErrorForObjects(
+					tc.failedMethod, taskError, client.ObjectKeyFromObject(pclq),
+				)
+			if tc.hasExistingPCLQ {
+				clientBuilder.WithObjects(pclq)
+			}
+			cl := clientBuilder.Build()
+			operator := New(cl, cl.Scheme(), record.NewFakeRecorder(10))
+
+			result, err := operator.Sync(
+				t.Context(), logr.Discard(), pcs,
+				&pcssync.State{
+					ExpectedReplicaIndices: tc.expectedPCSReplicaIndices,
+					ScaleInReplicaIndices:  tc.scaleInPCSReplicaIndices,
+				},
+			)
+
+			var syncError *groveerr.GroveError
+			require.ErrorAs(t, err, &syncError)
+			assert.Equal(t, tc.wantErrorCode, syncError.Code)
+			assert.Equal(t, component.OperationSync, syncError.Operation)
+			assert.ErrorIs(t, syncError.Cause, taskError)
+			assert.Equal(t, pcssync.Result{}, result)
+		})
+	}
+}
+
 func TestSyncUsesSparseReplicaIndices(t *testing.T) {
 	pcs := testutils.NewPodCliqueSetBuilder(testPCSName, testPCSNamespace, uuid.NewUUID()).
 		WithPodCliqueSetGenerationHash(new("current-generation")).
@@ -275,13 +711,23 @@ func TestSyncUsesSparseReplicaIndices(t *testing.T) {
 	result, err := operator.Sync(context.Background(), logr.Discard(), pcs, state)
 
 	require.NoError(t, err)
-	assert.Empty(t, result.CleanedUpReplicaIndices)
+	assert.Equal(t, pcssync.Result{}, result)
 	pclqs := getExistingPodCliques(t, cl, pcs.ObjectMeta)
 	pclqNames := make([]string, 0, len(pclqs))
 	for _, pclq := range pclqs {
 		pclqNames = append(pclqNames, pclq.Name)
 	}
 	assert.ElementsMatch(t, []string{"coyote-0-howl", "coyote-2-howl", "coyote-4-howl"}, pclqNames)
+
+	observer, ok := operator.(component.PCSReplicaResourceObserver)
+	require.True(t, ok)
+
+	pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
+		t.Context(), pcs.ObjectMeta, []int{0, 1, 2, 4},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, []int{0, 2, 4}, pcsReplicaIndicesWithRemainingResources)
+
 	assert.Equal(t, []int{0, 2, 4}, state.ExpectedReplicaIndices)
 	assert.Equal(t, []int{1}, state.ScaleInReplicaIndices)
 }
@@ -359,6 +805,33 @@ func TestSyncUpdatesStandaloneTemplateAfterScaleToZero(t *testing.T) {
 	assert.Equal(t, "frontend:new", pclq.Spec.PodSpec.Containers[0].Image)
 }
 
+func TestDeletePropagatesPodCliqueListError(t *testing.T) {
+	t.Parallel()
+
+	pcs := testutils.NewPodCliqueSetBuilder(
+		testPCSName, testPCSNamespace, uuid.NewUUID(),
+	).Build()
+	listError := apierrors.NewServiceUnavailable("PodClique list failed")
+	cl := testutils.NewTestClientBuilder().
+		RecordErrorForObjectsMatchingLabels(
+			testutils.ClientMethodList,
+			client.ObjectKey{Namespace: pcs.Namespace},
+			grovecorev1beta1.SchemeGroupVersion.WithKind("PodCliqueList"),
+			nil,
+			listError,
+		).
+		Build()
+
+	err := New(cl, cl.Scheme(), record.NewFakeRecorder(10)).
+		Delete(t.Context(), logr.Discard(), pcs.ObjectMeta)
+
+	var deletionError *groveerr.GroveError
+	require.ErrorAs(t, err, &deletionError)
+	assert.Equal(t, errCodeListPodCliques, deletionError.Code)
+	assert.Equal(t, component.OperationGetExistingResourceNames, deletionError.Operation)
+	assert.ErrorIs(t, deletionError.Cause, listError)
+}
+
 func TestDelete(t *testing.T) {
 	testCases := []struct {
 		description           string
@@ -381,7 +854,7 @@ func TestDelete(t *testing.T) {
 			numExistingPodCliques: 2,
 			deleteError:           testutils.TestAPIInternalErr,
 			expectedError: &groveerr.GroveError{
-				Code:      errDeletePodClique,
+				Code:      errCodeDeletePodCliques,
 				Cause:     testutils.TestAPIInternalErr,
 				Operation: component.OperationDelete,
 			},

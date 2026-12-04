@@ -16,6 +16,7 @@ package podgangmap
 
 import (
 	"context"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -24,7 +25,9 @@ import (
 	"github.com/ai-dynamo/grove/operator/api/common/constants"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	groveclientscheme "github.com/ai-dynamo/grove/operator/internal/client"
+	"github.com/ai-dynamo/grove/operator/internal/controller/common/component"
 	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/sync"
+	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
 	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
 	testutils "github.com/ai-dynamo/grove/operator/test/utils"
 
@@ -40,6 +43,320 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
+
+func TestReplicaIndicesWithRemainingResources(t *testing.T) {
+	t.Parallel()
+
+	pcs := testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, testPCSUID).Build()
+
+	testCases := []struct {
+		name                                        string
+		pgms                                        []client.Object
+		wantPCSReplicaIndicesWithRemainingResources []int
+		wantErrorCode                               grovecorev1beta1.ErrorCode
+	}{
+		{
+			name: "no PodGangMaps",
+		},
+		{
+			name: "returns sorted requested indices without duplicates",
+			pgms: []client.Object{
+				testutils.NewPodGangMapBuilder(pcs.Name, pcs.Namespace, pcs.UID, 4).Build(),
+				testutils.NewPodGangMapBuilder(pcs.Name, pcs.Namespace, pcs.UID, 1).Build(),
+				testutils.NewPodGangMapBuilder(pcs.Name, pcs.Namespace, pcs.UID, 3).Build(),
+			},
+			wantPCSReplicaIndicesWithRemainingResources: []int{1, 4},
+		},
+		{
+			name: "counts populated map without referenced resources",
+			pgms: []client.Object{
+				testutils.NewPodGangMapBuilder(pcs.Name, pcs.Namespace, pcs.UID, 1).
+					WithEntries(testutils.NewAnchorEntry(testGenHash, "100", testPCSGName, 0)).
+					Build(),
+			},
+			wantPCSReplicaIndicesWithRemainingResources: []int{1},
+		},
+		{
+			name: "terminating PodGangMap remains present",
+			pgms: []client.Object{
+				testutils.NewPodGangMapBuilder(pcs.Name, pcs.Namespace, pcs.UID, 1).
+					WithOptions(func(pgm *grovecorev1beta1.PodGangMap) {
+						pgm.DeletionTimestamp = new(metav1.NewTime(time.Unix(1, 0)))
+						pgm.Finalizers = []string{"test.grove.io/hold"}
+					}).
+					Build(),
+			},
+			wantPCSReplicaIndicesWithRemainingResources: []int{1},
+		},
+		{
+			name: "missing replica label prevents confirmation despite valid spec index",
+			pgms: []client.Object{
+				testutils.NewPodGangMapBuilder(pcs.Name, pcs.Namespace, pcs.UID, 1).
+					WithOptions(func(pgm *grovecorev1beta1.PodGangMap) {
+						delete(pgm.Labels, apicommon.LabelPodCliqueSetReplicaIndex)
+					}).
+					Build(),
+			},
+			wantErrorCode: errCodeGetPCSReplicaIndex,
+		},
+		{
+			name: "malformed replica label prevents confirmation",
+			pgms: []client.Object{
+				testutils.NewPodGangMapBuilder(pcs.Name, pcs.Namespace, pcs.UID, 1).
+					WithOptions(func(pgm *grovecorev1beta1.PodGangMap) {
+						pgm.Labels[apicommon.LabelPodCliqueSetReplicaIndex] = "invalid"
+					}).
+					Build(),
+			},
+			wantErrorCode: errCodeGetPCSReplicaIndex,
+		},
+		{
+			name: "excludes previous PCS owner before validating labels",
+			pgms: []client.Object{
+				testutils.NewPodGangMapBuilder(pcs.Name, pcs.Namespace, "previous-pcs-uid", 1).
+					WithOptions(func(pgm *grovecorev1beta1.PodGangMap) {
+						delete(pgm.Labels, apicommon.LabelPodCliqueSetReplicaIndex)
+					}).
+					Build(),
+			},
+		},
+		{
+			name: "excludes non-controller owner reference",
+			pgms: []client.Object{
+				testutils.NewPodGangMapBuilder(pcs.Name, pcs.Namespace, pcs.UID, 1).
+					WithOptions(func(pgm *grovecorev1beta1.PodGangMap) {
+						pgm.OwnerReferences[0].Controller = new(false)
+					}).
+					Build(),
+			},
+		},
+		{
+			name: "excludes missing owner reference",
+			pgms: []client.Object{
+				testutils.NewPodGangMapBuilder(pcs.Name, pcs.Namespace, pcs.UID, 1).
+					WithOptions(func(pgm *grovecorev1beta1.PodGangMap) {
+						pgm.OwnerReferences = nil
+					}).
+					Build(),
+			},
+		},
+		{
+			name: "excludes another namespace",
+			pgms: []client.Object{
+				testutils.NewPodGangMapBuilder(pcs.Name, "other-namespace", pcs.UID, 1).Build(),
+			},
+		},
+		{
+			name: "excludes another component",
+			pgms: []client.Object{
+				testutils.NewPodGangMapBuilder(pcs.Name, pcs.Namespace, pcs.UID, 1).
+					WithOptions(func(pgm *grovecorev1beta1.PodGangMap) {
+						pgm.Labels[apicommon.LabelComponentKey] = apicommon.LabelComponentNamePodGang
+					}).
+					Build(),
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cl := testutils.NewTestClientBuilder().WithObjects(tc.pgms...).Build()
+			operator := New(cl, cl.Scheme(), clocktesting.NewFakeClock(time.Unix(1, 0)))
+			observer, ok := operator.(component.PCSReplicaResourceObserver)
+			require.True(t, ok)
+
+			pcsObjectMeta := *pcs.ObjectMeta.DeepCopy()
+			originalPCSObjectMeta := pcsObjectMeta.DeepCopy()
+			pcsReplicaIndices := []int{4, 0, 1, 4}
+			originalPCSReplicaIndices := slices.Clone(pcsReplicaIndices)
+
+			pgmsBeforeObservation := &grovecorev1beta1.PodGangMapList{}
+			require.NoError(t, cl.List(t.Context(), pgmsBeforeObservation))
+
+			pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
+				t.Context(), pcsObjectMeta, pcsReplicaIndices,
+			)
+
+			pgmsAfterObservation := &grovecorev1beta1.PodGangMapList{}
+			require.NoError(t, cl.List(t.Context(), pgmsAfterObservation))
+			assert.Equal(t, pgmsBeforeObservation, pgmsAfterObservation)
+			assert.Equal(t, *originalPCSObjectMeta, pcsObjectMeta)
+			assert.Equal(t, originalPCSReplicaIndices, pcsReplicaIndices)
+
+			if tc.wantErrorCode != "" {
+				var observationError *groveerr.GroveError
+				require.ErrorAs(t, err, &observationError)
+				assert.Equal(t, tc.wantErrorCode, observationError.Code)
+				assert.Equal(t, component.OperationObservePCSReplicaResources, observationError.Operation)
+				assert.NotNil(t, observationError.Cause)
+				assert.Nil(t, pcsReplicaIndicesWithRemainingResources)
+				return
+			}
+
+			require.NoError(t, err)
+			if len(tc.wantPCSReplicaIndicesWithRemainingResources) == 0 {
+				assert.Empty(t, pcsReplicaIndicesWithRemainingResources)
+				return
+			}
+			assert.Equal(t, tc.wantPCSReplicaIndicesWithRemainingResources, pcsReplicaIndicesWithRemainingResources)
+		})
+	}
+}
+
+func TestReplicaIndicesWithRemainingResourcesSkipsListingForEmptyPCSReplicaIndices(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name              string
+		pcsReplicaIndices []int
+	}{
+		{name: "nil PCS replica indices"},
+		{name: "empty PCS replica indices", pcsReplicaIndices: []int{}},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			pcs := testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, testPCSUID).Build()
+			listError := apierrors.NewServiceUnavailable("PodGangMap listing failed")
+			cl := testutils.NewTestClientBuilder().
+				RecordErrorForObjectsMatchingLabels(
+					testutils.ClientMethodList,
+					client.ObjectKey{Namespace: pcs.Namespace},
+					grovecorev1beta1.SchemeGroupVersion.WithKind("PodGangMapList"),
+					nil,
+					listError,
+				).
+				Build()
+			operator := New(cl, cl.Scheme(), clocktesting.NewFakeClock(time.Unix(1, 0)))
+			observer, ok := operator.(component.PCSReplicaResourceObserver)
+			require.True(t, ok)
+
+			pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
+				t.Context(), pcs.ObjectMeta, tc.pcsReplicaIndices,
+			)
+
+			require.NoError(t, err)
+			assert.Nil(t, pcsReplicaIndicesWithRemainingResources)
+		})
+	}
+}
+
+func TestReplicaIndicesWithRemainingResourcesPropagatesListError(t *testing.T) {
+	t.Parallel()
+
+	pcs := testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, testPCSUID).Build()
+	listError := apierrors.NewServiceUnavailable("PodGangMap listing failed")
+	cl := testutils.NewTestClientBuilder().
+		RecordErrorForObjectsMatchingLabels(
+			testutils.ClientMethodList,
+			client.ObjectKey{Namespace: pcs.Namespace},
+			grovecorev1beta1.SchemeGroupVersion.WithKind("PodGangMapList"),
+			nil,
+			listError,
+		).
+		Build()
+	operator := New(cl, cl.Scheme(), clocktesting.NewFakeClock(time.Unix(1, 0)))
+	observer, ok := operator.(component.PCSReplicaResourceObserver)
+	require.True(t, ok)
+
+	pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
+		t.Context(), pcs.ObjectMeta, []int{0},
+	)
+
+	var observationError *groveerr.GroveError
+	require.ErrorAs(t, err, &observationError)
+	assert.Equal(t, errCodeListPodGangMaps, observationError.Code)
+	assert.Equal(t, component.OperationObservePCSReplicaResources, observationError.Operation)
+	assert.Same(t, listError, observationError.Cause)
+	assert.Nil(t, pcsReplicaIndicesWithRemainingResources)
+}
+
+func TestSyncReportsListAndGroupingErrors(t *testing.T) {
+	t.Parallel()
+
+	listError := apierrors.NewServiceUnavailable("PodGangMap listing failed")
+	testCases := []struct {
+		name          string
+		pgms          []client.Object
+		listError     *apierrors.StatusError
+		wantErrorCode grovecorev1beta1.ErrorCode
+	}{
+		{
+			name:          "listing failure",
+			listError:     listError,
+			wantErrorCode: errCodeListPodGangMaps,
+		},
+		{
+			name: "missing replica label prevents grouping despite valid spec index",
+			pgms: []client.Object{
+				testutils.NewPodGangMapBuilder(testPCSName, testNamespace, testPCSUID, 0).
+					WithOptions(func(pgm *grovecorev1beta1.PodGangMap) {
+						delete(pgm.Labels, apicommon.LabelPodCliqueSetReplicaIndex)
+					}).
+					Build(),
+			},
+			wantErrorCode: errCodeGroupPodGangMapsByPCSReplicaIndex,
+		},
+		{
+			name: "malformed replica label prevents grouping",
+			pgms: []client.Object{
+				testutils.NewPodGangMapBuilder(testPCSName, testNamespace, testPCSUID, 0).
+					WithOptions(func(pgm *grovecorev1beta1.PodGangMap) {
+						pgm.Labels[apicommon.LabelPodCliqueSetReplicaIndex] = "invalid"
+					}).
+					Build(),
+			},
+			wantErrorCode: errCodeGroupPodGangMapsByPCSReplicaIndex,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			pcs := testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, testPCSUID).
+				WithReplicas(1).
+				WithStandaloneCliqueReplicas("worker", 1).
+				WithPodCliqueSetGenerationHash(new(testGenHash)).
+				Build()
+			originalPCS := pcs.DeepCopy()
+			cl := testutils.NewTestClientBuilder().
+				WithObjects(tc.pgms...).
+				RecordErrorForObjectsMatchingLabels(
+					testutils.ClientMethodList,
+					client.ObjectKey{Namespace: pcs.Namespace},
+					grovecorev1beta1.SchemeGroupVersion.WithKind("PodGangMapList"),
+					nil,
+					tc.listError,
+				).
+				Build()
+			operator := New(cl, cl.Scheme(), clocktesting.NewFakeClock(time.Unix(1, 0)))
+			state := &pcssync.State{
+				ExpectedReplicaIndices: []int{0},
+				ScaleInReplicaIndices:  []int{1},
+			}
+
+			result, err := operator.Sync(t.Context(), logr.Discard(), pcs, state)
+
+			var syncError *groveerr.GroveError
+			require.ErrorAs(t, err, &syncError)
+			assert.Equal(t, tc.wantErrorCode, syncError.Code)
+			assert.Equal(t, component.OperationSync, syncError.Operation)
+			assert.NotNil(t, syncError.Cause)
+			if tc.listError != nil {
+				assert.Same(t, tc.listError, syncError.Cause)
+			}
+			assert.Equal(t, pcssync.Result{}, result)
+			assert.Equal(t, originalPCS, pcs)
+			assert.Equal(t, []int{0}, state.ExpectedReplicaIndices)
+			assert.Equal(t, []int{1}, state.ScaleInReplicaIndices)
+		})
+	}
+}
 
 func TestSyncBootstrapsPodGangMapForFreshReplica(t *testing.T) {
 	pcs := testutils.NewPodCliqueSetBuilder("pcs", "default", "uid").
@@ -271,12 +588,22 @@ func TestSyncUsesSparsePCSReplicaIndices(t *testing.T) {
 	result, err := operator.Sync(context.Background(), logr.Discard(), pcs, state)
 
 	require.NoError(t, err)
-	assert.Empty(t, result.CleanedUpReplicaIndices)
+	assert.Equal(t, pcssync.Result{}, result)
 	assertPodGangMapExists(t, cl, "pcs-0")
 	assertPodGangMapExists(t, cl, "pcs-2")
 	assertPodGangMapExists(t, cl, "pcs-4")
 	assertPodGangMapAbsent(t, cl, "pcs-1")
 	assertPodGangMapAbsent(t, cl, "pcs-3")
+
+	observer, ok := operator.(component.PCSReplicaResourceObserver)
+	require.True(t, ok)
+
+	pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
+		t.Context(), pcs.ObjectMeta, []int{0, 1, 2, 4},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, []int{0, 2, 4}, pcsReplicaIndicesWithRemainingResources)
+
 	assert.Equal(t, []int{0, 2, 4}, state.ExpectedReplicaIndices)
 	assert.Equal(t, []int{1}, state.ScaleInReplicaIndices)
 }

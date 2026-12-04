@@ -63,6 +63,16 @@ func (b *PodCliqueSetBuilder) WithPodCliqueTemplateSpec(pclq *grovecorev1beta1.P
 	return b
 }
 
+// WithResourceClaimTemplates adds ResourceClaim templates to the PodCliqueSet.
+func (b *PodCliqueSetBuilder) WithResourceClaimTemplates(
+	templates ...grovecorev1beta1.ResourceClaimTemplateConfig,
+) *PodCliqueSetBuilder {
+	b.pcs.Spec.Template.ResourceClaimTemplates = append(
+		b.pcs.Spec.Template.ResourceClaimTemplates, templates...,
+	)
+	return b
+}
+
 // WithPodCliqueScalingGroupConfig adds a PodCliqueScalingGroupConfig to the PodCliqueSet.
 func (b *PodCliqueSetBuilder) WithPodCliqueScalingGroupConfig(config grovecorev1beta1.PodCliqueScalingGroupConfig) *PodCliqueSetBuilder {
 	b.pcs.Spec.Template.PodCliqueScalingGroupConfigs = append(b.pcs.Spec.Template.PodCliqueScalingGroupConfigs, config)

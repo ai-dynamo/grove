@@ -138,6 +138,14 @@ func (b *PodGangBuilder) WithPodGroupPods(name string, podNames ...string) *PodG
 	return b
 }
 
+// WithOptions applies option functions to customize the PodGang.
+func (b *PodGangBuilder) WithOptions(opts ...func(*groveschedulerv1alpha1.PodGang)) *PodGangBuilder {
+	for _, opt := range opts {
+		opt(b.pg)
+	}
+	return b
+}
+
 // Build returns the PodGang.
 func (b *PodGangBuilder) Build() *groveschedulerv1alpha1.PodGang {
 	return b.pg

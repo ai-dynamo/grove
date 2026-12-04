@@ -16,6 +16,7 @@ package component
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -1038,4 +1039,139 @@ func TestGetPodCliqueSetReplicaIndexFromPodCliqueFQN(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestCollectPCSReplicaIndicesWithRemainingResourcesSkipsEmptyPCSReplicaIndices
+// verifies that nil and empty PCS replica indices skip the resource callback.
+func TestCollectPCSReplicaIndicesWithRemainingResourcesSkipsEmptyPCSReplicaIndices(t *testing.T) {
+	t.Parallel()
+
+	resources := []pcsReplicaIndexTestResource{
+		{pcsReplicaIndex: 2, inScope: true},
+	}
+	callbackCalls := 0
+	getPCSReplicaIndex := func(resource *pcsReplicaIndexTestResource) (int, bool, error) {
+		callbackCalls++
+		return getPCSReplicaIndexForTestResource(resource)
+	}
+
+	indices, err := CollectPCSReplicaIndicesWithRemainingResources(
+		nil, resources, getPCSReplicaIndex,
+	)
+	require.NoError(t, err)
+	assert.Nil(t, indices)
+
+	indices, err = CollectPCSReplicaIndicesWithRemainingResources(
+		[]int{}, resources, getPCSReplicaIndex,
+	)
+	require.NoError(t, err)
+	assert.Nil(t, indices)
+	assert.Zero(t, callbackCalls)
+}
+
+// TestCollectPCSReplicaIndicesWithRemainingResourcesWithoutResources verifies
+// that nil and empty resource slices return no indices and invoke no callback.
+func TestCollectPCSReplicaIndicesWithRemainingResourcesWithoutResources(t *testing.T) {
+	t.Parallel()
+
+	callbackCalls := 0
+	getPCSReplicaIndex := func(resource *pcsReplicaIndexTestResource) (int, bool, error) {
+		callbackCalls++
+		return getPCSReplicaIndexForTestResource(resource)
+	}
+	var resources []pcsReplicaIndexTestResource
+
+	indices, err := CollectPCSReplicaIndicesWithRemainingResources(
+		[]int{0, 2}, resources, getPCSReplicaIndex,
+	)
+	require.NoError(t, err)
+	assert.Equal(t, []int{}, indices)
+
+	indices, err = CollectPCSReplicaIndicesWithRemainingResources(
+		[]int{0, 2}, []pcsReplicaIndexTestResource{}, getPCSReplicaIndex,
+	)
+	require.NoError(t, err)
+	assert.Equal(t, []int{}, indices)
+	assert.Zero(t, callbackCalls)
+}
+
+// TestCollectPCSReplicaIndicesWithRemainingResourcesReturnsSortedRequestedIndices
+// verifies sorting, deduplication, valid index zero, and independent filtering by
+// observation scope and requested indices. Neither input slice may be modified.
+func TestCollectPCSReplicaIndicesWithRemainingResourcesReturnsSortedRequestedIndices(t *testing.T) {
+	t.Parallel()
+
+	pcsReplicaIndices := []int{4, 2, 0, 6, 4}
+	resources := []pcsReplicaIndexTestResource{
+		{pcsReplicaIndex: 4, inScope: true},
+		{pcsReplicaIndex: 2, inScope: true},
+		{pcsReplicaIndex: 7, inScope: true},
+		{pcsReplicaIndex: 0, inScope: true},
+		{pcsReplicaIndex: 4, inScope: true},
+		{pcsReplicaIndex: 6, inScope: false},
+	}
+	pcsReplicaIndicesBefore := slices.Clone(pcsReplicaIndices)
+	resourcesBefore := slices.Clone(resources)
+
+	indices, err := CollectPCSReplicaIndicesWithRemainingResources(
+		pcsReplicaIndices, resources, getPCSReplicaIndexForTestResource,
+	)
+
+	require.NoError(t, err)
+	assert.Equal(t, []int{0, 2, 4}, indices)
+	assert.Equal(t, pcsReplicaIndicesBefore, pcsReplicaIndices)
+	assert.Equal(t, resourcesBefore, resources)
+}
+
+// TestCollectPCSReplicaIndicesWithRemainingResourcesExcludesResourcesOutsideScope
+// verifies that inScope=false excludes even requested indices, including zero.
+func TestCollectPCSReplicaIndicesWithRemainingResourcesExcludesResourcesOutsideScope(t *testing.T) {
+	t.Parallel()
+
+	resources := []pcsReplicaIndexTestResource{
+		{pcsReplicaIndex: 0, inScope: false},
+		{pcsReplicaIndex: 2, inScope: false},
+	}
+
+	indices, err := CollectPCSReplicaIndicesWithRemainingResources(
+		[]int{0, 2}, resources, getPCSReplicaIndexForTestResource,
+	)
+
+	require.NoError(t, err)
+	assert.Equal(t, []int{}, indices)
+}
+
+// TestCollectPCSReplicaIndicesWithRemainingResourcesDiscardsIndicesOnError
+// verifies that errors override either inScope value and discard all indices.
+// Finding every requested index must not skip errors from later resources.
+func TestCollectPCSReplicaIndicesWithRemainingResourcesDiscardsIndicesOnError(t *testing.T) {
+	t.Parallel()
+
+	callbackError := errors.New("PCS replica index resolution failed")
+	for _, inScope := range []bool{false, true} {
+		resources := []pcsReplicaIndexTestResource{
+			{pcsReplicaIndex: 2, inScope: true},
+			{pcsReplicaIndex: 4, inScope: true},
+			{pcsReplicaIndex: 7, inScope: inScope, err: callbackError},
+		}
+
+		indices, err := CollectPCSReplicaIndicesWithRemainingResources(
+			[]int{2, 4}, resources, getPCSReplicaIndexForTestResource,
+		)
+
+		assert.Same(t, callbackError, err, "inScope=%t", inScope)
+		assert.Nil(t, indices, "inScope=%t", inScope)
+	}
+}
+
+// pcsReplicaIndexTestResource supplies an index-resolution result for collector tests.
+type pcsReplicaIndexTestResource struct {
+	pcsReplicaIndex int
+	inScope         bool
+	err             error
+}
+
+// getPCSReplicaIndexForTestResource returns the fixture's index, scope flag, and error.
+func getPCSReplicaIndexForTestResource(resource *pcsReplicaIndexTestResource) (int, bool, error) {
+	return resource.pcsReplicaIndex, resource.inScope, resource.err
 }

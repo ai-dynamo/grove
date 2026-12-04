@@ -35,8 +35,10 @@ type State struct {
 	ScaleInReplicaIndices []int
 }
 
-// Result reports component observations and controls the remaining PCS component synchronization.
-// A result is usable only when Sync returns a nil error. The zero value continues without a retry.
+// Result controls the remaining PCS component synchronization.
+// A result is usable only when Sync returns a nil error.
+// Resource cleanup is observed separately after synchronization.
+// The zero value continues without a retry.
 type Result struct {
 	// RequeueAfter requests another reconciliation after the given positive duration.
 	// Nil means no retry is requested.
@@ -44,12 +46,4 @@ type Result struct {
 	// StopAndRequeue prevents dispatch of subsequent component groups.
 	// It requires a non-nil RequeueAfter and does not cancel tasks already running in the current group.
 	StopAndRequeue bool
-	// NotApplicable indicates that the component manages no resources for this PodCliqueSet, because the feature
-	// it manages is not configured for this PodCliqueSet. Such a component is excluded from per-replica cleanup
-	// coverage, so it neither confirms nor blocks the release of a scale-in replica index.
-	NotApplicable bool
-	// CleanedUpReplicaIndices lists the scale-in PCS replica indices from State.ScaleInReplicaIndices for which
-	// this component observes none of its managed replica-scoped resources. It is populated only when the
-	// component did work, that is when NotApplicable is false.
-	CleanedUpReplicaIndices []int
 }

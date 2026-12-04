@@ -54,6 +54,12 @@ const (
 	errCodeCreateOrPatchPodGang    grovecorev1beta1.ErrorCode = "ERR_CREATE_OR_PATCH_PODGANG"
 	errCodeResolveTopologyLevels   grovecorev1beta1.ErrorCode = "ERR_RESOLVE_TOPOLOGY_LEVELS"
 	errCodeUpdatePodGangStatus     grovecorev1beta1.ErrorCode = "ERR_UPDATE_PODGANG_STATUS"
+	errCodeGetPCSReplicaIndex      grovecorev1beta1.ErrorCode = "ERR_GET_PCS_REPLICA_INDEX"
+)
+
+var (
+	_ component.Operator[grovecorev1beta1.PodCliqueSet, pcssync.State, pcssync.Result] = (*_resource)(nil)
+	_ component.PCSReplicaResourceObserver                                             = (*_resource)(nil)
 )
 
 type _resource struct {
@@ -93,23 +99,67 @@ func (r _resource) GetExistingResourceNames(ctx context.Context, logger logr.Log
 	return k8sutils.FilterMapOwnedResourceNames(pcsObjMeta, podGangList.Items), nil
 }
 
+// ReplicaIndicesWithRemainingResources returns the requested PCS replica indices
+// that still have PodGangs controlled by the PCS. Terminating and legacy PodGangs
+// count as remaining. Pods and scheduler-created resources are outside this scope.
+func (r _resource) ReplicaIndicesWithRemainingResources(
+	ctx context.Context,
+	pcsObjectMeta metav1.ObjectMeta,
+	pcsReplicaIndices []int,
+) ([]int, error) {
+	if len(pcsReplicaIndices) == 0 {
+		return nil, nil
+	}
+
+	podGangs, err := componentutils.GetExistingPodGangs(ctx, r.client, pcsObjectMeta, pcsObjectMeta.Namespace)
+	if err != nil {
+		return nil, groveerr.WrapError(
+			err,
+			errCodeListPodGangs,
+			component.OperationObservePCSReplicaResources,
+			fmt.Sprintf("failed to list PodGangs for PodCliqueSet %v",
+				k8sutils.GetObjectKeyFromObjectMeta(pcsObjectMeta)),
+		)
+	}
+
+	return componentutils.CollectPCSReplicaIndicesWithRemainingResources(pcsReplicaIndices, podGangs, getPCSReplicaIndexForPodGang)
+}
+
+// getPCSReplicaIndexForPodGang resolves the PCS replica index of a PodGang already
+// selected by namespace, labels, and PCS controller UID.
+// Successful resolution returns inScope=true because it belongs to this
+// observation scope; requested-index membership is checked by the collector.
+func getPCSReplicaIndexForPodGang(podGang *groveschedulerv1alpha1.PodGang) (pcsReplicaIndex int, inScope bool, err error) {
+	pcsReplicaIndex, err = k8sutils.GetPodCliqueSetReplicaIndex(podGang.ObjectMeta)
+	if err != nil {
+		return 0, false, groveerr.WrapError(
+			err, errCodeGetPCSReplicaIndex, component.OperationObservePCSReplicaResources,
+			fmt.Sprintf("failed to get PCS replica index from PodGang %v", client.ObjectKeyFromObject(podGang)),
+		)
+	}
+	return pcsReplicaIndex, true, nil
+}
+
 // Sync creates, updates, or deletes PodGang resources to match the desired state.
 // NEW FLOW: PodGangs are created with empty podReferences before Pods are created.
-func (r _resource) Sync(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, state *pcssync.State) (pcssync.Result, error) {
+func (r _resource) Sync(
+	ctx context.Context,
+	logger logr.Logger,
+	pcs *grovecorev1beta1.PodCliqueSet,
+	state *pcssync.State,
+) (pcssync.Result, error) {
 	logger.V(1).Info("Syncing PodGang resources")
 	ss, err := r.prepareSyncFlow(ctx, logger, pcs, state)
 	if err != nil {
 		return pcssync.Result{}, err
 	}
 
-	pcsReplicaIndicesAwaitingResourceCleanup := ss.getScaleInPCSReplicaIndicesAwaitingPodGangCleanup()
 	syncResult := r.runSyncFlow(ctx, ss)
 	if syncResult.hasErrors() {
 		return pcssync.Result{}, syncResult.getAggregatedError()
 	}
-	result := pcssync.Result{
-		CleanedUpReplicaIndices: componentutils.ComputeCleanedUpReplicaIndices(state.ScaleInReplicaIndices, pcsReplicaIndicesAwaitingResourceCleanup),
-	}
+
+	result := pcssync.Result{}
 	if syncResult.podsPending {
 		result.RequeueAfter = new(constants.ComponentSyncRetryInterval)
 	}

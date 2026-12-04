@@ -15,23 +15,34 @@
 package podgang
 
 import (
+	"slices"
+	"strconv"
 	"testing"
+	"time"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	apicommonconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
 	configv1beta1 "github.com/ai-dynamo/grove/operator/api/config/v1beta1"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
+	"github.com/ai-dynamo/grove/operator/internal/constants"
+	"github.com/ai-dynamo/grove/operator/internal/controller/common/component"
+	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/sync"
+	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
 	"github.com/ai-dynamo/grove/operator/internal/scheduler"
 	testutils "github.com/ai-dynamo/grove/operator/test/utils"
 
 	groveschedulerv1alpha1 "github.com/ai-dynamo/grove/scheduler/api/core/v1alpha1"
+	"github.com/go-logr/logr"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
@@ -411,4 +422,422 @@ func TestBuildResource(t *testing.T) {
 // indexes pg.Labels / pg.Annotations after the mirror.
 func TestMirrorPCSMetadataNeverReturnsNil(t *testing.T) {
 	assert.NotNil(t, mirrorPCSMetadata(nil, nil, nil))
+}
+
+func TestReplicaIndicesWithRemainingResources(t *testing.T) {
+	t.Parallel()
+
+	pcs := testutils.NewPodCliqueSetBuilder("pcs", "default", "pcs-uid").Build()
+
+	testCases := []struct {
+		name                                        string
+		podGangs                                    []client.Object
+		wantPCSReplicaIndicesWithRemainingResources []int
+		wantErrorCode                               grovecorev1beta1.ErrorCode
+	}{
+		{
+			name: "no PodGangs",
+		},
+		{
+			name: "returns sorted requested indices without duplicates",
+			podGangs: []client.Object{
+				podGangForPCSReplica(pcs, 4, "100"),
+				podGangForPCSReplica(pcs, 1, "100"),
+				podGangForPCSReplica(pcs, 1, "200"),
+				podGangForPCSReplica(pcs, 3, "100"),
+			},
+			wantPCSReplicaIndicesWithRemainingResources: []int{1, 4},
+		},
+		{
+			name: "PodGang without epoch label remains present",
+			podGangs: []client.Object{
+				podGangForPCSReplica(pcs, 1, "100",
+					func(pg *groveschedulerv1alpha1.PodGang) {
+						delete(pg.Labels, apicommon.LabelEpoch)
+					}),
+			},
+			wantPCSReplicaIndicesWithRemainingResources: []int{1},
+		},
+		{
+			name: "terminating PodGang remains present",
+			podGangs: []client.Object{
+				podGangForPCSReplica(pcs, 1, "100",
+					func(pg *groveschedulerv1alpha1.PodGang) {
+						pg.DeletionTimestamp = new(metav1.NewTime(time.Unix(1, 0)))
+						pg.Finalizers = []string{"test.grove.io/hold"}
+					}),
+			},
+			wantPCSReplicaIndicesWithRemainingResources: []int{1},
+		},
+		{
+			name: "missing replica label prevents confirmation",
+			podGangs: []client.Object{
+				podGangForPCSReplica(pcs, 1, "100",
+					func(pg *groveschedulerv1alpha1.PodGang) {
+						delete(pg.Labels, apicommon.LabelPodCliqueSetReplicaIndex)
+					}),
+			},
+			wantErrorCode: errCodeGetPCSReplicaIndex,
+		},
+		{
+			name: "unlabeled legacy PodGang prevents confirmation",
+			podGangs: []client.Object{
+				podGangForPCSReplica(pcs, 1, "100",
+					func(pg *groveschedulerv1alpha1.PodGang) {
+						delete(pg.Labels, apicommon.LabelEpoch)
+						delete(pg.Labels, apicommon.LabelPodCliqueSetReplicaIndex)
+					}),
+			},
+			wantErrorCode: errCodeGetPCSReplicaIndex,
+		},
+		{
+			name: "malformed replica label prevents confirmation",
+			podGangs: []client.Object{
+				podGangForPCSReplica(pcs, 1, "100",
+					func(pg *groveschedulerv1alpha1.PodGang) {
+						pg.Labels[apicommon.LabelPodCliqueSetReplicaIndex] = "invalid"
+					}),
+			},
+			wantErrorCode: errCodeGetPCSReplicaIndex,
+		},
+		{
+			name: "excludes previous PCS owner before validating labels",
+			podGangs: []client.Object{
+				podGangForPCSReplica(pcs, 1, "100",
+					func(pg *groveschedulerv1alpha1.PodGang) {
+						pg.OwnerReferences[0].UID = "previous-pcs-uid"
+						delete(pg.Labels, apicommon.LabelPodCliqueSetReplicaIndex)
+					}),
+			},
+		},
+		{
+			name: "excludes non-controller owner reference",
+			podGangs: []client.Object{
+				podGangForPCSReplica(pcs, 1, "100",
+					func(pg *groveschedulerv1alpha1.PodGang) {
+						pg.OwnerReferences[0].Controller = new(false)
+					}),
+			},
+		},
+		{
+			name: "excludes missing owner reference",
+			podGangs: []client.Object{
+				podGangForPCSReplica(pcs, 1, "100",
+					func(pg *groveschedulerv1alpha1.PodGang) {
+						pg.OwnerReferences = nil
+					}),
+			},
+		},
+		{
+			name: "excludes another namespace",
+			podGangs: []client.Object{
+				podGangForPCSReplica(pcs, 1, "100",
+					func(pg *groveschedulerv1alpha1.PodGang) {
+						pg.Namespace = "other-namespace"
+					}),
+			},
+		},
+		{
+			name: "excludes another component",
+			podGangs: []client.Object{
+				podGangForPCSReplica(pcs, 1, "100",
+					func(pg *groveschedulerv1alpha1.PodGang) {
+						pg.Labels[apicommon.LabelComponentKey] = apicommon.LabelComponentNamePodGangMap
+					}),
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cl := testutils.NewTestClientBuilder().WithObjects(tc.podGangs...).Build()
+			operator := New(
+				cl, cl.Scheme(), record.NewFakeRecorder(10),
+				configv1beta1.TopologyAwareSchedulingConfiguration{},
+				defaultFakeSchedulerRegistry,
+			)
+			observer, ok := operator.(component.PCSReplicaResourceObserver)
+			require.True(t, ok)
+
+			pcsObjectMeta := *pcs.ObjectMeta.DeepCopy()
+			originalPCSObjectMeta := pcsObjectMeta.DeepCopy()
+			pcsReplicaIndices := []int{4, 0, 1, 4}
+			originalPCSReplicaIndices := slices.Clone(pcsReplicaIndices)
+
+			podGangsBeforeObservation := &groveschedulerv1alpha1.PodGangList{}
+			require.NoError(t, cl.List(t.Context(), podGangsBeforeObservation))
+
+			pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
+				t.Context(), pcsObjectMeta, pcsReplicaIndices,
+			)
+
+			podGangsAfterObservation := &groveschedulerv1alpha1.PodGangList{}
+			require.NoError(t, cl.List(t.Context(), podGangsAfterObservation))
+			assert.Equal(t, podGangsBeforeObservation, podGangsAfterObservation)
+			assert.Equal(t, *originalPCSObjectMeta, pcsObjectMeta)
+			assert.Equal(t, originalPCSReplicaIndices, pcsReplicaIndices)
+
+			if tc.wantErrorCode != "" {
+				var observationError *groveerr.GroveError
+				require.ErrorAs(t, err, &observationError)
+				assert.Equal(t, tc.wantErrorCode, observationError.Code)
+				assert.Equal(t, component.OperationObservePCSReplicaResources, observationError.Operation)
+				assert.NotNil(t, observationError.Cause)
+				assert.Nil(t, pcsReplicaIndicesWithRemainingResources)
+				return
+			}
+
+			require.NoError(t, err)
+			if len(tc.wantPCSReplicaIndicesWithRemainingResources) == 0 {
+				assert.Empty(t, pcsReplicaIndicesWithRemainingResources)
+				return
+			}
+			assert.Equal(t, tc.wantPCSReplicaIndicesWithRemainingResources, pcsReplicaIndicesWithRemainingResources)
+		})
+	}
+}
+
+func TestSyncDeletesUnlabeledLegacyPodGangs(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name         string
+		holdDeletion bool
+	}{
+		{name: "deletes unlabeled legacy PodGang"},
+		{name: "held legacy PodGang blocks confirmation until gone", holdDeletion: true},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			pcs := testutils.NewPodCliqueSetBuilder("pcs", "default", "pcs-uid").Build()
+			legacyPodGang := testutils.NewPodGangBuilder("pcs-0", pcs.Namespace).
+				WithLabels(apicommon.GetDefaultLabelsForPodCliqueSetManagedResources(pcs.Name)).
+				WithLabels(map[string]string{
+					apicommon.LabelComponentKey: apicommon.LabelComponentNamePodGang,
+				}).
+				WithOwnerReference(apicommonconstants.KindPodCliqueSet, pcs.Name, pcs.UID).
+				WithOptions(func(pg *groveschedulerv1alpha1.PodGang) {
+					if tc.holdDeletion {
+						pg.Finalizers = []string{"test.grove.io/hold"}
+					}
+				}).
+				Build()
+			cl := testutils.NewTestClientBuilder().WithObjects(legacyPodGang).Build()
+			operator := New(
+				cl, cl.Scheme(), record.NewFakeRecorder(10),
+				configv1beta1.TopologyAwareSchedulingConfiguration{},
+				defaultFakeSchedulerRegistry,
+			)
+			observer, ok := operator.(component.PCSReplicaResourceObserver)
+			require.True(t, ok)
+
+			pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(t.Context(), pcs.ObjectMeta, []int{0})
+			var observationError *groveerr.GroveError
+			require.ErrorAs(t, err, &observationError)
+			assert.Equal(t, errCodeGetPCSReplicaIndex, observationError.Code)
+			assert.Nil(t, pcsReplicaIndicesWithRemainingResources)
+
+			result, err := operator.Sync(
+				t.Context(), logr.Discard(), pcs,
+				&pcssync.State{ScaleInReplicaIndices: []int{0}},
+			)
+			require.NoError(t, err)
+			assert.Equal(t, pcssync.Result{}, result)
+
+			podGangKey := client.ObjectKeyFromObject(legacyPodGang)
+			if tc.holdDeletion {
+				terminatingPodGang := &groveschedulerv1alpha1.PodGang{}
+				require.NoError(t, cl.Get(t.Context(), podGangKey, terminatingPodGang))
+				require.NotNil(t, terminatingPodGang.DeletionTimestamp)
+
+				pcsReplicaIndicesWithRemainingResources, err = observer.ReplicaIndicesWithRemainingResources(
+					t.Context(), pcs.ObjectMeta, []int{0},
+				)
+				require.ErrorAs(t, err, &observationError)
+				assert.Equal(t, errCodeGetPCSReplicaIndex, observationError.Code)
+				assert.Nil(t, pcsReplicaIndicesWithRemainingResources)
+
+				terminatingPodGang.Finalizers = nil
+				require.NoError(t, cl.Update(t.Context(), terminatingPodGang))
+			}
+
+			err = cl.Get(t.Context(), podGangKey, &groveschedulerv1alpha1.PodGang{})
+			require.True(t, apierrors.IsNotFound(err), "expected legacy PodGang to be absent, got %v", err)
+
+			pcsReplicaIndicesWithRemainingResources, err = observer.ReplicaIndicesWithRemainingResources(
+				t.Context(), pcs.ObjectMeta, []int{0},
+			)
+			require.NoError(t, err)
+			assert.Empty(t, pcsReplicaIndicesWithRemainingResources)
+		})
+	}
+}
+
+func TestReplicaIndicesWithRemainingResourcesSkipsListingForEmptyPCSReplicaIndices(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name              string
+		pcsReplicaIndices []int
+	}{
+		{name: "nil PCS replica indices"},
+		{name: "empty PCS replica indices", pcsReplicaIndices: []int{}},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			pcs := testutils.NewPodCliqueSetBuilder("pcs", "default", "pcs-uid").Build()
+			cl := testutils.NewTestClientBuilder().
+				RecordErrorForObjectsMatchingLabels(
+					testutils.ClientMethodList,
+					client.ObjectKey{Namespace: pcs.Namespace},
+					groveschedulerv1alpha1.SchemeGroupVersion.WithKind("PodGangList"),
+					nil,
+					apierrors.NewServiceUnavailable("PodGang list must not be called"),
+				).
+				Build()
+			operator := New(
+				cl, cl.Scheme(), record.NewFakeRecorder(10),
+				configv1beta1.TopologyAwareSchedulingConfiguration{},
+				defaultFakeSchedulerRegistry,
+			)
+			observer, ok := operator.(component.PCSReplicaResourceObserver)
+			require.True(t, ok)
+
+			pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(t.Context(), pcs.ObjectMeta, tc.pcsReplicaIndices)
+			require.NoError(t, err)
+			assert.Empty(t, pcsReplicaIndicesWithRemainingResources)
+		})
+	}
+}
+
+func TestReplicaIndicesWithRemainingResourcesPropagatesListError(t *testing.T) {
+	t.Parallel()
+
+	pcs := testutils.NewPodCliqueSetBuilder("pcs", "default", "pcs-uid").Build()
+	listError := apierrors.NewServiceUnavailable("PodGang list failed")
+	cl := testutils.NewTestClientBuilder().
+		RecordErrorForObjectsMatchingLabels(
+			testutils.ClientMethodList,
+			client.ObjectKey{Namespace: pcs.Namespace},
+			groveschedulerv1alpha1.SchemeGroupVersion.WithKind("PodGangList"),
+			nil,
+			listError,
+		).
+		Build()
+	operator := New(
+		cl, cl.Scheme(), record.NewFakeRecorder(10),
+		configv1beta1.TopologyAwareSchedulingConfiguration{},
+		defaultFakeSchedulerRegistry,
+	)
+	observer, ok := operator.(component.PCSReplicaResourceObserver)
+	require.True(t, ok)
+
+	pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
+		t.Context(), pcs.ObjectMeta, []int{0},
+	)
+
+	var observationError *groveerr.GroveError
+	require.ErrorAs(t, err, &observationError)
+	assert.Equal(t, errCodeListPodGangs, observationError.Code)
+	assert.Equal(t, component.OperationObservePCSReplicaResources, observationError.Operation)
+	assert.ErrorIs(t, observationError.Cause, listError)
+	assert.Nil(t, pcsReplicaIndicesWithRemainingResources)
+}
+
+func TestSyncRequeuesForPendingPodsWhileDeletingExcessPodGangs(t *testing.T) {
+	t.Parallel()
+
+	pcs := testutils.NewPodCliqueSetBuilder("pcs", "default", "pcs-uid").
+		WithPodCliqueSetGenerationHash(new("current-generation")).
+		WithPodCliqueTemplateSpec(
+			testutils.NewPodCliqueTemplateSpecBuilder("worker").
+				WithReplicas(1).
+				WithMinAvailable(1).
+				Build(),
+		).
+		Build()
+	pclq := testutils.NewPodCliqueBuilder(pcs.Name, pcs.UID, "worker", pcs.Namespace, 1).Build()
+	entry := testutils.NewPodGangEntryBuilder(*pcs.Status.CurrentGenerationHash, "100").
+		WithRole(grovecorev1beta1.PodGangEntryRoleAnchor).
+		WithPodCliques(map[string]int32{"worker": 1}).
+		Build()
+	pgm := testutils.NewPodGangMapBuilder(pcs.Name, pcs.Namespace, pcs.UID, 1).WithEntries(entry).Build()
+	excessPodGang := podGangForPCSReplica(pcs, 0, "50")
+	cl := testutils.NewTestClientBuilder().
+		WithObjects(pclq, pgm, excessPodGang).
+		WithStatusSubresource(&groveschedulerv1alpha1.PodGang{}).
+		Build()
+	operator := New(
+		cl, cl.Scheme(), record.NewFakeRecorder(10),
+		configv1beta1.TopologyAwareSchedulingConfiguration{},
+		defaultFakeSchedulerRegistry,
+	)
+	state := &pcssync.State{
+		ExpectedReplicaIndices: []int{1},
+		ScaleInReplicaIndices:  []int{0},
+	}
+
+	result, err := operator.Sync(t.Context(), logr.Discard(), pcs, state)
+
+	require.NoError(t, err)
+	assert.Equal(t, pcssync.Result{
+		RequeueAfter: new(constants.ComponentSyncRetryInterval),
+	}, result)
+
+	err = cl.Get(
+		t.Context(), client.ObjectKeyFromObject(excessPodGang),
+		&groveschedulerv1alpha1.PodGang{},
+	)
+	require.True(t, apierrors.IsNotFound(err), "expected excess PodGang to be absent, got %v", err)
+
+	pendingPodGangName := apicommon.GenerateAnchorPodGangName(apicommon.ResourceNameReplica{Name: pcs.Name, Replica: 1}, entry.Epoch)
+	pendingPodGang := &groveschedulerv1alpha1.PodGang{}
+	require.NoError(t, cl.Get(t.Context(), client.ObjectKey{
+		Namespace: pcs.Namespace,
+		Name:      pendingPodGangName,
+	}, pendingPodGang))
+	assert.True(t, meta.IsStatusConditionFalse(
+		pendingPodGang.Status.Conditions,
+		string(groveschedulerv1alpha1.PodGangConditionTypeInitialized),
+	))
+	require.Len(t, pendingPodGang.Spec.PodGroups, 1)
+	assert.Empty(t, pendingPodGang.Spec.PodGroups[0].PodReferences)
+
+	observer, ok := operator.(component.PCSReplicaResourceObserver)
+	require.True(t, ok)
+	pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(t.Context(), pcs.ObjectMeta, []int{0, 1})
+	require.NoError(t, err)
+	assert.Equal(t, []int{1}, pcsReplicaIndicesWithRemainingResources)
+	assert.Equal(t, []int{1}, state.ExpectedReplicaIndices)
+	assert.Equal(t, []int{0}, state.ScaleInReplicaIndices)
+}
+
+func podGangForPCSReplica(
+	pcs *grovecorev1beta1.PodCliqueSet,
+	pcsReplicaIndex int,
+	epoch string,
+	options ...func(*groveschedulerv1alpha1.PodGang),
+) *groveschedulerv1alpha1.PodGang {
+	podGangName := apicommon.GenerateAnchorPodGangName(
+		apicommon.ResourceNameReplica{Name: pcs.Name, Replica: pcsReplicaIndex},
+		epoch,
+	)
+	return testutils.NewPodGangBuilder(podGangName, pcs.Namespace).
+		WithLabels(apicommon.GetDefaultLabelsForPodCliqueSetManagedResources(pcs.Name)).
+		WithLabels(map[string]string{
+			apicommon.LabelComponentKey:             apicommon.LabelComponentNamePodGang,
+			apicommon.LabelPodCliqueSetReplicaIndex: strconv.Itoa(pcsReplicaIndex),
+			apicommon.LabelEpoch:                    epoch,
+		}).
+		WithOwnerReference(apicommonconstants.KindPodCliqueSet, pcs.Name, pcs.UID).
+		WithOptions(options...).
+		Build()
 }
