@@ -95,7 +95,7 @@ pod/simple1-0-sga-0-pcc-g8rg8         1/1     Running   0          33s
 pod/simple1-0-sga-0-pcc-hx4zn         1/1     Running   0          33s
 ```
 
-**Key observation:** Notice all pods reached `Running` state together - that's gang scheduling! Grove ensured all pods were scheduled before starting any of them.
+**Key observation:** This sample doesn't set a `schedulerName`, so it runs on the default Kubernetes scheduler, which places pods one at a time. Grove still created every component from one PodCliqueSet and grouped the pods into a PodGang. With a gang-scheduling backend (see [Supported Schedulers](installation.md#supported-schedulers)), the scheduler places each PodGang's required pods together or not at all.
 
 ## Step 4: Scale a PodCliqueScalingGroup
 
@@ -202,7 +202,7 @@ Now that you understand the basics, explore:
 ## Troubleshooting
 
 ### Pods stuck in Pending
-- Check PodGang status: `kubectl describe pg simple1-0`
+- Check PodGang status: find the name with `kubectl get pg`, then run `kubectl describe pg <name>`
 - Ensure your cluster has enough resources for gang scheduling
 
 ### Auto-scaling not working
