@@ -332,6 +332,7 @@ func (r _resource) buildNonAnchorPodGangInfos(ss *syncState, pcsReplicaIndex int
 // buildPCLQInfosAndTopoConstraintsForPCSGReplica builds the pclqInfo entries and optional group-level
 // topology constraint for a single PodCliqueScalingGroup replica index. It returns an error when the
 // PodCliqueScalingGroup references a clique that does not exist in the PodCliqueSet.
+// Replica counts and minima come from existing PodCliques, falling back to the template when absent.
 func buildPCLQInfosAndTopoConstraintsForPCSGReplica(ss *syncState, pcsReplicaIndex int, pcsgConfig grovecorev1beta1.PodCliqueScalingGroupConfig, pcsgReplicaIndex int32) ([]pclqInfo, *groveschedulerv1alpha1.TopologyConstraintGroupConfig, error) {
 	pcsgFQN := apicommon.GeneratePodCliqueScalingGroupName(apicommon.ResourceNameReplica{Name: ss.pcs.Name, Replica: pcsReplicaIndex}, pcsgConfig.Name)
 	pclqFQNs := make([]string, 0, len(pcsgConfig.CliqueNames))
@@ -343,13 +344,15 @@ func buildPCLQInfosAndTopoConstraintsForPCSGReplica(ss *syncState, pcsReplicaInd
 		}
 		pclqFQN := apicommon.GeneratePodCliqueName(apicommon.ResourceNameReplica{Name: pcsgFQN, Replica: int(pcsgReplicaIndex)}, cliqueName)
 		replicas := pclqTemplateSpec.Spec.Replicas
+		minAvailable := *pclqTemplateSpec.Spec.MinAvailable
 		if pclq, exists := ss.existingPCLQByName[pclqFQN]; exists {
 			replicas = pclq.Spec.Replicas
+			minAvailable = *pclq.Spec.MinAvailable
 		}
 		pi := pclqInfo{
 			fqn:          pclqFQN,
 			replicas:     replicas,
-			minAvailable: *pclqTemplateSpec.Spec.MinAvailable,
+			minAvailable: minAvailable,
 			isStandalone: false,
 		}
 		pi.topologyConstraint = createTopologyPackConstraint(ss, types.NamespacedName{Namespace: ss.pcs.Namespace, Name: pclqFQN}, pclqTemplateSpec.TopologyConstraint)

@@ -2058,7 +2058,7 @@ func TestBuildAdditionalLabelsFromPodGangEntry(t *testing.T) {
 }
 
 // TestBuildPCLQInfosAndTopoConstraintsForPCSGReplica verifies that pclqInfo entries
-// for live PCLQs contain the correct number of replicas.
+// use existing PodClique replica counts and minima, with template fallback when absent.
 func TestBuildPCLQInfosAndTopoConstraintsForPCSGReplica(t *testing.T) {
 	const (
 		pcsName   = "test-pcs"
@@ -2086,22 +2086,25 @@ func TestBuildPCLQInfosAndTopoConstraintsForPCSGReplica(t *testing.T) {
 
 	makePCLQ := func(templateName string, replicas int32) grovecorev1beta1.PodClique {
 		pclqFQN := apicommon.GeneratePodCliqueName(apicommon.ResourceNameReplica{Name: pcsgFQN, Replica: 0}, templateName)
-		return grovecorev1beta1.PodClique{ObjectMeta: metav1.ObjectMeta{Name: pclqFQN, Namespace: namespace}, Spec: grovecorev1beta1.PodCliqueSpec{Replicas: replicas}}
+		return grovecorev1beta1.PodClique{ObjectMeta: metav1.ObjectMeta{Name: pclqFQN, Namespace: namespace}, Spec: grovecorev1beta1.PodCliqueSpec{Replicas: replicas, MinAvailable: ptr.To(int32(1))}}
 	}
 
 	tests := []struct {
-		name             string
-		existingPCLQs    []grovecorev1beta1.PodClique
-		expectedReplicas []int32
+		name                 string
+		existingPCLQs        []grovecorev1beta1.PodClique
+		expectedReplicas     []int32
+		expectedMinAvailable []int32
 	}{
 		{
-			name:             "missing cliques sets replicas from template",
-			expectedReplicas: []int32{3},
+			name:                 "missing PodClique uses template replica count and minimum",
+			expectedReplicas:     []int32{3},
+			expectedMinAvailable: []int32{2},
 		},
 		{
-			name:             "present clique sets replica",
-			existingPCLQs:    []grovecorev1beta1.PodClique{makePCLQ("worker", 5)},
-			expectedReplicas: []int32{5},
+			name:                 "existing PodClique overrides template replica count and minimum",
+			existingPCLQs:        []grovecorev1beta1.PodClique{makePCLQ("worker", 5)},
+			expectedReplicas:     []int32{5},
+			expectedMinAvailable: []int32{1},
 		},
 	}
 	for _, tt := range tests {
@@ -2117,6 +2120,8 @@ func TestBuildPCLQInfosAndTopoConstraintsForPCSGReplica(t *testing.T) {
 
 			actualReplicas := lo.Map(actual, func(p pclqInfo, _ int) int32 { return p.replicas })
 			assert.ElementsMatch(t, tt.expectedReplicas, actualReplicas)
+			actualMinAvailable := lo.Map(actual, func(p pclqInfo, _ int) int32 { return p.minAvailable })
+			assert.ElementsMatch(t, tt.expectedMinAvailable, actualMinAvailable)
 		})
 	}
 }
