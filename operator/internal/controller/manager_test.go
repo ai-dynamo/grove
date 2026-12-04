@@ -381,6 +381,9 @@ func TestCreateManagerOptions(t *testing.T) {
 			assert.True(t, found, "expected cache.ByObject to contain an entry for %s", typeName)
 		}
 
+		// The manager client reads Secrets from the API server and not from the cache.
+		assert.Equal(t, client.Options{Cache: &client.CacheOptions{DisableFor: []client.Object{&corev1.Secret{}}}}, opts.Client)
+
 		// Verify the selector matches grove-managed resources and rejects others
 		assert.True(t, expectedSelector.Matches(labels.Set{apicommon.LabelManagedByKey: apicommon.LabelManagedByValue}))
 		assert.False(t, expectedSelector.Matches(labels.Set{}))
