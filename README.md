@@ -142,7 +142,7 @@ Make Grove easy to upgrade, inspect, and run at scale.
 - ✅ Automated CRD upgrades ([GREP-436](docs/proposals/436-crd-upgrader/README.md))
 - 🚧 `kubectl-grove` CLI and agent skills ([GREP-373](https://github.com/ai-dynamo/grove/issues/373))
 - 🚧 Observability: gated-pod reasons, workload metrics, dashboards ([#904](https://github.com/ai-dynamo/grove/issues/904))
-- 🚧 Larger-scale deployments ([#940](https://github.com/ai-dynamo/grove/issues/940))
+- 🚧 Larger-scale deployment testing ([#940](https://github.com/ai-dynamo/grove/issues/940))
 - 🔭 Snapshot capture and restore ([GREP-1020](https://github.com/ai-dynamo/grove/issues/1020))
 
 Have a use case that isn't covered? Open a [GitHub Issue](https://github.com/ai-dynamo/grove/issues) or start a [discussion](https://github.com/ai-dynamo/grove/discussions).
