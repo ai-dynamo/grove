@@ -399,6 +399,9 @@ func Test_VUPG4_MinAvailableChangeAfterLegacyUpgrade(t *testing.T) {
 			group := &beforePCS.Spec.Template.PodCliqueScalingGroupConfigs[0]
 			require.Equal(t, "sg-x", group.Name)
 			require.NotNil(t, group.RollingUpdate)
+			// Simulate a user explicitly raising the disruption budget before increasing MinAvailable.
+			// The old webhook persisted MaxUnavailable=1. Leaving it unchanged would cause the later
+			// Coherent MinAvailable=2 update to fail validation.
 			group.RollingUpdate.MaxUnavailable = new(int32(2))
 			require.NoError(t, tc.Client.Patch(tc.Ctx, beforePCS, client.MergeFrom(original)))
 			require.NotNil(t, beforePCS.Status.CurrentGenerationHash)

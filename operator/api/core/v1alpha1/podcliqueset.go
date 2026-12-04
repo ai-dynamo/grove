@@ -311,17 +311,21 @@ type PodCliqueSetReplicaReplacementProgress struct {
 // the OnDelete strategy, where the PodCliqueSet validating webhook rejects it if set. Defaulting
 // never clears it, so removing it when switching to OnDelete is left to the consumer.
 type RollingUpdateConfiguration struct {
-	// MaxUnavailable is the maximum number of pods (for a standalone PodClique) or
-	// PodCliqueScalingGroup replicas (for a PCSG) that may be unavailable at any moment during an
-	// update of this component, measured against the component's desired count.
+	// MaxUnavailable is the maximum number of replicas of a resource that may be unavailable
+	// at any moment during an update, measured against the desired replica count.
 	//
-	// Defaulting:
-	//   - RollingRecreate: defaults to 1.
-	//   - OnDelete: not defaulted. Defaulting never clears a RollingUpdateConfiguration that is set. The validating
-	//     webhook rejects it instead, so the consumer must remove it when switching to OnDelete.
+	// When omitted, this field remains unset in the resource. The operator resolves its
+	// effective value at runtime:
+	//   - RollingRecreate: 1.
+	//   - Coherent: the component's minAvailable.
+	//
+	// A stored value takes precedence, including defaults persisted by older webhooks.
+	// Grove cannot distinguish those defaults from user-configured values. Remove the
+	// stored value to use the runtime default.
 	//
 	// Validation:
 	//   - When set, must be greater than 0.
+	//   - Coherent: must not be less than the component's minAvailable.
 	//   - OnDelete: RollingUpdate must not be set. The PodCliqueSet validating webhook rejects a
 	//     RollingUpdateConfiguration on any component when the strategy is OnDelete.
 	// +optional
