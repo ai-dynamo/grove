@@ -24,7 +24,7 @@ The following table shows how Grove resources map to Kueue resources:
 
 Before using the Kueue backend, ensure your cluster meets the following requirements:
 
-1. **Grove operator** deployed via Helm with the Kueue backend enabled. This guide was tested with chart version `v0.0.0-ga672f26`, a build of `main`. Release `v0.2.1-beta1` and earlier do not support [Workload Priority](#workload-priority). See [Enabling the Feature](#enabling-the-feature).
+1. **Grove operator** deployed via Helm with the Kueue backend enabled. This guide was tested with chart version `v0.0.0-gc189b42`, a build of `main`. Release `v0.2.1-beta1` and earlier do not support [Workload Priority](#workload-priority) or [leader and worker grouping](#placing-a-leader-and-its-workers-together). See [Enabling the Feature](#enabling-the-feature).
 2. **Kueue v0.20.1** installed. See the [Kueue installation guide](https://kueue.sigs.k8s.io/docs/installation/).
 3. **The Kueue `pod` integration** enabled. Grove submits its Pods through Kueue's [plain Pod integration](https://kueue.sigs.k8s.io/docs/tasks/run/plain_pods/). Kueue enables this integration by default.
 4. **The PCS namespace managed by Kueue.** Kueue holds Pods back only in namespaces that match its `managedJobsNamespaceSelector`. By default, the selector matches every namespace except `kube-system` and the namespace that Kueue runs in. Pods in a namespace that the selector does not match start without waiting for quota.
@@ -113,7 +113,7 @@ This list replaces the chart's default profiles. Keep any other profile that you
 Deploy or upgrade Grove with this configuration:
 
 ```bash
-helm upgrade -i grove oci://ghcr.io/ai-dynamo/grove/grove-charts --version v0.0.0-ga672f26 \
+helm upgrade -i grove oci://ghcr.io/ai-dynamo/grove/grove-charts --version v0.0.0-gc189b42 \
   --set 'config.scheduler.profiles[0].name=default-scheduler' \
   --set 'config.scheduler.profiles[1].name=kueue'
 ```
@@ -148,7 +148,24 @@ Use a scheduler that honors [Pod scheduling gates](https://kubernetes.io/docs/co
 
 ### Allowing Kueue Through the Grove Authorizer
 
-If the Grove authorizer is enabled (`config.authorizer.enabled`), it rejects updates to Grove-managed Pods from users that are not in `config.authorizer.exemptServiceAccountUserNames`. Kueue updates the Pods to remove its scheduling gates and set node selectors, so add the Kueue controller's service account to the list. For a Kueue Helm release in `kueue-system`, it is `system:serviceaccount:kueue-system:kueue-controller-manager`. Your list replaces the chart's default list, so keep the default entries.
+If the Grove authorizer is enabled (`config.authorizer.enabled`), it rejects updates to Grove-managed Pods from users that are not in `config.authorizer.exemptServiceAccountUserNames`. Kueue updates the Pods to remove its scheduling gates and set node selectors, so add the Kueue controller's service account to the list. For a Kueue Helm release in `kueue-system`, it is `system:serviceaccount:kueue-system:kueue-controller-manager`. Your list replaces the chart's default list, so keep the default entries:
+
+```yaml
+config:
+  authorizer:
+    enabled: true
+    exemptServiceAccountUserNames:
+      # Chart defaults
+      - system:serviceaccount:kube-system:generic-garbage-collector
+      - system:serviceaccount:kube-system:horizontal-pod-autoscaler
+      - system:kube-controller-manager
+      - system:serviceaccount:kai-scheduler:pod-grouper
+      - system:serviceaccount:kai-scheduler:binder
+      # Kueue controller
+      - system:serviceaccount:kueue-system:kueue-controller-manager
+```
+
+Without the Kueue entry, the Pods stay `SchedulingGated` after Kueue admits their Workload, and the Kueue controller logs `admission webhook "authorizer.webhooks.grove.io" denied the request`. Kueue backs off between retries, so Pods that were denied before you add the entry can stay gated for several minutes afterwards.
 
 ### Validation Behavior
 
@@ -170,7 +187,56 @@ Grove rejects a PCS that does not set the label. It also rejects an update that 
 
 A PCS sets the priority of its Workloads with the `kueue.x-k8s.io/priority-class` label, which names a Kueue [WorkloadPriorityClass](https://kueue.sigs.k8s.io/docs/concepts/workload_priority_class/). Kueue orders and preempts Workloads by this priority, according to the ClusterQueue's `preemption` settings.
 
-Create the WorkloadPriorityClass before the PCS. Until it exists, Grove creates neither the Workloads nor the Pods of the PCS, and the operator logs `Failed to SyncPodGang`.
+A WorkloadPriorityClass is not a Kubernetes [PriorityClass](https://kubernetes.io/docs/concepts/scheduling-eviction/pod-priority-preemption/). The two act at different stages:
+
+| | WorkloadPriorityClass | Kubernetes PriorityClass |
+|---|---|---|
+| Set with | `kueue.x-k8s.io/priority-class` label on the PCS | `priorityClassName` in the PodClique's `podSpec` |
+| Sets | Workload `spec.priority` | Pod `spec.priority` |
+| Used by | Kueue, for queue order and for preempting Workloads to free quota | The scheduler, for preempting Pods to free nodes, and the kubelet, for node-pressure eviction |
+
+Grove does not derive the Workload priority from the Pods' PriorityClass. A PCS without the label has Workloads with no priority, which Kueue treats as 0, even if its Pods have a high PriorityClass. The label does not change the priority of the Pods. Set both if you need both.
+
+For example, the following classes let a production PCS preempt a batch PCS:
+
+```yaml
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: WorkloadPriorityClass
+metadata:
+  name: batch
+value: 100
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: WorkloadPriorityClass
+metadata:
+  name: production
+value: 1000
+```
+
+Kueue preempts within a ClusterQueue only if the ClusterQueue allows it. Add a `preemption` policy to the `cluster-queue` from [Setting Up Kueue Queues](#setting-up-kueue-queues):
+
+```yaml
+spec:
+  preemption:
+    withinClusterQueue: LowerPriority
+```
+
+Label each PCS with its class:
+
+```yaml
+apiVersion: grove.io/v1beta1
+kind: PodCliqueSet
+metadata:
+  name: my-batch-job
+  namespace: default
+  labels:
+    kueue.x-k8s.io/queue-name: user-queue
+    kueue.x-k8s.io/priority-class: batch
+```
+
+If a `batch` PCS uses the quota when a `production` PCS arrives, Kueue evicts the `batch` Workload and deletes its Pods. The `production` Workload is then admitted. The `batch` Workload waits in the queue, with new gated Pods, until quota is free again. A PCS without the label cannot preempt the `batch` PCS, even if its Pods have a higher Kubernetes PriorityClass.
+
+Create the [WorkloadPriorityClass](https://kueue.sigs.k8s.io/docs/concepts/workload_priority_class/) before the PCS. Until it exists, Grove creates neither the Workloads nor the Pods of the PCS, and the operator logs `Failed to SyncPodGang`.
 
 Changing the label to another class updates the priority of the existing Workloads in place, without restarting their Pods. Adding or removing the label also updates Workloads that have not reserved quota. Kueue does not allow adding or removing the class of a Workload that has reserved quota, so Grove leaves such a Workload unchanged. Workloads that Grove creates later follow the label.
 
@@ -254,7 +320,33 @@ While a ResourceFlavor references the Kueue Topology, Kueue blocks its deletion,
 
 Grove resolves the topology request of each PodClique separately for `required` and `preferred`. For each, it uses the PodClique's own `topologyConstraint`, else its PCSG's, else the PCS's. Grove translates the domain to the node label key from the ClusterTopologyBinding. The key becomes the PodSet's `topologyRequest.required` or `topologyRequest.preferred`. Grove also adds it to the Pods as the `kueue.x-k8s.io/podset-required-topology` or `kueue.x-k8s.io/podset-preferred-topology` annotation.
 
-Kueue chooses a topology domain for each PodSet independently. A PCS-level or PCSG-level constraint therefore packs each PodClique into one domain of the requested level. Different PodCliques of the same PodGang can land in different domains.
+By default, Kueue chooses a topology domain for each PodSet independently. A PCS-level or PCSG-level constraint therefore packs each PodClique into one domain of the requested level. Different PodCliques of the same PodGang can land in different domains. To place a leader and its workers in one domain, see [Placing a Leader and Its Workers Together](#placing-a-leader-and-its-workers-together).
+
+A PodClique that resolves no topology domain can still ask Kueue for topology-aware placement without a domain constraint. This matters in a ClusterQueue that has flavors both with and without a Topology. In a ClusterQueue whose flavors all have a Topology, Kueue already places every PodSet this way. Set the `kueue.x-k8s.io/podset-unconstrained-topology: "true"` annotation on the PodClique template, in `cliques[].annotations`. Grove sets `topologyRequest.unconstrained: true` on the PodSet and adds the annotation to the Pods. Kueue reads this annotation from Pods only for Workloads that it builds itself, so Grove must copy it to the prebuilt Workload. Grove ignores the annotation on a PodClique that resolves a `required` or `preferred` domain.
+
+### Placing a Leader and Its Workers Together
+
+A PCSG replica such as a tensor-parallel model instance has a leader PodClique and a worker PodClique that must share a domain, such as a rack. Kueue can place two PodSets as one group when they share a `podSetGroupName`. Grove sets it when the `enablePodSetGroupTopology` option of the `kueue` profile is enabled. The option is off by default:
+
+```yaml
+config:
+  scheduler:
+    profiles:
+      - name: default-scheduler
+      - name: kueue
+        config:
+          enablePodSetGroupTopology: true
+```
+
+With the option enabled, Grove gives the PodSets of each replica of a PCSG that has a `pack` constraint the same `podSetGroupName`. Kueue then places each replica in one domain of the requested level. Different replicas can land in different domains.
+
+Kueue can place a group only in the following shape:
+
+- The PCSG has at most two PodCliques.
+- If it has two, one of them, the leader, has `replicas: 1`.
+- No PodClique of the PCSG sets a constraint of its own that differs from the PCSG's.
+
+Grove rejects a PCS whose PCSG requires a domain (`pack.required`) but does not have this shape, so a required constraint is never weakened. A PCSG that only prefers a domain (`pack.preferred`) is admitted with a warning, and Kueue places its PodCliques independently. A PCS created while the option was disabled can still be updated, with a warning, if the update does not add the problem. The option does not group PodCliques under a PCS-level constraint only. Each of them is still placed independently.
 
 ## Usage Examples
 
@@ -430,9 +522,9 @@ spec:
 
 See [Partial Admission](#partial-admission) for how Kueue counts the quota.
 
-### Packing Workers into a Rack
+### Packing a Model Instance into a Rack
 
-The following example packs the workers of each model instance into one rack. It uses the `gpu-fabric` ClusterTopologyBinding from [Define a Cluster Topology](topology-aware-scheduling.md#define-a-cluster-topology). It also needs the topology-aware placement items in [Prerequisites and Constraints](#prerequisites-and-constraints).
+The following example packs the leader and the workers of each model instance into one rack. It uses the `gpu-fabric` ClusterTopologyBinding from [Define a Cluster Topology](topology-aware-scheduling.md#define-a-cluster-topology). It also needs the topology-aware placement items in [Prerequisites and Constraints](#prerequisites-and-constraints).
 
 Create a ResourceFlavor that is bound to the `gpu-fabric` Kueue Topology, with a ClusterQueue and a LocalQueue that use it. Save the manifest as `tas-queues.yaml`:
 
@@ -473,7 +565,7 @@ spec:
 
 Kueue requires at least one entry in `nodeLabels` when `topologyName` is set. Set it to a label that selects the nodes in the topology.
 
-The following PCS runs two model instances, each with a leader and three workers. The `worker` PodClique requires its Pods to share a rack. Kueue places each `leader` Pod independently, as described in [Topology-Aware Placement](#topology-aware-placement).
+The following PCS runs two model instances, each with a leader and three workers. The `model-instance` PCSG requires each instance to share a rack. With [`enablePodSetGroupTopology`](#placing-a-leader-and-its-workers-together) enabled, Kueue places the leader and the workers of each instance in one rack. Without it, Kueue packs the leader and the workers each into a rack of their own, which can differ.
 
 ```yaml
 apiVersion: grove.io/v1beta1
@@ -502,10 +594,6 @@ spec:
                     cpu: 10m
                     memory: 32Mi
       - name: worker
-        topologyConstraint:
-          topologyName: gpu-fabric
-          pack:
-            required: rack
         spec:
           roleName: worker
           replicas: 3
@@ -524,6 +612,10 @@ spec:
         cliqueNames: [leader, worker]
         replicas: 2
         minAvailable: 2
+        topologyConstraint:
+          topologyName: gpu-fabric
+          pack:
+            required: rack
 ```
 
 Apply both manifests:
@@ -676,6 +768,7 @@ The Kueue backend rejects a PCS that breaks any of the following rules when you 
 - **At most one standalone PodClique can set `minAvailable` lower than `replicas`.** It is the only PodSet that can use Kueue's `minCount`.
 - **A PodClique cannot set `autoScalingConfig`.** See [Scaling a PodClique](#scaling-a-podclique).
 - **The PodGang of a PCS replica can have at most 18 PodGroups.** Kueue v0.20.1 allows at most 18 PodSets per Workload. The PodGang has one PodGroup for each standalone PodClique, plus one for each PodClique of each PCSG replica up to `minAvailable`.
+- **With `enablePodSetGroupTopology`, a PCSG with `pack.required` must have a shape that Kueue can place as one group.** See [Placing a Leader and Its Workers Together](#placing-a-leader-and-its-workers-together).
 - **A PodClique cannot resolve both a required and a preferred topology domain.** Kueue rejects a Pod with more than one topology annotation. Inherited constraints count. For example, a PCS-level `pack.required: rack` with a PodClique-level `pack.preferred: host` is rejected, as in the [Preferred Host Packing](topology-aware-scheduling.md#preferred-host-packing) example.
 
 ### Other Limitations
@@ -683,6 +776,6 @@ The Kueue backend rejects a PCS that breaks any of the following rules when you 
 - **The `Coherent` update strategy is not supported.** A Coherent update splits the Pods of a PodClique across PodGroups in several PodGangs, but Grove sizes each of their PodSets for the full PodClique. Grove does not reject the strategy at admission. If an update changes only some PodCliques, the old Workload keeps counting the Pods that moved and never becomes ready, so `waitForPodsReady` evicts it repeatedly and restarts the PodCliques that did not change. Use the default `RollingRecreate` strategy or `OnDelete`.
 - **Do not change PodClique `replicas` in the PCS template.** Grove does not apply the change to existing PodCliques. The Kueue backend still uses the new value for the Workloads and Pods that Grove creates later, so they no longer match the running PodCliques.
 - **An existing PCS cannot move to the Kueue backend.** `schedulerName` is immutable on a PCS, and the queue label cannot be added later. Recreate the PCS with `schedulerName: kueue` in every PodClique and with the queue label. See [Selecting the Backend](#selecting-the-backend) for a PCS that omits `schedulerName`.
-- **Kueue places each PodClique independently.** A topology constraint cannot keep the PodCliques of a PodGang in one domain. See [Topology-Aware Placement](#topology-aware-placement).
+- **Kueue places each PodClique independently, except a leader and its workers.** With `enablePodSetGroupTopology`, a PCSG with a single-Pod leader and one worker PodClique is placed in one domain. Any other set of PodCliques cannot be kept in one domain. See [Placing a Leader and Its Workers Together](#placing-a-leader-and-its-workers-together).
 - **Partial admission undercounts quota.** See [Partial Admission](#partial-admission).
 - **No gang scheduling at bind time.** Kueue reserves quota for a whole Workload at once. The scheduler then binds each Pod on its own. If nodes change between admission and binding, some Pods of an admitted Workload can stay pending until `waitForPodsReady` evicts the Workload.
