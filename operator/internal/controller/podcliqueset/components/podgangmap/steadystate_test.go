@@ -383,6 +383,99 @@ func TestSyncEntries(t *testing.T) {
 	}
 }
 
+// TestReconcileEntriesScalesStandalonePodCliqueDuringReplicaRecreation verifies that a
+// waiting replica follows its live PodClique count without changing its entry's generation or identity.
+func TestReconcileEntriesScalesStandalonePodCliqueDuringReplicaRecreation(t *testing.T) {
+	t.Parallel()
+
+	const (
+		cliqueName             = "clq-a"
+		waitingPCSReplicaIndex = 1
+	)
+
+	tests := []struct {
+		name     string
+		replicas int32
+	}{
+		{name: "scale out a waiting replica", replicas: 5},
+		{name: "scale in a waiting replica", replicas: 2},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			startedAt := metav1.NewTime(time.Unix(100, 0))
+			pcs := testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, testPCSUID).
+				WithReplicas(2).
+				WithPodCliqueTemplateSpec(
+					testutils.NewPodCliqueTemplateSpecBuilder(cliqueName).
+						WithReplicas(3).
+						WithMinAvailable(2).
+						Build(),
+				).
+				WithPodCliqueSetGenerationHash(new("S1")).
+				WithAppliedSchedulingConfigurationHash(new("scheduling-S0")).
+				WithUpdateProgress(&grovecorev1beta1.PodCliqueSetUpdateProgress{
+					RequiresReplicaRecreation:          true,
+					TargetSchedulingConfigurationHash:  "scheduling-S1",
+					PreviousPodCliqueSetGenerationHash: new("S0"),
+					UpdateStartedAt:                    startedAt,
+					CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{
+						{
+							ReplicaIndex:    0,
+							UpdateStartedAt: startedAt,
+							Replacement: &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{
+								TargetReplicaIndex: 0,
+							},
+						},
+					},
+				}).
+				Build()
+
+			pclq := testutils.NewPodCliqueBuilder(
+				pcs.Name, pcs.UID, cliqueName, pcs.Namespace, waitingPCSReplicaIndex,
+			).
+				WithReplicas(tc.replicas).
+				WithMinAvailable(1).
+				WithLabels(map[string]string{
+					apicommon.LabelPodCliqueSetGenerationHash: "S0",
+				}).
+				Build()
+
+			anchor := testutils.NewPodGangEntryBuilder("S0", "100").
+				WithRole(grovecorev1beta1.PodGangEntryRoleAnchor).
+				WithPodCliques(map[string]int32{cliqueName: 3}).
+				Build()
+			pgm := testutils.NewPodGangMapBuilder(
+				pcs.Name, pcs.Namespace, pcs.UID, waitingPCSReplicaIndex,
+			).
+				WithEntries(anchor).
+				Build()
+
+			before := pgm.DeepCopy()
+			want := pgm.DeepCopy()
+			want.Spec.Entries[0].PodCliques[cliqueName] = tc.replicas
+
+			got, err := reconcileEntries(
+				clocktesting.NewFakeClock(startedAt.Time),
+				pcs,
+				waitingPCSReplicaIndex,
+				pgm,
+				nil,
+				[]grovecorev1beta1.PodClique{*pclq},
+				nil,
+			)
+
+			require.NoError(t, err)
+			assert.Equal(t, want.Spec.Entries, got,
+				"only the standalone PodClique count should change")
+			assert.Equal(t, before, pgm,
+				"reconciliation must not mutate the snapshot")
+		})
+	}
+}
+
 // TestReconcileStandaloneCliqueCountAcrossAnchors verifies a standalone clique's counts are driven
 // toward the desired total by adding to the highest-epoch anchor on scale-out and draining the
 // highest-epoch anchor first on scale-in, spilling to the next-highest as each empties. It does
@@ -390,7 +483,7 @@ func TestSyncEntries(t *testing.T) {
 func TestReconcileStandaloneCliqueCountAcrossAnchors(t *testing.T) {
 	const clique = "clq-a"
 	// anchorsHighestFirst builds anchor entries ordered by descending epoch, as
-	// currentGenerationAnchorsByEpochDesc returns them. Anchor index i is stamped with epoch 100+i, so
+	// getAnchorEntriesByEpochDesc returns them. Anchor index i is stamped with epoch 100+i, so
 	// the i-th count is anchor index len-1-i.
 	anchorsHighestFirst := func(countsByIndex ...int32) []*grovecorev1beta1.PodGangEntry {
 		anchors := make([]*grovecorev1beta1.PodGangEntry, 0, len(countsByIndex))
@@ -624,15 +717,6 @@ func TestRemovePCSGReplicaIndicesAtOrAbove(t *testing.T) {
 	}
 }
 
-// podGangWithEpochRole builds a PodGang carrying the grove.io/epoch and grove.io/podgang-role labels.
-func podGangWithEpochRole(name, epoch string, role grovecorev1beta1.PodGangEntryRole) *groveschedulerv1alpha1.PodGang {
-	return testutils.NewPodGangBuilder(name, testNamespace).
-		WithLabels(map[string]string{
-			apicommon.LabelEpoch:       epoch,
-			apicommon.LabelPodGangRole: string(role),
-		}).Build()
-}
-
 // TestRemoveEmptyScaleOutEntries checks dependency-relative retention, including older generations,
 // missing and drained anchors, and deletion that compacts the slice before visiting the ScaleOut.
 func TestRemoveEmptyScaleOutEntries(t *testing.T) {
@@ -832,6 +916,15 @@ func TestReconcileEntriesPreservesScaleOutIdentity(t *testing.T) {
 			assert.Equal(t, before, pgm, "steady-state reconciliation must not mutate the snapshot")
 		})
 	}
+}
+
+// podGangWithEpochRole builds a PodGang carrying the grove.io/epoch and grove.io/podgang-role labels.
+func podGangWithEpochRole(name, epoch string, role grovecorev1beta1.PodGangEntryRole) *groveschedulerv1alpha1.PodGang {
+	return testutils.NewPodGangBuilder(name, testNamespace).
+		WithLabels(map[string]string{
+			apicommon.LabelEpoch:       epoch,
+			apicommon.LabelPodGangRole: string(role),
+		}).Build()
 }
 
 func anchorEntry(podCliques map[string]int32, pcsgIndices map[string][]int32) grovecorev1beta1.PodGangEntry {

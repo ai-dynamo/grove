@@ -136,7 +136,7 @@ func buildBootstrapTailEntry(pcs *grovecorev1beta1.PodCliqueSet, epoch, anchorEp
 // bootstrap entries, reusing the epoch the replica's existing PodGangs carry. An entry-less PodGangMap
 // is bootstrapped the same way so a replica whose entries were all drained recovers instead of staying
 // empty. When a PodGangMap with entries exists it starts from those entries, advancing them to the
-// current generation hash unless a coherent update is in progress.
+// current generation hash unless a Coherent update or PCS replica recreation is in progress.
 //
 // Each entry keeps its identity (epoch, role, DependsOn, anchor index) and its already-placed replica
 // indices. Placement is not recomputed from the template. A template Replicas change does not reach an
@@ -189,13 +189,13 @@ func reconcileEntries(clk clock.Clock,
 }
 
 // refreshStandalonePodCliqueCounts updates the per-anchor pod counts of each standalone PodClique to
-// match its live Spec.Replicas. Every anchor of the current generation carries a count for every
-// standalone PodClique. This sums a PodClique's counts across those anchors and applies the
-// difference from Spec.Replicas. A scale-out adds to the highest-epoch anchor. A scale-in drains the
+// match its live Spec.Replicas across all anchor generations. Scaling changes the counts without
+// advancing the entries' generation hashes. This sums a PodClique's counts across the anchors and
+// applies the difference from Spec.Replicas. A scale-out adds to the highest-epoch anchor. A scale-in drains the
 // highest-epoch anchor first and moves to the next as each reaches zero. With one anchor this sets
 // that anchor's count to Spec.Replicas.
 func refreshStandalonePodCliqueCounts(entries []grovecorev1beta1.PodGangEntry, pcs *grovecorev1beta1.PodCliqueSet, standalonePCLQs []grovecorev1beta1.PodClique, pcsReplicaIndex int) error {
-	anchorsHighestFirst, err := currentGenerationAnchorsByEpochDesc(entries, *pcs.Status.CurrentGenerationHash)
+	anchorsHighestFirst, err := getAnchorEntriesByEpochDesc(entries)
 	if err != nil {
 		return err
 	}
@@ -243,9 +243,9 @@ func reconcileStandaloneCliqueCountAcrossAnchors(anchorsHighestFirst []*grovecor
 	}
 }
 
-// currentGenerationAnchorsByEpochDesc returns the current-generation anchor entries ordered by epoch
+// getAnchorEntriesByEpochDesc returns anchor entries of any generation ordered by epoch
 // descending (most recently created first). It errors when an anchor epoch is not numeric.
-func currentGenerationAnchorsByEpochDesc(entries []grovecorev1beta1.PodGangEntry, pcsCurrentGenerationHash string) ([]*grovecorev1beta1.PodGangEntry, error) {
+func getAnchorEntriesByEpochDesc(entries []grovecorev1beta1.PodGangEntry) ([]*grovecorev1beta1.PodGangEntry, error) {
 	type anchorWithEpoch struct {
 		entry      *grovecorev1beta1.PodGangEntry
 		epochNanos int64
@@ -253,7 +253,7 @@ func currentGenerationAnchorsByEpochDesc(entries []grovecorev1beta1.PodGangEntry
 	var paired []anchorWithEpoch
 	for i := range entries {
 		e := &entries[i]
-		if e.Role != grovecorev1beta1.PodGangEntryRoleAnchor || e.PodCliqueSetGenerationHash != pcsCurrentGenerationHash {
+		if e.Role != grovecorev1beta1.PodGangEntryRoleAnchor {
 			continue
 		}
 		epochNanos, err := entryEpochNanos(*e)

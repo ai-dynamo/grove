@@ -2565,6 +2565,154 @@ func Test_RR25_SameIndexReplacementWaitsForDescendants(t *testing.T) {
 	}
 }
 
+// Test_RR26_ScaleStandalonePodCliqueOnWaitingReplica verifies that standalone scaling
+// updates an old-generation PodGangMap while another PCS replica is being recreated.
+//
+// Scenario:
+//  1. Deploy two PCS replicas and scale replica 1's standalone PodClique to three Pods.
+//  2. Hold replica 0's replacement NotReady after increasing sg-x MinAvailable.
+//  3. Scale replica 1's standalone PodClique from three to five Pods, then down to two.
+//     Require matching Ready Pod counts and PGM counts without changing the old revision,
+//     entry epochs, dependencies, or resource UIDs.
+//  4. Release replica 0 and verify both replicas complete recreation.
+func Test_RR26_ScaleStandalonePodCliqueOnWaitingReplica(t *testing.T) {
+	const (
+		waitingPCSReplicaIndex  = 1
+		memberPodsPerPCSReplica = 8
+	)
+
+	for _, strategy := range []grovev1beta1.UpdateStrategyType{
+		grovev1beta1.RollingRecreateStrategy,
+		grovev1beta1.CoherentStrategy,
+		grovev1beta1.OnDeleteStrategy,
+	} {
+		t.Run(string(strategy), func(t *testing.T) {
+			t.Log("deploy two PCS replicas and scale the waiting standalone PodClique to three Pods")
+			tc, cleanup, _ := setupTest(t, testConfig{
+				workloadName:       "workload2",
+				workloadYAML:       "../../yaml/workload2.yaml",
+				workerNodes:        30,
+				expectedPods:       10,
+				initialPCSReplicas: 2,
+				postScalePods:      20,
+			})
+			t.Cleanup(cleanup)
+			require.NoError(t, updateutils.UpdatePCSUpdateStrategy(tc, strategy))
+
+			waiting := requireReplicaSnapshotForIndex(t, tc, waitingPCSReplicaIndex)
+			require.NoError(t, tc.ScalePodClique(waiting.PCLQ.Name, 3))
+			require.NoError(t, waitForReplicaReadyPods(
+				tc, waitingPCSReplicaIndex, memberPodsPerPCSReplica+3,
+			))
+			updateutils.AssertGenerationHashConverged(tc)
+			updateutils.AssertNoActiveChildUpdates(tc)
+
+			before := requireReplicaSnapshot(t, tc)
+			waiting = requireReplicaSnapshotForIndex(t, tc, waitingPCSReplicaIndex)
+			anchor := updateutils.RequireSingleEntryByRole(
+				t, waiting.PGM.Spec.Entries, grovev1beta1.PodGangEntryRoleAnchor,
+			)
+			require.Equal(t, int32(3), anchor.PodCliques["pc-a"])
+			require.Equal(t, *before.PCS.Status.CurrentGenerationHash, anchor.PodCliqueSetGenerationHash)
+
+			t.Log("hold replica 0's replacement NotReady while increasing sg-x MinAvailable")
+			require.NoError(t, kwok.ApplyStage(tc.Ctx, tc.Client, kwokStageReadyBlockedR0Path))
+			t.Cleanup(func() {
+				assert.NoError(t, kwok.DeleteStage(tc.Ctx, tc.Client, kwokStageReadyBlockedR0Name))
+			})
+			require.NoError(t, triggerPCSGMinAvailableChange(tc, "sg-x", 2))
+
+			cleanupPCS, err := waitForSameIndexReplacementCleanup(tc, 0)
+			require.NoError(t, err)
+			target := requireSchedulingTargetChanged(t, before.PCS, cleanupPCS)
+			want := expectedReplicaConfiguration{
+				StandaloneMinAvailable: 1,
+				PCSGMinAvailable:       2,
+				PCSGReplicas:           2,
+				PodGangMap: updateutils.ExpectedReplicaPodGangMap{
+					GenerationHash:      target.GenerationHash,
+					StandalonePodCounts: map[string]int32{"pc-a": 2},
+					PCSGName:            "sg-x",
+					AnchorIndices:       []int32{0, 1},
+				},
+			}
+			first := requireRecreatedReplica(t, tc, before, want)
+
+			for _, replicas := range []int{5, 2} {
+				t.Logf("scale the waiting standalone PodClique to %d Pods", replicas)
+				require.NoError(t, tc.ScalePodClique(waiting.PCLQ.Name, replicas))
+				require.NoError(t, waitForReplicaReadyPods(
+					tc, waitingPCSReplicaIndex, memberPodsPerPCSReplica+replicas,
+				))
+
+				scaled := requireReplicaSnapshotForIndex(t, tc, waitingPCSReplicaIndex)
+				require.NoError(t, validateRecreationWhileBlocked(first.PCS, scaled.PCS))
+				assertReplicaResourceUIDsUnchanged(t, waiting, scaled)
+
+				wantPGM := waiting.PGM.DeepCopy()
+				for i := range wantPGM.Spec.Entries {
+					if wantPGM.Spec.Entries[i].Role == grovev1beta1.PodGangEntryRoleAnchor {
+						wantPGM.Spec.Entries[i].PodCliques["pc-a"] = int32(replicas)
+					}
+				}
+				assert.Equal(t, wantPGM.Spec, scaled.PGM.Spec,
+					"only the standalone PodClique count may change")
+
+				wantPCLQSpec := waiting.PCLQ.Spec.DeepCopy()
+				wantPCLQSpec.Replicas = int32(replicas)
+				assert.Equal(t, *wantPCLQSpec, scaled.PCLQ.Spec,
+					"scaling must preserve the running PodClique configuration")
+				assert.Equal(t, waiting.PCSG.Spec, scaled.PCSG.Spec)
+				assert.Equal(t, *before.PCS.Status.CurrentGenerationHash,
+					scaled.PCLQ.Labels[apicommon.LabelPodCliqueSetGenerationHash])
+				assert.Equal(t, *before.PCS.Status.CurrentGenerationHash,
+					scaled.PCSG.Labels[apicommon.LabelPodCliqueSetGenerationHash])
+				assert.Equal(t, waiting.PCLQ.Labels[apicommon.LabelPodTemplateHash],
+					scaled.PCLQ.Labels[apicommon.LabelPodTemplateHash])
+
+				var pods corev1.PodList
+				require.NoError(t, tc.Client.List(tc.Ctx, &pods,
+					client.InNamespace(tc.Namespace),
+					client.MatchingLabels{apicommon.LabelPodClique: waiting.PCLQ.Name},
+				))
+				pods.Items = slices.DeleteFunc(pods.Items, func(pod corev1.Pod) bool {
+					return pod.DeletionTimestamp != nil
+				})
+				require.Len(t, pods.Items, replicas)
+				for _, pod := range pods.Items {
+					assert.True(t, kubeutils.IsPodReady(&pod), "Pod %s must be Ready", pod.Name)
+					assert.True(t, metav1.IsControlledBy(&pod, waiting.PCLQ),
+						"Pod %s must belong to the original PodClique", pod.Name)
+					assert.Equal(t, waiting.PCLQ.Labels[apicommon.LabelPodTemplateHash],
+						pod.Labels[apicommon.LabelPodTemplateHash])
+				}
+			}
+
+			held := requireReplicaSnapshot(t, tc)
+			require.NoError(t, validateRecreationWhileBlocked(first.PCS, held.PCS))
+			assertReplicaResourceUIDsUnchanged(t, first, held)
+			require.NoError(t, waitForStandaloneReplicaUnavailable(tc, "pc-a", 0))
+
+			t.Log("release replica 0 and verify recreation completes")
+			require.NoError(t, kwok.DeleteStage(tc.Ctx, tc.Client, kwokStageReadyBlockedR0Name))
+			updateutils.DeleteNotReadyPodsOnReplica(t, tc, 0)
+			requireReplicaRecreationConverged(t, tc, expectedReplicaRecreationCompletion{
+				GenerationHash:    target.GenerationHash,
+				SchedulingHash:    target.SchedulingHash,
+				Replicas:          2,
+				Pods:              20,
+				PCSReplicaIndices: []int{0, 1},
+				Configuration:     want,
+			})
+
+			assertReplicaResourceUIDsUnchanged(t, first, requireReplicaSnapshot(t, tc))
+			completed := requireReplicaSnapshotForIndex(t, tc, waitingPCSReplicaIndex)
+			requireReplicaResourceUIDsChanged(t, waiting, completed)
+			assertReplicaConfiguration(t, completed, want)
+		})
+	}
+}
+
 // cordonSchedulableTestWorkers prevents fresh pods from scheduling and restores only the workers it changed.
 func cordonSchedulableTestWorkers(t *testing.T, tc *testctx.TestContext) []string {
 	t.Helper()
