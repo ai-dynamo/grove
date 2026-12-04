@@ -38,6 +38,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -75,6 +76,11 @@ const (
 
 const (
 	podGangSchedulingGate = "grove.io/podgang-pending-creation"
+)
+
+var (
+	_ component.Operator[grovecorev1beta1.PodClique, component.EmptyState, component.NoResult] = (*_resource)(nil)
+	_ component.PCSReplicaResourceObserver                                                     = (*_resource)(nil)
 )
 
 type _resource struct {
@@ -127,6 +133,64 @@ func (r _resource) GetExistingResourceNames(ctx context.Context, _ logr.Logger, 
 		)
 	}
 	return k8sutils.FilterMapOwnedResourceNames(pclqObjMeta, podList.Items), nil
+}
+
+// ReplicaIndicesWithRemainingResources returns requested PCS replica indices with
+// remaining Grove PCLQ-controlled Pods, including terminating Pods.
+// It uses a cached list and does not require the parent PodCliques to exist.
+// Association uses the PCS name and replica-index label, conservatively counting
+// Pods whose PCS incarnation cannot be established.
+func (r _resource) ReplicaIndicesWithRemainingResources(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, pcsReplicaIndices []int) ([]int, error) {
+	if len(pcsReplicaIndices) == 0 {
+		return nil, nil
+	}
+
+	podList := &corev1.PodList{}
+	if err := r.client.List(ctx, podList,
+		client.InNamespace(pcs.Namespace),
+		client.MatchingLabels(apicommon.GetDefaultLabelsForPodCliqueSetManagedResources(pcs.Name)),
+	); err != nil {
+		return nil, groveerr.WrapError(
+			err,
+			errCodeListPod,
+			component.OperationObservePCSReplicaResources,
+			fmt.Sprintf("failed to list Pods for PodCliqueSet %v", client.ObjectKeyFromObject(pcs)),
+		)
+	}
+
+	return componentutils.CollectPCSReplicaIndicesWithRemainingResources(
+		pcsReplicaIndices,
+		podList.Items,
+		getPCSReplicaIndexForPCLQControlledPod,
+	)
+}
+
+// getPCSReplicaIndexForPCLQControlledPod resolves the PCS replica index only for
+// Pods controlled by a Grove PodClique. Namespace and PCS-label filtering happen
+// during listing. With a nil error, inScope is true for such Pods and false for
+// other Pods; it does not indicate whether the PCS replica index was requested.
+// Missing or malformed PCS replica-index labels on in-scope Pods return an error.
+func getPCSReplicaIndexForPCLQControlledPod(pod *corev1.Pod) (pcsReplicaIndex int, inScope bool, err error) {
+	controller := metav1.GetControllerOf(pod)
+	if controller == nil || controller.Kind != apiconstants.KindPodClique {
+		return 0, false, nil
+	}
+
+	groupVersion, err := schema.ParseGroupVersion(controller.APIVersion)
+	if err != nil || groupVersion.Group != grovecorev1beta1.SchemeGroupVersion.Group {
+		return 0, false, nil //nolint:nilerr // Malformed controller API versions put the Pod outside this observer's scope.
+	}
+
+	pcsReplicaIndex, err = k8sutils.GetPodCliqueSetReplicaIndex(pod.ObjectMeta)
+	if err != nil {
+		return 0, false, groveerr.WrapError(
+			err,
+			errCodeGetPodCliqueSetReplicaIndex,
+			component.OperationObservePCSReplicaResources,
+			fmt.Sprintf("failed to get PCS replica index from Pod %v", client.ObjectKeyFromObject(pod)),
+		)
+	}
+	return pcsReplicaIndex, true, nil
 }
 
 // Sync ensures that the desired number of Pods exist for the PodClique with the correct configuration

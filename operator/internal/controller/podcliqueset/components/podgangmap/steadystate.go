@@ -136,7 +136,7 @@ func buildBootstrapTailEntry(pcs *grovecorev1beta1.PodCliqueSet, epoch, anchorEp
 // bootstrap entries, reusing the epoch the replica's existing PodGangs carry. An entry-less PodGangMap
 // is bootstrapped the same way so a replica whose entries were all drained recovers instead of staying
 // empty. When a PodGangMap with entries exists it starts from those entries, advancing them to the
-// current generation hash unless a coherent update is in progress.
+// current generation hash unless a Coherent update or PCS replica recreation is in progress.
 //
 // Each entry keeps its identity (epoch, role, DependsOn, anchor index) and its already-placed replica
 // indices. Placement is not recomputed from the template. A template Replicas change does not reach an
@@ -185,17 +185,17 @@ func reconcileEntries(clk clock.Clock,
 	if err := reconcilePCSGReplicaIndices(entries, pcs, pcsgs, pcsReplicaIndex); err != nil {
 		return nil, err
 	}
-	return removeEmptyEntries(entries, *pcs.Status.CurrentGenerationHash), nil
+	return removeEmptyEntries(entries), nil
 }
 
 // refreshStandalonePodCliqueCounts updates the per-anchor pod counts of each standalone PodClique to
-// match its live Spec.Replicas. Every anchor of the current generation carries a count for every
-// standalone PodClique. This sums a PodClique's counts across those anchors and applies the
-// difference from Spec.Replicas. A scale-out adds to the highest-epoch anchor. A scale-in drains the
+// match its live Spec.Replicas across all anchor generations. Scaling changes the counts without
+// advancing the entries' generation hashes. This sums a PodClique's counts across the anchors and
+// applies the difference from Spec.Replicas. A scale-out adds to the highest-epoch anchor. A scale-in drains the
 // highest-epoch anchor first and moves to the next as each reaches zero. With one anchor this sets
 // that anchor's count to Spec.Replicas.
 func refreshStandalonePodCliqueCounts(entries []grovecorev1beta1.PodGangEntry, pcs *grovecorev1beta1.PodCliqueSet, standalonePCLQs []grovecorev1beta1.PodClique, pcsReplicaIndex int) error {
-	anchorsHighestFirst, err := currentGenerationAnchorsByEpochDesc(entries, *pcs.Status.CurrentGenerationHash)
+	anchorsHighestFirst, err := getAnchorEntriesByEpochDesc(entries)
 	if err != nil {
 		return err
 	}
@@ -243,9 +243,9 @@ func reconcileStandaloneCliqueCountAcrossAnchors(anchorsHighestFirst []*grovecor
 	}
 }
 
-// currentGenerationAnchorsByEpochDesc returns the current-generation anchor entries ordered by epoch
+// getAnchorEntriesByEpochDesc returns anchor entries of any generation ordered by epoch
 // descending (most recently created first). It errors when an anchor epoch is not numeric.
-func currentGenerationAnchorsByEpochDesc(entries []grovecorev1beta1.PodGangEntry, pcsCurrentGenerationHash string) ([]*grovecorev1beta1.PodGangEntry, error) {
+func getAnchorEntriesByEpochDesc(entries []grovecorev1beta1.PodGangEntry) ([]*grovecorev1beta1.PodGangEntry, error) {
 	type anchorWithEpoch struct {
 		entry      *grovecorev1beta1.PodGangEntry
 		epochNanos int64
@@ -253,7 +253,7 @@ func currentGenerationAnchorsByEpochDesc(entries []grovecorev1beta1.PodGangEntry
 	var paired []anchorWithEpoch
 	for i := range entries {
 		e := &entries[i]
-		if e.Role != grovecorev1beta1.PodGangEntryRoleAnchor || e.PodCliqueSetGenerationHash != pcsCurrentGenerationHash {
+		if e.Role != grovecorev1beta1.PodGangEntryRoleAnchor {
 			continue
 		}
 		epochNanos, err := entryEpochNanos(*e)
@@ -341,30 +341,25 @@ func removePCSGReplicaIndicesAtOrAbove(entries []grovecorev1beta1.PodGangEntry, 
 	}
 }
 
-// removeEmptyEntries drops entries that carry no pods and no replica indices. A ScaleOut entry of the
-// current generation is kept even when empty, but only while a current-generation anchor entry
-// survives. A ScaleOut entry depends on its generation's anchor, so once the last current-generation
-// anchor drains to empty it is removed and its ScaleOut entry is removed with it. A ScaleOut entry of
-// an older generation is never kept when empty.
-func removeEmptyEntries(entries []grovecorev1beta1.PodGangEntry, currentGenerationHash string) []grovecorev1beta1.PodGangEntry {
-	keepCurrentGenerationScaleOut := hasNonEmptyCurrentGenerationAnchor(entries, currentGenerationHash)
+// removeEmptyEntries drops entries that carry no pods and no replica indices, except an empty ScaleOut
+// whose DependsOn anchor survives with the same PCS generation hash. The PCS target generation does not
+// affect the lifetime of a frozen replica's ScaleOut entry.
+func removeEmptyEntries(entries []grovecorev1beta1.PodGangEntry) []grovecorev1beta1.PodGangEntry {
+	entriesByEpoch := componentutils.IndexPodGangEntriesByEpoch(entries)
+
 	return slices.DeleteFunc(entries, func(entry grovecorev1beta1.PodGangEntry) bool {
-		if keepCurrentGenerationScaleOut &&
-			entry.Role == grovecorev1beta1.PodGangEntryRoleScaleOut &&
-			entry.PodCliqueSetGenerationHash == currentGenerationHash {
+		if !isPodGangEntryEmpty(entry) {
 			return false
 		}
-		return isPodGangEntryEmpty(entry)
-	})
-}
-
-// hasNonEmptyCurrentGenerationAnchor reports whether entries contains a current-generation anchor
-// entry that carries at least one pod or replica index, meaning it will survive empty-entry removal.
-func hasNonEmptyCurrentGenerationAnchor(entries []grovecorev1beta1.PodGangEntry, currentGenerationHash string) bool {
-	return slices.ContainsFunc(entries, func(entry grovecorev1beta1.PodGangEntry) bool {
-		return entry.Role == grovecorev1beta1.PodGangEntryRoleAnchor &&
-			entry.PodCliqueSetGenerationHash == currentGenerationHash &&
-			!isPodGangEntryEmpty(entry)
+		// ScaleOut entries are created with exactly one anchor dependency.
+		if entry.Role != grovecorev1beta1.PodGangEntryRoleScaleOut || len(entry.DependsOn) != 1 {
+			return true
+		}
+		anchorEntry, found := entriesByEpoch[entry.DependsOn[0]]
+		if !found || isPodGangEntryEmpty(anchorEntry) {
+			return true
+		}
+		return anchorEntry.PodCliqueSetGenerationHash != entry.PodCliqueSetGenerationHash
 	})
 }
 
@@ -373,7 +368,7 @@ func hasNonEmptyCurrentGenerationAnchor(entries []grovecorev1beta1.PodGangEntry,
 // ScaleOut entry is present yet. The entry depends on the lowest-epoch current-generation anchor. It uses
 // scaleOutEpoch when set, and a freshly minted epoch otherwise. Entries are returned unchanged when a
 // current-generation ScaleOut already exists, or when no current-generation anchor exists yet, which
-// happens for a replica still frozen at the old generation during a coherent update.
+// happens for a replica still frozen at the old generation during a coherent update or replica recreation.
 func ensureScaleOutEntry(clk clock.Clock, entries []grovecorev1beta1.PodGangEntry, pcs *grovecorev1beta1.PodCliqueSet, scaleOutEpoch string) ([]grovecorev1beta1.PodGangEntry, error) {
 	if len(pcs.Spec.Template.PodCliqueScalingGroupConfigs) == 0 {
 		return entries, nil

@@ -68,6 +68,12 @@ func NewReconciler(mgr ctrl.Manager, controllerCfg configv1beta1.PodCliqueContro
 	}, nil
 }
 
+// GetPCSReplicaResourceObserver returns the existing PodClique component
+// registry's read-only observer for PCS replica resources.
+func (r *Reconciler) GetPCSReplicaResourceObserver() component.PCSReplicaResourceObserver {
+	return r.operatorRegistry
+}
+
 // Reconcile reconciles the `PodClique` resource.
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := ctrllogger.FromContext(ctx).WithName(controllerName)
