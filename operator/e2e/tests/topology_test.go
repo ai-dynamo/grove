@@ -36,8 +36,8 @@ import (
 	"github.com/ai-dynamo/grove/operator/e2e/waiter"
 	testutils "github.com/ai-dynamo/grove/operator/test/utils"
 	groveschedulerv1alpha1 "github.com/ai-dynamo/grove/scheduler/api/core/v1alpha1"
-	kaitopologyv1alpha1 "github.com/kai-scheduler/KAI-scheduler/pkg/apis/kai/v1alpha1"
-	kaischedulingv2alpha2 "github.com/kai-scheduler/KAI-scheduler/pkg/apis/scheduling/v2alpha2"
+	kaitopologyv1alpha1 "github.com/kai-scheduler/api/kai/v1alpha1"
+	kaischedulingv2alpha2 "github.com/kai-scheduler/api/scheduling/v2alpha2"
 	"github.com/samber/lo"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -1745,7 +1745,7 @@ func Test_TAS21_TopologyValidationWebhooks(t *testing.T) {
 				{SchedulerName: string(configv1beta1.SchedulerNameKai), TopologyReference: "kai-topology-a"},
 				{SchedulerName: string(configv1beta1.SchedulerNameKai), TopologyReference: "kai-topology-b"},
 			},
-			errContains: []string{"spec.schedulerTopologyReferences[1].schedulerName", "Duplicate value"},
+			errContains: []string{"spec.schedulerTopologyBindings[1].schedulerName", "Duplicate value"},
 		},
 		{
 			name:   "non topology aware scheduler backend reference",
@@ -1757,7 +1757,7 @@ func Test_TAS21_TopologyValidationWebhooks(t *testing.T) {
 			refs: []corev1beta1.SchedulerTopologyBinding{
 				{SchedulerName: string(configv1beta1.SchedulerNameKube), TopologyReference: "default-topology"},
 			},
-			errContains: []string{"spec.schedulerTopologyReferences[0].schedulerName", "scheduler backend does not implement topology-aware scheduling"},
+			errContains: []string{"spec.schedulerTopologyBindings[0].schedulerName", "scheduler backend does not implement topology-aware scheduling"},
 		},
 	}
 
