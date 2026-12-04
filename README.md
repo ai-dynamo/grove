@@ -13,11 +13,11 @@ Frameworks and platforms such as Dynamo, Kubeflow Trainer, llm-d, Megatron-LM, R
 
 Kubernetes schedules and scales individual pods. AI workloads need more:
 
-- **Multi-pod scaling units** - A model instance or training job often spans many pods across many nodes. Grove scales that whole group as one unit, at several levels.
-- **Hierarchical gang scheduling** - Grove schedules the pods a workload needs together or not at all, so partial placements don't sit idle or deadlock. This works at multiple levels, from leader/worker groups up to a full prefill/decode/routing pipeline or a multi-node training job.
-- **Startup ordering** - Components can declare which others must be ready before they start, for example workers before an MPI leader.
-- **Topology-aware placement** - Grove packs tightly coupled pods into the same network domain, such as a rack, a zone, or an accelerator interconnect domain, to cut communication overhead. On multi-node NVLink systems it can also set up the interconnect for workloads that opt in.
-- **Your choice of scheduler** - Grove expresses gangs as scheduler-neutral `PodGang` resources. Gang-scheduling backends for KAI Scheduler, Volcano, and Kueue ship today, with more on the [roadmap](#roadmap).
+- **Multi-pod scaling units** - A model instance or training job can span many pods and nodes. Grove scales it as one unit, at every level.
+- **Hierarchical gang scheduling** - The pods a workload needs are placed together or not at all, so partial placements don't sit idle or deadlock. This holds from a leader/worker group up to a full inference pipeline or training job.
+- **Startup ordering** - Components start only once the ones they depend on are ready, such as workers before an MPI leader.
+- **Topology-aware placement** - Tightly coupled pods land in the same rack, zone, or interconnect domain. Grove can also set up multi-node NVLink for workloads that opt in.
+- **Your choice of scheduler** - Gangs are scheduler-neutral `PodGang` resources. KAI Scheduler, Volcano, and Kueue backends ship today, with more on the [roadmap](#roadmap).
 
 ## Install
 
