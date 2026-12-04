@@ -35,6 +35,7 @@ With Docker running and this repository checked out (the `make` targets download
 
 ```bash
 cd operator && make kind-up && make deploy
+export KUBECONFIG=$PWD/hack/kind/kubeconfig   # point kubectl at the kind cluster
 kubectl apply -f samples/simple/simple1.yaml
 kubectl get pcs,pclq,pcsg,pg,pod -o wide
 ```
@@ -56,6 +57,7 @@ For example, say you're deploying a multi-node disaggregated inference stack. Th
 
 ```yaml
 # Excerpt from a PodCliqueSet spec.template
+cliqueStartupType: CliqueStartupTypeExplicit   # start cliques in startsAfter order
 cliques:
   - name: prefill-worker
     spec:
@@ -76,14 +78,14 @@ podCliqueScalingGroups:
       pack: {required: rack}          # each instance's pods share a rack
 ```
 
-You choose the scheduler per PodCliqueSet with `podSpec.schedulerName`. KAI Scheduler, Volcano, and Kueue place each PodGang all-or-nothing; the Kubernetes default scheduler runs the same spec but places pods one at a time. **→ [How Grove schedules a multi-node workload](docs/user-guide/01_core-concepts/how-grove-schedules.md)** builds this spec one requirement at a time and compares the backends.
+You choose the scheduler per PodCliqueSet with `podSpec.schedulerName`. KAI Scheduler and Volcano place each PodGang all-or-nothing. Kueue admits each PodGang all-or-nothing, then the default scheduler places its pods. The default scheduler on its own places pods one at a time. **→ [How Grove schedules a multi-node workload](docs/user-guide/01_core-concepts/how-grove-schedules.md)** builds this spec one requirement at a time and compares the backends.
 
 **→ [Core Concepts tutorial](docs/user-guide/01_core-concepts/01_overview.md)** · **→ [API Reference](docs/api-reference/operator-api.md)** · **→ [More samples](operator/samples)**
 
 ## Example Use Cases
 
 - **Multi-node, disaggregated inference for large models** ***(Dynamo, llm-d, SGLang, vLLM, etc.)***: [Visualization](docs/assets/multinode-disaggregated.excalidraw.png)
-- **Distributed training jobs** ***(Kubeflow Trainer, Megatron-LM, PyTorch Distributed, etc.)***
+- **Distributed training** ***(Kubeflow Trainer, Megatron-LM, PyTorch Distributed, etc.)***
 - **RL and hybrid training/serving pipelines** ***(Ray, verl, etc.)***
 - **Single-node, disaggregated inference**: [Visualization](docs/assets/singlenode-disaggregated.excalidraw.png)
 - **Agentic pipelines of models**: [Visualization](docs/assets/agentic-pipeline.excalidraw.png)
@@ -112,7 +114,8 @@ Change and resize running workloads without breaking the gangs they depend on.
 
 - ✅ Multi-level horizontal autoscaling
 - ✅ Rolling, `OnDelete`, and coherent update strategies ([GREP-291](docs/proposals/291-ondelete-update/README.md), [GREP-393](docs/proposals/393-coherent-rolling-updates/README.md))
-- 🚧 Split `minAvailable` into separate admission, update, and termination minimums, and make it mutable ([#836](https://github.com/ai-dynamo/grove/issues/836), [#889](https://github.com/ai-dynamo/grove/issues/889))
+- ✅ Mutable `minAvailable` ([#889](https://github.com/ai-dynamo/grove/issues/889))
+- 🚧 Split `minAvailable` into separate admission, update, and termination minimums ([#836](https://github.com/ai-dynamo/grove/issues/836))
 - 🚧 PodCliqueSet replica `maxSurge` and `maxUnavailable` ([#890](https://github.com/ai-dynamo/grove/issues/890), [#888](https://github.com/ai-dynamo/grove/issues/888)), which build on the `minAvailable` split
 - 🚧 Scale-to-zero component hibernation ([GREP-0677](https://github.com/ai-dynamo/grove/pull/686)) and steerable scale-in ([GREP-970](https://github.com/ai-dynamo/grove/pull/971))
 - 🔭 Rollout stabilization window ([#950](https://github.com/ai-dynamo/grove/issues/950))

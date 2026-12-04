@@ -2,7 +2,7 @@
 
 This page walks through one workload to show how deployment requirements map to Grove's API: gang placement, startup order, scaling units, topology, autoscaling, and recovery.
 
-> The spec here explains the API rather than being ready to apply: it uses placeholder images, and it is written for KAI Scheduler with a queue and a ClusterTopologyBinding named `gpu-fabric`. [Other schedulers](#run-it-on-another-scheduler) need small changes. To run a complete pipeline on a local cluster, see [Example 5 in the takeaways](04_takeaways.md#example-5-complete-inference-pipeline).
+> The spec here explains the API rather than being ready to apply: it uses placeholder images, and it is written for KAI Scheduler with a queue, a ClusterTopologyBinding named `gpu-fabric` that defines `zone` and `rack` levels, and topology-aware scheduling enabled in the operator (`config.topologyAwareScheduling.enabled=true`; it is off by default). [Other schedulers](#run-it-on-another-scheduler) need small changes. To run a complete pipeline on a local cluster, see [Example 5 in the takeaways](04_takeaways.md#example-5-complete-inference-pipeline).
 
 Say you're deploying the prefill part of a disaggregated LLM serving stack: a lightweight frontend plus prefill instances, where the model is too big for one node, so each instance is a leader plus four workers with 8 GPUs each. This page builds the PodCliqueSet one requirement at a time, then shows what Grove creates from it and how it reaches the scheduler.
 
@@ -176,7 +176,7 @@ flowchart TD
   style BELT stroke-width:4px
 ```
 
-Each pod waits behind a scheduling gate until its PodGang is handed to the scheduler, so the scheduler never sees part of a gang on its own. The backend translates the PodGangs into the scheduler's own format: one PodGroup per PodGang for Volcano, one Workload per PodGang for Kueue, and for KAI Scheduler one PodGroup per PodCliqueSet replica with a subgroup for each PodGang.
+Each pod waits behind a scheduling gate until its PodGang exists and lists it. Pods of the extra instance also wait until PodGang 1 has been scheduled, so the extra instance never competes with the minimum the system needs. Placing each gang's pods together is then the backend's job. The backend translates the PodGangs into the scheduler's own format: one PodGroup per PodGang for Volcano, one Workload per PodGang for Kueue, and for KAI Scheduler one PodGroup per PodCliqueSet replica with a subgroup for each PodGang.
 
 You can scale each level on its own: `kubectl scale pcs` copies the whole system, `kubectl scale pcsg` adds prefill instances, and `kubectl scale pclq` adds pods to one role. A decode stage would be one more scaling group in the same spec.
 
@@ -192,7 +192,7 @@ metadata:
     scheduling.grove.io/volcano-queue: my-queue
 ```
 
-**On Kueue**, set `schedulerName: kueue` on every clique and name a local queue with a label. Grove creates one Kueue Workload per PodGang. Kueue doesn't accept `autoScalingConfig` on a PodClique, so move the frontend's autoscaling into a PodCliqueScalingGroup or drop it:
+**On Kueue**, set `schedulerName: kueue` on every clique and name a local queue with a label. Grove creates one Kueue Workload per PodGang. Kueue admits each PodGang all-or-nothing, then the default scheduler places its pods. Kueue doesn't accept `autoScalingConfig` on a PodClique, so drop the frontend's autoscaling or put the frontend in a PodCliqueScalingGroup with `scaleConfig`. It also rejects changes to a PodClique's replica count, so scale prefill with `kubectl scale pcsg`, not `kubectl scale pclq`. By default Kueue packs each clique into a rack of its own, so a leader and its workers can land in different racks; the Kueue backend's `enablePodSetGroupTopology` option packs them together:
 
 ```yaml
 metadata:
@@ -202,7 +202,7 @@ metadata:
 
 **On the default Kubernetes scheduler**, set `schedulerName: default-scheduler` (or leave it unset, if the operator's default profile is still `default-scheduler`), and remove the `topologyConstraint` blocks. Grove still creates the cliques and scaling groups, applies the startup order, and scales and recovers each level. The default scheduler places pods one at a time, though, so nothing guarantees that all five pods of a prefill instance land together. Gang scheduling through the Kubernetes Workload API is in progress; see [Default Kubernetes scheduler](../../installation.md#default-kubernetes-scheduler) for its status and requirements.
 
-The rest of the spec, from cliques and scaling groups to startup order and minimums, stays the same on every backend. See [Supported Schedulers](../../installation.md#supported-schedulers) for each backend's setup.
+Apart from these changes, the rest of the spec, from cliques and scaling groups to startup order and minimums, stays the same on every backend. See [Supported Schedulers](../../installation.md#supported-schedulers) for each backend's setup.
 
 For KAI Scheduler with topology-aware scheduling, see the [KAI](../kai-scheduler.md) and [topology-aware scheduling](../topology-aware-scheduling.md) guides. The API types are [PodCliqueSet](../../../operator/api/core/v1beta1/podcliqueset.go), [PodClique](../../../operator/api/core/v1beta1/podclique.go), [PodCliqueScalingGroup](../../../operator/api/core/v1beta1/scalinggroup.go), and [PodGang](../../../scheduler/api/core/v1alpha1/podgang.go).
 
