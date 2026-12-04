@@ -9407,6 +9407,87 @@ spec:
                               description: RoleName is the name of the role that this
                                 PodClique will assume.
                               type: string
+                            snapshot:
+                              description: |-
+                                Snapshot selects the containers to capture in each Pod. For a scaling group member,
+                                it participates in the group's snapshot. For a standalone clique, it enables snapshotting.
+                              properties:
+                                additionalContainers:
+                                  description: AdditionalContainers lists regular
+                                    containers that run during capture without being
+                                    captured.
+                                  items:
+                                    maxLength: 63
+                                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                                    type: string
+                                  type: array
+                                  x-kubernetes-list-type: set
+                                captureDeadlineSeconds:
+                                  description: CaptureDeadlineSeconds bounds an automatic
+                                    capture. If omitted, Grove chooses the deadline.
+                                  format: int64
+                                  minimum: 1
+                                  type: integer
+                                containers:
+                                  description: Containers selects the regular containers
+                                    to capture. Exactly one target is supported.
+                                  items:
+                                    description: SnapshotContainer configures one
+                                      capture target.
+                                    properties:
+                                      name:
+                                        description: Name identifies a regular container
+                                          in the Pod template.
+                                        maxLength: 63
+                                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                                        type: string
+                                      settings:
+                                        description: |-
+                                          Settings contains Snapshot's per-container settings, such as checkpointReadinessProbe and
+                                          lifecycle. Grove takes the container name from Name. Settings must omit name.
+                                          Snapshot validates the remaining fields.
+                                        type: object
+                                        x-kubernetes-preserve-unknown-fields: true
+                                    required:
+                                    - name
+                                    type: object
+                                  maxItems: 1
+                                  minItems: 1
+                                  type: array
+                                  x-kubernetes-list-map-keys:
+                                  - name
+                                  x-kubernetes-list-type: map
+                                memberIDs:
+                                  description: |-
+                                    MemberIDs maps this clique's Pod indices to the member IDs of an existing group snapshot.
+                                    It is valid only when the owning scaling group names a snapshot. The list has one entry
+                                    per Pod in the clique. Omission uses Grove's group-wide Pod indices.
+                                  items:
+                                    maxLength: 63
+                                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                                    type: string
+                                  maxItems: 256
+                                  minItems: 1
+                                  type: array
+                                  x-kubernetes-list-type: atomic
+                                snapshotRef:
+                                  description: |-
+                                    SnapshotRef names an existing snapshot in the same namespace as the PodCliqueSet.
+                                    It names a PodGroupSnapshot for a scaling group or a PodSnapshot for a standalone PodClique.
+                                    If omitted, Grove manages capture automatically.
+                                  maxLength: 253
+                                  minLength: 1
+                                  type: string
+                                startupPolicy:
+                                  description: StartupPolicy controls startup while
+                                    a snapshot is pending. Defaults to Immediate.
+                                  enum:
+                                  - Immediate
+                                  - WaitForCheckpoint
+                                  type: string
+                              required:
+                              - containers
+                              type: object
                             startsAfter:
                               description: |-
                                 StartsAfter provides you a way to explicitly define the startup dependencies amongst cliques.
@@ -10161,6 +10242,33 @@ spec:
                               type: integer
                           required:
                           - maxReplicas
+                          type: object
+                        snapshot:
+                          description: |-
+                            Snapshot enables capture and restore for this group's replicas. A member clique
+                            participates when it has snapshot settings.
+                          properties:
+                            captureDeadlineSeconds:
+                              description: CaptureDeadlineSeconds bounds an automatic
+                                capture. If omitted, Grove chooses the deadline.
+                              format: int64
+                              minimum: 1
+                              type: integer
+                            snapshotRef:
+                              description: |-
+                                SnapshotRef names an existing snapshot in the same namespace as the PodCliqueSet.
+                                It names a PodGroupSnapshot for a scaling group or a PodSnapshot for a standalone PodClique.
+                                If omitted, Grove manages capture automatically.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                            startupPolicy:
+                              description: StartupPolicy controls startup while a
+                                snapshot is pending. Defaults to Immediate.
+                              enum:
+                              - Immediate
+                              - WaitForCheckpoint
+                              type: string
                           type: object
                         topologyConstraint:
                           description: |-
@@ -20947,6 +21055,87 @@ spec:
                               description: RoleName is the name of the role that this
                                 PodClique will assume.
                               type: string
+                            snapshot:
+                              description: |-
+                                Snapshot selects the containers to capture in each Pod. For a scaling group member,
+                                it participates in the group's snapshot. For a standalone clique, it enables snapshotting.
+                              properties:
+                                additionalContainers:
+                                  description: AdditionalContainers lists regular
+                                    containers that run during capture without being
+                                    captured.
+                                  items:
+                                    maxLength: 63
+                                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                                    type: string
+                                  type: array
+                                  x-kubernetes-list-type: set
+                                captureDeadlineSeconds:
+                                  description: CaptureDeadlineSeconds bounds an automatic
+                                    capture. If omitted, Grove chooses the deadline.
+                                  format: int64
+                                  minimum: 1
+                                  type: integer
+                                containers:
+                                  description: Containers selects the regular containers
+                                    to capture. Exactly one target is supported.
+                                  items:
+                                    description: SnapshotContainer configures one
+                                      capture target.
+                                    properties:
+                                      name:
+                                        description: Name identifies a regular container
+                                          in the Pod template.
+                                        maxLength: 63
+                                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                                        type: string
+                                      settings:
+                                        description: |-
+                                          Settings contains Snapshot's per-container settings, such as checkpointReadinessProbe and
+                                          lifecycle. Grove takes the container name from Name. Settings must omit name.
+                                          Snapshot validates the remaining fields.
+                                        type: object
+                                        x-kubernetes-preserve-unknown-fields: true
+                                    required:
+                                    - name
+                                    type: object
+                                  maxItems: 1
+                                  minItems: 1
+                                  type: array
+                                  x-kubernetes-list-map-keys:
+                                  - name
+                                  x-kubernetes-list-type: map
+                                memberIDs:
+                                  description: |-
+                                    MemberIDs maps this clique's Pod indices to the member IDs of an existing group snapshot.
+                                    It is valid only when the owning scaling group names a snapshot. The list has one entry
+                                    per Pod in the clique. Omission uses Grove's group-wide Pod indices.
+                                  items:
+                                    maxLength: 63
+                                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                                    type: string
+                                  maxItems: 256
+                                  minItems: 1
+                                  type: array
+                                  x-kubernetes-list-type: atomic
+                                snapshotRef:
+                                  description: |-
+                                    SnapshotRef names an existing snapshot in the same namespace as the PodCliqueSet.
+                                    It names a PodGroupSnapshot for a scaling group or a PodSnapshot for a standalone PodClique.
+                                    If omitted, Grove manages capture automatically.
+                                  maxLength: 253
+                                  minLength: 1
+                                  type: string
+                                startupPolicy:
+                                  description: StartupPolicy controls startup while
+                                    a snapshot is pending. Defaults to Immediate.
+                                  enum:
+                                  - Immediate
+                                  - WaitForCheckpoint
+                                  type: string
+                              required:
+                              - containers
+                              type: object
                             startsAfter:
                               description: |-
                                 StartsAfter provides you a way to explicitly define the startup dependencies amongst cliques.
@@ -21683,6 +21872,33 @@ spec:
                               type: integer
                           required:
                           - maxReplicas
+                          type: object
+                        snapshot:
+                          description: |-
+                            Snapshot enables capture and restore for this group's replicas. A member clique
+                            participates when it has snapshot settings.
+                          properties:
+                            captureDeadlineSeconds:
+                              description: CaptureDeadlineSeconds bounds an automatic
+                                capture. If omitted, Grove chooses the deadline.
+                              format: int64
+                              minimum: 1
+                              type: integer
+                            snapshotRef:
+                              description: |-
+                                SnapshotRef names an existing snapshot in the same namespace as the PodCliqueSet.
+                                It names a PodGroupSnapshot for a scaling group or a PodSnapshot for a standalone PodClique.
+                                If omitted, Grove manages capture automatically.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                            startupPolicy:
+                              description: StartupPolicy controls startup while a
+                                snapshot is pending. Defaults to Immediate.
+                              enum:
+                              - Immediate
+                              - WaitForCheckpoint
+                              type: string
                           type: object
                         topologyConstraint:
                           description: |-

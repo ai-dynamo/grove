@@ -15,6 +15,8 @@
 package v1alpha1
 
 import (
+	"github.com/ai-dynamo/grove/operator/api/core/v1beta1"
+
 	resourcev1 "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -526,6 +528,11 @@ func (tc *TopologyConstraint) ReferencedDomains() []TopologyDomain {
 // Each member PodClique.Replicas will be computed as a product of PodCliqueScalingGroupConfig.Replicas and PodCliqueTemplateSpec.Spec.Replicas.
 // NOTE: If a PodCliqueScalingGroupConfig is defined, then for the member PodClique's, individual AutoScalingConfig cannot be defined.
 type PodCliqueScalingGroupConfig struct {
+	// Snapshot enables capture and restore for this group's replicas. A member clique
+	// participates when it has snapshot settings.
+	// +optional
+	Snapshot *v1beta1.SnapshotPolicy `json:"snapshot,omitempty"`
+
 	// Name is the name of the PodCliqueScalingGroupConfig. This should be unique within the PodCliqueSet.
 	// It allows consumers to give a semantic name to a group of PodCliques that needs to be scaled together.
 	Name string `json:"name"`

@@ -326,6 +326,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
+| `snapshot` _[SnapshotPolicy](#snapshotpolicy)_ | Snapshot enables capture and restore for this group's replicas. A member clique<br />participates when it has snapshot settings. |  |  |
 | `name` _string_ | Name is the name of the PodCliqueScalingGroupConfig. This should be unique within the PodCliqueSet.<br />It allows consumers to give a semantic name to a group of PodCliques that needs to be scaled together. |  |  |
 | `cliqueNames` _string array_ | CliqueNames is the ordered list of PodClique names that are part of the scaling group.<br />The order determines the group-wide pod indices exposed through the<br />grove.io/podcliquescalinggroup-pod-index Pod label and GROVE_PCSG_POD_INDEX environment variable. |  |  |
 | `annotations` _object (keys:string, values:string)_ | Annotations is an unstructured key value map stored with a resource that may be<br />set by external tools to store and retrieve arbitrary metadata. They are not<br />queryable and should be preserved when modifying objects.<br />More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/annotations |  |  |
@@ -610,6 +611,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
+| `snapshot` _[PodCliqueSnapshot](#podcliquesnapshot)_ | Snapshot selects the containers to capture in each Pod. For a scaling group member,<br />it participates in the group's snapshot. For a standalone clique, it enables snapshotting. |  |  |
 | `roleName` _string_ | RoleName is the name of the role that this PodClique will assume. |  |  |
 | `podSpec` _[PodSpec](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#podspec-v1-core)_ | Spec is the spec of the pods in the clique. |  |  |
 | `replicas` _integer_ | Replicas is the number of replicas of the pods in the clique. It cannot be less than 1. |  |  |
@@ -1318,6 +1320,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
+| `snapshot` _[SnapshotPolicy](#snapshotpolicy)_ | Snapshot enables capture and restore for this group's replicas. A member clique<br />participates when it has snapshot settings. |  |  |
 | `name` _string_ | Name is the name of the PodCliqueScalingGroupConfig. This should be unique within the PodCliqueSet.<br />It allows consumers to give a semantic name to a group of PodCliques that needs to be scaled together. |  |  |
 | `cliqueNames` _string array_ | CliqueNames is the ordered list of PodClique names that are part of the scaling group.<br />The order determines the group-wide pod indices exposed through the<br />grove.io/podcliquescalinggroup-pod-index Pod label and GROVE_PCSG_POD_INDEX environment variable. |  |  |
 | `annotations` _object (keys:string, values:string)_ | Annotations is an unstructured key value map stored with a resource that may be<br />set by external tools to store and retrieve arbitrary metadata. They are not<br />queryable and should be preserved when modifying objects.<br />More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/annotations |  |  |
@@ -1587,6 +1590,28 @@ _Appears in:_
 | `type` _[UpdateStrategyType](#updatestrategytype)_ | Type indicates the type of update strategy.<br />This strategy applies uniformly to both standalone PodCliques and<br />PodCliqueScalingGroups within the PodCliqueSet.<br />Default is RollingRecreate. | RollingRecreate | Enum: [Coherent RollingRecreate OnDelete] <br /> |
 
 
+#### PodCliqueSnapshot
+
+
+
+PodCliqueSnapshot selects the containers to capture in each Pod of a clique.
+
+
+
+_Appears in:_
+- [PodCliqueSpec](#podcliquespec)
+- [PodCliqueSpec](#podcliquespec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `startupPolicy` _[SnapshotStartupPolicy](#snapshotstartuppolicy)_ | StartupPolicy controls startup while a snapshot is pending. Defaults to Immediate. |  | Enum: [Immediate WaitForCheckpoint] <br /> |
+| `snapshotRef` _string_ | SnapshotRef names an existing snapshot in the same namespace as the PodCliqueSet.<br />It names a PodGroupSnapshot for a scaling group or a PodSnapshot for a standalone PodClique.<br />If omitted, Grove manages capture automatically. |  | MaxLength: 253 <br />MinLength: 1 <br /> |
+| `captureDeadlineSeconds` _integer_ | CaptureDeadlineSeconds bounds an automatic capture. If omitted, Grove chooses the deadline. |  | Minimum: 1 <br /> |
+| `containers` _[SnapshotContainer](#snapshotcontainer) array_ | Containers selects the regular containers to capture. Exactly one target is supported. |  | MaxItems: 1 <br />MinItems: 1 <br /> |
+| `additionalContainers` _string array_ | AdditionalContainers lists regular containers that run during capture without being captured. |  | items:MaxLength: 63 <br />items:Pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ <br /> |
+| `memberIDs` _string array_ | MemberIDs maps this clique's Pod indices to the member IDs of an existing group snapshot.<br />It is valid only when the owning scaling group names a snapshot. The list has one entry<br />per Pod in the clique. Omission uses Grove's group-wide Pod indices. |  | MaxItems: 256 <br />MinItems: 1 <br />items:MaxLength: 63 <br />items:Pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ <br /> |
+
+
 #### PodCliqueSpec
 
 
@@ -1601,6 +1626,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
+| `snapshot` _[PodCliqueSnapshot](#podcliquesnapshot)_ | Snapshot selects the containers to capture in each Pod. For a scaling group member,<br />it participates in the group's snapshot. For a standalone clique, it enables snapshotting. |  |  |
 | `roleName` _string_ | RoleName is the name of the role that this PodClique will assume. |  |  |
 | `podSpec` _[PodSpec](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#podspec-v1-core)_ | Spec is the spec of the pods in the clique. |  |  |
 | `replicas` _integer_ | Replicas is the number of replicas of the pods in the clique. It cannot be less than 1. |  |  |
@@ -1882,6 +1908,62 @@ _Appears in:_
 | `inSync` _boolean_ | InSync is true when the scheduler backend topology levels match the ClusterTopologyBinding levels. |  |  |
 | `schedulerBackendTopologyObservedGeneration` _integer_ | SchedulerBackendTopologyObservedGeneration is the generation of the backend topology<br />resource that was last compared. Zero if the resource was not found. |  |  |
 | `message` _string_ | Message provides detail when InSync is false. |  |  |
+
+
+#### SnapshotContainer
+
+
+
+SnapshotContainer configures one capture target.
+
+
+
+_Appears in:_
+- [PodCliqueSnapshot](#podcliquesnapshot)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `name` _string_ | Name identifies a regular container in the Pod template. |  | MaxLength: 63 <br />Pattern: `^[a-z0-9]([-a-z0-9]*[a-z0-9])?$` <br /> |
+| `settings` _[RawExtension](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#rawextension-runtime-pkg)_ | Settings contains Snapshot's per-container settings, such as checkpointReadinessProbe and<br />lifecycle. Grove takes the container name from Name. Settings must omit name.<br />Snapshot validates the remaining fields. |  | Type: object <br /> |
+
+
+#### SnapshotPolicy
+
+
+
+SnapshotPolicy configures capture and restore for a scaling group or a standalone PodClique.
+
+
+
+_Appears in:_
+- [PodCliqueScalingGroupConfig](#podcliquescalinggroupconfig)
+- [PodCliqueScalingGroupConfig](#podcliquescalinggroupconfig)
+- [PodCliqueSnapshot](#podcliquesnapshot)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `startupPolicy` _[SnapshotStartupPolicy](#snapshotstartuppolicy)_ | StartupPolicy controls startup while a snapshot is pending. Defaults to Immediate. |  | Enum: [Immediate WaitForCheckpoint] <br /> |
+| `snapshotRef` _string_ | SnapshotRef names an existing snapshot in the same namespace as the PodCliqueSet.<br />It names a PodGroupSnapshot for a scaling group or a PodSnapshot for a standalone PodClique.<br />If omitted, Grove manages capture automatically. |  | MaxLength: 253 <br />MinLength: 1 <br /> |
+| `captureDeadlineSeconds` _integer_ | CaptureDeadlineSeconds bounds an automatic capture. If omitted, Grove chooses the deadline. |  | Minimum: 1 <br /> |
+
+
+#### SnapshotStartupPolicy
+
+_Underlying type:_ _string_
+
+SnapshotStartupPolicy determines how a replica starts while its snapshot is pending.
+
+_Validation:_
+- Enum: [Immediate WaitForCheckpoint]
+
+_Appears in:_
+- [PodCliqueSnapshot](#podcliquesnapshot)
+- [SnapshotPolicy](#snapshotpolicy)
+
+| Field | Description |
+| --- | --- |
+| `Immediate` | SnapshotStartupImmediate allows replicas to start cold while they wait for a snapshot.<br /> |
+| `WaitForCheckpoint` | SnapshotStartupWaitForCheckpoint waits for a ready snapshot before creating restore Pods.<br /> |
 
 
 #### TopologyConstraint
