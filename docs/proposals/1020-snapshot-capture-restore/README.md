@@ -28,7 +28,7 @@
     - [Snapshot availability](#snapshot-availability)
     - [Capture retries](#capture-retries)
     - [Restore retries](#restore-retries)
-    - [Passing Snapshot settings through](#passing-snapshot-settings-through)
+    - [Capture-specific startup](#capture-specific-startup)
     - [Recording the captured snapshot](#recording-the-captured-snapshot)
     - [Choosing how each replica starts](#choosing-how-each-replica-starts)
     - [Checking whether a snapshot still matches](#checking-whether-a-snapshot-still-matches)
@@ -128,10 +128,9 @@ becomes Ready.
 
 ### Configuration
 
-These are partial PodCliqueSet (PCS) template entries; ordinary Pod templates
-are omitted. New field names and placement are proposed. Deadline values are
-examples, not defaults. Readiness and resume settings use Snapshot's API; how
-Grove exposes those types is still open.
+These PodCliqueSet (PCS) template excerpts show the draft API in
+[#1043](https://github.com/ai-dynamo/grove/pull/1043). The deadline values are
+examples.
 
 #### PCSG
 
@@ -151,29 +150,27 @@ cliques:
   - name: leader
     spec:
       snapshot:
-        containers: [engine]
-        additionalContainers: [helper]
-        podSnapshotTemplate:
-          containers:
-            - name: engine
+        containers:
+          - name: engine
+            settings:
               checkpointReadinessProbe:
                 file: {path: /tmp/ready-for-snapshot}
               lifecycle:
                 postRestore:
                   file: {path: /tmp/restore-complete}
+        additionalContainers: [helper]
   - name: worker
     spec:
       snapshot:
-        containers: [engine]
-        additionalContainers: [helper]
-        podSnapshotTemplate:
-          containers:
-            - name: engine
+        containers:
+          - name: engine
+            settings:
               checkpointReadinessProbe:
                 file: {path: /tmp/ready-for-snapshot}
               lifecycle:
                 postRestore:
                   file: {path: /tmp/restore-complete}
+        additionalContainers: [helper]
   - name: metrics
     # spec: the ordinary metrics Pod template.
 ```
@@ -196,16 +193,15 @@ Entry under `spec.template.cliques`, not named by any PCSG:
       startupPolicy: WaitForCheckpoint
       # snapshotRef: prepared-worker  # Use an existing PodSnapshot instead.
       captureDeadlineSeconds: 600
-      containers: [engine]
-      additionalContainers: [helper]
-      podSnapshotTemplate:
-        containers:
-          - name: engine
+      containers:
+        - name: engine
+          settings:
             checkpointReadinessProbe:
               file: {path: /tmp/ready-for-snapshot}
             lifecycle:
               postRestore:
                 file: {path: /tmp/restore-complete}
+      additionalContainers: [helper]
     # podSpec: the ordinary engine and helper container specifications.
 ```
 
@@ -231,20 +227,21 @@ Grove builds capture Pods from the normal Pod templates:
 | Other regular containers | Omit from capture Pods. |
 | `initContainers` | Keep unchanged, including native sidecars. |
 
-The lists must name existing regular containers, without duplicates or overlap.
-Serving Pods keep all normal containers: selected containers restore; others
-start fresh. Grove does not stop helpers while they are still doing capture work.
-Startup commands, readiness and resume actions, storage options, and the capture
-deadline come from the API. Grove forwards Snapshot settings without defining a
-second version of each setting. Snapshot's operator configuration sets the group
-formation timeout and restore deadline. Grove exposes neither setting.
+Each regular container in the Pod template can appear once across both lists.
+A target entry has a `name` and optional `settings` for readiness and resume
+actions. Grove supplies the name from the entry and forwards the settings to
+Snapshot for validation.
+
+Serving Pods keep all regular containers. Selected containers restore and
+others start fresh. Capture helpers run until their work is complete.
+Snapshot's operator configuration sets the group formation timeout and restore
+deadline.
 
 ### Pod preparation
 
-A cold start uses the normal Pod template. For capture, the workload author
-supplies any capture-specific startup settings. Grove uses Snapshot's shared
-library to prepare the Pods for capture or restore, including adding volumes,
-probes, and annotations.
+Cold start and capture use the command and arguments in the normal Pod template.
+Grove uses Snapshot's shared library to prepare the Pods for capture or restore,
+including adding volumes, probes, and annotations.
 
 Group restore Pods name the `PodGroupSnapshot`, the labels that identify their
 replica, and the label that carries their member ID. Snapshot's `BuildGroupTarget`
@@ -462,13 +459,17 @@ podCliqueScalingGroups:
 cliques:
   - name: leader
     spec:
+      replicas: 1
       snapshot:
-        containers: [engine]
+        containers:
+          - name: engine
         memberIDs: [saved-head]
   - name: worker
     spec:
+      replicas: 2
       snapshot:
-        containers: [engine]
+        containers:
+          - name: engine
         memberIDs: [saved-worker-a, saved-worker-b]
 ```
 
@@ -517,12 +518,7 @@ attempts? How does a user request another attempt after reaching the limit?
 Should Grove retry a failed restore automatically? If so, how many times and with
 what delay?
 
-#### Passing Snapshot settings through
-
-Should Grove reuse Snapshot's API types or accept a block of settings that it
-forwards unchanged? Reusing types gives typed validation, but exposing new fields
-requires updating Grove's Snapshot dependency and CRDs. Forwarding settings can
-avoid that update only when Grove does not need to act on the new fields itself.
+#### Capture-specific startup
 
 How should a workload supply a different command or arguments for capture?
 
