@@ -7,7 +7,7 @@
 
 Grove is a Kubernetes API for running multi-pod AI workloads, such as disaggregated inference, distributed training, and RL pipelines, as one unit. You describe every component of the system in a single custom resource, and Grove schedules, starts, scales, and places those components together.
 
-Frameworks and platforms such as Dynamo, Kubeflow Trainer, llm-d, Megatron-LM, Ray, and verl can run on Grove, so platform teams support them all without writing scheduler-specific controllers.
+Any framework can run its workloads on Grove, so platform teams support them all without writing scheduler-specific controllers.
 
 ## Why Grove
 
