@@ -17,16 +17,22 @@ package service
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
+	"time"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
-	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/components/sync"
+	"github.com/ai-dynamo/grove/operator/internal/controller/common/component"
+	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/sync"
+	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
+	testutils "github.com/ai-dynamo/grove/operator/test/utils"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -46,23 +52,7 @@ func TestNew(t *testing.T) {
 	operator := New(cl, scheme)
 
 	assert.NotNil(t, operator)
-}
-
-func serviceForReplica(pcsName, namespace string, replicaIndex int, ownerReference metav1.OwnerReference) *corev1.Service {
-	serviceName := fmt.Sprintf("%s-%d", pcsName, replicaIndex)
-	return &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      serviceName,
-			Namespace: namespace,
-			Labels: map[string]string{
-				apicommon.LabelManagedByKey:             apicommon.LabelManagedByValue,
-				apicommon.LabelPartOfKey:                pcsName,
-				apicommon.LabelComponentKey:             apicommon.LabelComponentNamePodCliqueSetReplicaHeadlessService,
-				apicommon.LabelPodCliqueSetReplicaIndex: fmt.Sprintf("%d", replicaIndex),
-			},
-			OwnerReferences: []metav1.OwnerReference{ownerReference},
-		},
-	}
+	assert.Implements(t, (*component.PCSReplicaResourceObserver)(nil), operator)
 }
 
 // TestGetExistingResourceNames tests getting existing service names.
@@ -196,6 +186,207 @@ func TestGetExistingResourceNames(t *testing.T) {
 		// Should not include the service owned by another PCS
 		assert.Empty(t, names)
 	})
+}
+
+func TestReplicaIndicesWithRemainingResources(t *testing.T) {
+	t.Parallel()
+
+	pcs := testutils.NewPodCliqueSetBuilder("test-pcs", "default", "pcs-uid").Build()
+	ownerReference := *metav1.NewControllerRef(
+		pcs, grovecorev1beta1.SchemeGroupVersion.WithKind("PodCliqueSet"),
+	)
+
+	previousOwnerReference := ownerReference
+	previousOwnerReference.UID = "previous-pcs-uid"
+
+	nonControllerReference := ownerReference
+	nonControllerReference.Controller = ptr.To(false)
+
+	terminatingService := serviceForReplica(pcs.Name, pcs.Namespace, 1, ownerReference)
+	terminatingService.Finalizers = []string{"test.grove.io/hold"}
+	terminatingService.DeletionTimestamp = ptr.To(metav1.NewTime(time.Unix(1, 0)))
+
+	unrelatedService := serviceForReplica(pcs.Name, pcs.Namespace, 0, ownerReference)
+	unrelatedService.Labels[apicommon.LabelComponentKey] = apicommon.LabelComponentNamePodGang
+
+	malformedService := serviceForReplica(pcs.Name, pcs.Namespace, 0, ownerReference)
+	malformedService.Labels[apicommon.LabelPodCliqueSetReplicaIndex] = "invalid"
+
+	missingLabelService := serviceForReplica(pcs.Name, pcs.Namespace, 0, ownerReference)
+	delete(missingLabelService.Labels, apicommon.LabelPodCliqueSetReplicaIndex)
+
+	testCases := []struct {
+		name                    string
+		services                []*corev1.Service
+		pcsReplicaIndices       []int
+		wantRemainingPCSIndices []int
+		wantError               bool
+	}{
+		{
+			name:              "no Services remain",
+			pcsReplicaIndices: []int{0, 1},
+		},
+		{
+			name: "returns only requested indices without duplicates",
+			services: []*corev1.Service{
+				serviceForReplica(pcs.Name, pcs.Namespace, 0, ownerReference),
+				serviceForReplica(pcs.Name, pcs.Namespace, 2, ownerReference),
+				serviceForReplica(pcs.Name, pcs.Namespace, 4, ownerReference),
+			},
+			pcsReplicaIndices:       []int{4, 0, 1, 4},
+			wantRemainingPCSIndices: []int{0, 4},
+		},
+		{
+			name:                    "terminating Service still remains",
+			services:                []*corev1.Service{terminatingService},
+			pcsReplicaIndices:       []int{1},
+			wantRemainingPCSIndices: []int{1},
+		},
+		{
+			name: "excludes previous PCS owner UID",
+			services: []*corev1.Service{
+				serviceForReplica(pcs.Name, pcs.Namespace, 0, previousOwnerReference),
+			},
+			pcsReplicaIndices: []int{0},
+		},
+		{
+			name: "excludes non-controller owner reference",
+			services: []*corev1.Service{
+				serviceForReplica(pcs.Name, pcs.Namespace, 0, nonControllerReference),
+			},
+			pcsReplicaIndices: []int{0},
+		},
+		{
+			name: "excludes another namespace",
+			services: []*corev1.Service{
+				serviceForReplica(pcs.Name, "other-namespace", 0, ownerReference),
+			},
+			pcsReplicaIndices: []int{0},
+		},
+		{
+			name:              "excludes another component",
+			services:          []*corev1.Service{unrelatedService},
+			pcsReplicaIndices: []int{0},
+		},
+		{
+			name:              "rejects malformed replica index",
+			services:          []*corev1.Service{malformedService},
+			pcsReplicaIndices: []int{0},
+			wantError:         true,
+		},
+		{
+			name:              "rejects missing replica index",
+			services:          []*corev1.Service{missingLabelService},
+			pcsReplicaIndices: []int{0},
+			wantError:         true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			clientBuilder := testutils.NewTestClientBuilder()
+			for _, svc := range tc.services {
+				clientBuilder.WithObjects(svc.DeepCopy())
+			}
+			cl := clientBuilder.Build()
+			observer := New(cl, cl.Scheme()).(component.PCSReplicaResourceObserver)
+
+			pcsToObserve := pcs.DeepCopy()
+			pcsReplicaIndices := slices.Clone(tc.pcsReplicaIndices)
+			before := &corev1.ServiceList{}
+			require.NoError(t, cl.List(t.Context(), before))
+
+			remainingPCSReplicaIndices, err := observer.ReplicaIndicesWithRemainingResources(
+				t.Context(), pcsToObserve, pcsReplicaIndices,
+			)
+
+			after := &corev1.ServiceList{}
+			require.NoError(t, cl.List(t.Context(), after))
+			assert.ElementsMatch(t, before.Items, after.Items)
+			assert.Equal(t, pcs, pcsToObserve)
+			assert.Equal(t, tc.pcsReplicaIndices, pcsReplicaIndices)
+
+			if tc.wantError {
+				var observationError *groveerr.GroveError
+				require.ErrorAs(t, err, &observationError)
+				assert.Equal(t, errObservePodCliqueSetService, observationError.Code)
+				assert.Equal(t, component.OperationObservePCSReplicaResources, observationError.Operation)
+				assert.NotNil(t, observationError.Cause)
+				assert.Nil(t, remainingPCSReplicaIndices)
+				return
+			}
+
+			require.NoError(t, err)
+			assert.ElementsMatch(t, tc.wantRemainingPCSIndices, remainingPCSReplicaIndices)
+			assert.True(t, slices.IsSorted(remainingPCSReplicaIndices))
+		})
+	}
+}
+
+func TestReplicaIndicesWithRemainingResourcesSkipsListingForEmptyRequests(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name              string
+		pcsReplicaIndices []int
+	}{
+		{name: "nil request"},
+		{name: "empty request", pcsReplicaIndices: []int{}},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			pcs := testutils.NewPodCliqueSetBuilder("test-pcs", "default", "pcs-uid").Build()
+			cl := testutils.NewTestClientBuilder().
+				RecordErrorForObjectsMatchingLabels(
+					testutils.ClientMethodList,
+					client.ObjectKey{Namespace: pcs.Namespace},
+					corev1.SchemeGroupVersion.WithKind("ServiceList"),
+					nil,
+					apierrors.NewServiceUnavailable("Service list must not be called"),
+				).
+				Build()
+			observer := New(cl, cl.Scheme()).(component.PCSReplicaResourceObserver)
+
+			remainingPCSReplicaIndices, err := observer.ReplicaIndicesWithRemainingResources(
+				t.Context(), pcs, tc.pcsReplicaIndices,
+			)
+
+			require.NoError(t, err)
+			assert.Empty(t, remainingPCSReplicaIndices)
+		})
+	}
+}
+
+func TestReplicaIndicesWithRemainingResourcesPropagatesListError(t *testing.T) {
+	t.Parallel()
+
+	pcs := testutils.NewPodCliqueSetBuilder("test-pcs", "default", "pcs-uid").Build()
+	listError := apierrors.NewServiceUnavailable("Service list failed")
+	cl := testutils.NewTestClientBuilder().
+		RecordErrorForObjectsMatchingLabels(
+			testutils.ClientMethodList,
+			client.ObjectKey{Namespace: pcs.Namespace},
+			corev1.SchemeGroupVersion.WithKind("ServiceList"),
+			nil,
+			listError,
+		).
+		Build()
+	observer := New(cl, cl.Scheme()).(component.PCSReplicaResourceObserver)
+
+	remainingPCSReplicaIndices, err := observer.ReplicaIndicesWithRemainingResources(
+		t.Context(), pcs, []int{0},
+	)
+
+	var observationError *groveerr.GroveError
+	require.ErrorAs(t, err, &observationError)
+	assert.Equal(t, errObservePodCliqueSetService, observationError.Code)
+	assert.Equal(t, component.OperationObservePCSReplicaResources, observationError.Operation)
+	assert.ErrorIs(t, observationError.Cause, listError)
+	assert.Nil(t, remainingPCSReplicaIndices)
 }
 
 // TestSync tests synchronizing services.
@@ -355,7 +546,7 @@ func TestSyncUsesSparseReplicaIndices(t *testing.T) {
 	result, err := operator.Sync(context.Background(), logr.Discard(), pcs, state)
 
 	require.NoError(t, err)
-	assert.Equal(t, []int{1}, result.ScaleInReplicaIndicesAwaitingResourceCleanup)
+	assert.Equal(t, pcssync.Result{}, result)
 	serviceList := &corev1.ServiceList{}
 	require.NoError(t, cl.List(context.Background(), serviceList, client.InNamespace(pcs.Namespace)))
 	serviceNames := make([]string, 0, len(serviceList.Items))
@@ -363,6 +554,12 @@ func TestSyncUsesSparseReplicaIndices(t *testing.T) {
 		serviceNames = append(serviceNames, service.Name)
 	}
 	assert.ElementsMatch(t, []string{"test-pcs-0", "test-pcs-2", "test-pcs-4"}, serviceNames)
+	observer := operator.(component.PCSReplicaResourceObserver)
+	pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
+		t.Context(), pcs, []int{0, 1, 2, 4},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, []int{0, 2, 4}, pcsReplicaIndicesWithRemainingResources)
 	assert.Equal(t, []int{0, 2, 4}, state.ExpectedReplicaIndices)
 	assert.Equal(t, []int{1}, state.ScaleInReplicaIndices)
 }
@@ -435,4 +632,21 @@ func TestDelete(t *testing.T) {
 		// Should not error when services don't exist
 		require.NoError(t, err)
 	})
+}
+
+func serviceForReplica(pcsName, namespace string, replicaIndex int, ownerReference metav1.OwnerReference) *corev1.Service {
+	serviceName := fmt.Sprintf("%s-%d", pcsName, replicaIndex)
+	return &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      serviceName,
+			Namespace: namespace,
+			Labels: map[string]string{
+				apicommon.LabelManagedByKey:             apicommon.LabelManagedByValue,
+				apicommon.LabelPartOfKey:                pcsName,
+				apicommon.LabelComponentKey:             apicommon.LabelComponentNamePodCliqueSetReplicaHeadlessService,
+				apicommon.LabelPodCliqueSetReplicaIndex: fmt.Sprintf("%d", replicaIndex),
+			},
+			OwnerReferences: []metav1.OwnerReference{ownerReference},
+		},
+	}
 }

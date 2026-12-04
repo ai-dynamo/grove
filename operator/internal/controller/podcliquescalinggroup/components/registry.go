@@ -27,6 +27,6 @@ import (
 // CreateOperatorRegistry initializes the operator registry for the PodCliqueScalingGroup reconciler.
 func CreateOperatorRegistry(mgr manager.Manager, eventRecorder record.EventRecorder, expStore *expect.ExpectationsStore) component.OperatorRegistry[v1beta1.PodCliqueScalingGroup, component.EmptyState, component.NoResult] {
 	reg := component.NewOperatorRegistry[v1beta1.PodCliqueScalingGroup, component.EmptyState, component.NoResult]()
-	reg.Register(component.KindPodClique, podclique.New(mgr.GetClient(), mgr.GetScheme(), eventRecorder, expStore))
+	reg.Register(component.KindPodClique, podclique.New(mgr.GetClient(), mgr.GetScheme(), eventRecorder, expStore), component.AsReplicaScoped())
 	return reg
 }
