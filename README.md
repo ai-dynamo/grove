@@ -52,7 +52,7 @@ Grove adds four concepts to Kubernetes:
 | [PodCliqueScalingGroup](operator/api/core/v1beta1/scalinggroup.go) | A set of cliques that scale together as one unit, such as a prefill leader and its workers. |
 | [PodGang](scheduler/api/core/v1alpha1/podgang.go) | The unit Grove hands to the scheduler: pods that must be placed together or not at all. Grove creates PodGangs for you from the other three. |
 
-For example, here is the prefill part of a disaggregated serving stack, where each prefill instance is one leader and four GPU workers that must be placed together, start in order, sit on one rack, and scale as a unit:
+For example, here is the prefill part of a disaggregated serving stack, where each prefill instance is one leader and four workers that must be placed together, start in order, sit on one rack, and scale as a unit:
 
 ```yaml
 # Excerpt from a PodCliqueSet spec.template
@@ -61,7 +61,7 @@ cliques:
     spec:
       replicas: 4
       minAvailable: 4                 # all four workers, or none of them
-      podSpec: ...                    # 8 GPUs each
+      podSpec: ...                    # a full node each
   - name: prefill-leader
     spec:
       replicas: 1
