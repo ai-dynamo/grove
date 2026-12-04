@@ -39,7 +39,7 @@ kubectl apply -f samples/simple/simple1.yaml
 kubectl get pcs,pclq,pcsg,pg,pod -o wide
 ```
 
-The **→ [Quickstart](docs/quickstart.md)** walks through what each resource is.
+Those are Grove's resources, explained in [How It Works](#how-it-works) below. The **→ [Quickstart](docs/quickstart.md)** walks through each one.
 
 ## How It Works
 
