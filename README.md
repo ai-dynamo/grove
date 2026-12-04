@@ -7,7 +7,7 @@
 
 Grove is a Kubernetes API for running multi-pod AI workloads, such as disaggregated inference, distributed training, and RL pipelines, as one unit. You describe every component of the system in a single custom resource, and Grove schedules, starts, scales, and places those components together.
 
-Frameworks and platforms such as Dynamo, Kubeflow Trainer, llm-d, Megatron-LM, Ray, and verl can generate Grove resources, so platform teams support them all without writing scheduler-specific controllers.
+Frameworks and platforms such as Dynamo, Kubeflow Trainer, llm-d, Megatron-LM, Ray, and verl can run on Grove, so platform teams support them all without writing scheduler-specific controllers.
 
 ## Why Grove
 
@@ -144,16 +144,6 @@ Make Grove easy to upgrade, inspect, and run at scale.
 
 Have a use case that isn't covered? Open a [GitHub Issue](https://github.com/ai-dynamo/grove/issues) or start a [discussion](https://github.com/ai-dynamo/grove/discussions).
 
-## Contributions
+## Contributing and Community
 
-Please read the [contribution guide](CONTRIBUTING.md) before opening your first PR.
-
-## Community, Discussion, and Support
-
-Grove is an open-source project and we welcome community engagement!
-
-Please feel free to start a [discussion thread](https://github.com/ai-dynamo/grove/discussions) if you want to discuss a topic of interest.
-
-If you run into an issue or would like a feature enhancement, please create a [GitHub Issue](https://github.com/ai-dynamo/grove/issues) with the appropriate tag.
-
-To directly reach out to the Grove user and developer community, please join the [#grove channel on CNCF Slack](https://slack.cncf.io/), or [Grove mailing list](https://groups.google.com/g/grove-k8s).
+Read the [contribution guide](CONTRIBUTING.md) before opening your first PR. Report bugs and request features in [GitHub Issues](https://github.com/ai-dynamo/grove/issues), ask questions in [Discussions](https://github.com/ai-dynamo/grove/discussions), and find the community in [#grove on CNCF Slack](https://slack.cncf.io/) or on the [mailing list](https://groups.google.com/g/grove-k8s).
