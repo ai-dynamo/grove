@@ -96,20 +96,20 @@ func (r _resource) GetExistingResourceNames(ctx context.Context, logger logr.Log
 // PodCliques count as remaining. PCSG-owned PodCliques are outside this scope.
 func (r _resource) ReplicaIndicesWithRemainingResources(
 	ctx context.Context,
-	pcsObjectMeta metav1.ObjectMeta,
+	pcs *grovecorev1beta1.PodCliqueSet,
 	pcsReplicaIndices []int,
 ) ([]int, error) {
 	if len(pcsReplicaIndices) == 0 {
 		return nil, nil
 	}
 
-	standalonePCLQs, err := componentutils.GetPodCliquesWithParentPCS(ctx, r.client, pcsObjectMeta)
+	standalonePCLQs, err := componentutils.GetPodCliquesWithParentPCS(ctx, r.client, pcs.ObjectMeta)
 	if err != nil {
 		return nil, groveerr.WrapError(
 			err,
 			errCodeListPodCliques,
 			component.OperationObservePCSReplicaResources,
-			fmt.Sprintf("failed to list standalone PodCliques for PodCliqueSet %v", k8sutils.GetObjectKeyFromObjectMeta(pcsObjectMeta)),
+			fmt.Sprintf("failed to list standalone PodCliques for PodCliqueSet %v", client.ObjectKeyFromObject(pcs)),
 		)
 	}
 

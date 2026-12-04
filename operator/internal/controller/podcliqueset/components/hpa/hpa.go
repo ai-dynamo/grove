@@ -81,13 +81,13 @@ func (r _resource) GetExistingResourceNames(ctx context.Context, logger logr.Log
 // An HPA without a valid PCS replica-index label prevents cleanup confirmation.
 func (r _resource) ReplicaIndicesWithRemainingResources(
 	ctx context.Context,
-	pcsObjectMeta metav1.ObjectMeta,
+	pcs *grovecorev1beta1.PodCliqueSet,
 	pcsReplicaIndices []int,
 ) ([]int, error) {
 	if len(pcsReplicaIndices) == 0 {
 		return nil, nil
 	}
-	existingHPAs, err := r.listExistingHPAs(ctx, pcsObjectMeta)
+	existingHPAs, err := r.listExistingHPAs(ctx, pcs.ObjectMeta)
 	if err != nil {
 		return nil, err
 	}

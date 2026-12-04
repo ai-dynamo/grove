@@ -66,24 +66,6 @@ func TestNewOperatorRegistry(t *testing.T) {
 	})
 }
 
-// Ensure mockOperatorImpl implements Operator interface at compile time
-var _ Operator[grovecorev1beta1.PodCliqueSet, testSyncState, testSyncResult] = (*mockOperatorImpl[grovecorev1beta1.PodCliqueSet, testSyncState, testSyncResult])(nil)
-
-type mockOperatorImpl[T GroveCustomResourceType, S any, R any] struct{}
-
-func (m *mockOperatorImpl[T, S, R]) GetExistingResourceNames(_ context.Context, _ logr.Logger, _ metav1.ObjectMeta) ([]string, error) {
-	return []string{"resource1", "resource2"}, nil
-}
-
-func (m *mockOperatorImpl[T, S, R]) Sync(_ context.Context, _ logr.Logger, _ *T, _ *S) (R, error) {
-	var result R
-	return result, nil
-}
-
-func (m *mockOperatorImpl[T, S, R]) Delete(_ context.Context, _ logr.Logger, _ metav1.ObjectMeta) error {
-	return nil
-}
-
 // TestOperatorRegistryRegister tests registering operators in the registry.
 func TestOperatorRegistryRegister(t *testing.T) {
 	registry := NewOperatorRegistry[grovecorev1beta1.PodCliqueSet, testSyncState, testSyncResult]()
@@ -317,7 +299,7 @@ func TestOperatorRegistryReplicaIndicesWithRemainingResources(t *testing.T) {
 				registry.Register(kind, observer, AsReplicaScoped())
 			}
 
-			remainingPCSReplicaIndices, err := registry.ReplicaIndicesWithRemainingResources(t.Context(), metav1.ObjectMeta{}, []int{3, 2, 1, 0})
+			remainingPCSReplicaIndices, err := registry.ReplicaIndicesWithRemainingResources(t.Context(), &grovecorev1beta1.PodCliqueSet{}, []int{3, 2, 1, 0})
 
 			require.NoError(t, err)
 			assert.Equal(t, tc.wantRemainingPCSIndices, remainingPCSReplicaIndices)
@@ -331,25 +313,28 @@ func TestOperatorRegistryObservationPreservesInputs(t *testing.T) {
 	observer := &mockObserverOperatorImpl[grovecorev1beta1.PodCliqueSet, testSyncState, testSyncResult]{remainingPCSReplicaIndices: []int{2, 0, 2}}
 	registry.Register(KindPodClique, observer)
 	ctx := t.Context()
-	pcsObjectMeta := metav1.ObjectMeta{
-		Namespace: "test-namespace",
-		Name:      "test-pcs",
-		UID:       "pcs-uid",
-		Labels:    map[string]string{"test-label": "test-value"},
+	pcs := &grovecorev1beta1.PodCliqueSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "test-namespace",
+			Name:      "test-pcs",
+			UID:       "pcs-uid",
+			Labels:    map[string]string{"test-label": "test-value"},
+		},
+		Spec: grovecorev1beta1.PodCliqueSetSpec{Replicas: 3},
 	}
 	pcsReplicaIndices := []int{2, 0, 1, 0}
-	originalPCSObjectMeta := pcsObjectMeta.DeepCopy()
+	originalPCS := pcs.DeepCopy()
 	originalPCSReplicaIndices := slices.Clone(pcsReplicaIndices)
 
-	remainingPCSReplicaIndices, err := registry.ReplicaIndicesWithRemainingResources(ctx, pcsObjectMeta, pcsReplicaIndices)
+	remainingPCSReplicaIndices, err := registry.ReplicaIndicesWithRemainingResources(ctx, pcs, pcsReplicaIndices)
 
 	require.NoError(t, err)
 	assert.Equal(t, []int{0, 2}, remainingPCSReplicaIndices)
 	assert.Equal(t, 1, observer.observationCalls)
 	assert.Same(t, ctx, observer.observedContext)
-	assert.Equal(t, *originalPCSObjectMeta, observer.observedPCSObjectMeta)
+	assert.Same(t, pcs, observer.observedPCS)
 	assert.Equal(t, originalPCSReplicaIndices, observer.observedPCSReplicaIndices)
-	assert.Equal(t, *originalPCSObjectMeta, pcsObjectMeta)
+	assert.Equal(t, originalPCS, pcs)
 	assert.Equal(t, originalPCSReplicaIndices, pcsReplicaIndices)
 	assert.Equal(t, []int{2, 0, 2}, observer.remainingPCSReplicaIndices)
 }
@@ -370,7 +355,7 @@ func TestOperatorRegistryObservationSkipsEmptyRequests(t *testing.T) {
 			observer := &mockObserverOperatorImpl[grovecorev1beta1.PodCliqueSet, testSyncState, testSyncResult]{observationError: errors.New("must not be called")}
 			registry.Register(KindPodClique, observer, AsReplicaScoped())
 
-			remainingPCSReplicaIndices, err := registry.ReplicaIndicesWithRemainingResources(t.Context(), metav1.ObjectMeta{}, tc.pcsReplicaIndices)
+			remainingPCSReplicaIndices, err := registry.ReplicaIndicesWithRemainingResources(t.Context(), &grovecorev1beta1.PodCliqueSet{}, tc.pcsReplicaIndices)
 
 			require.NoError(t, err)
 			assert.Empty(t, remainingPCSReplicaIndices)
@@ -386,7 +371,7 @@ func TestOperatorRegistryObservationRequiresReplicaScopedObservers(t *testing.T)
 	registry.Register(KindPodClique, observer, AsReplicaScoped())
 	registry.Register(KindPodCliqueScalingGroup, &mockOperatorImpl[grovecorev1beta1.PodCliqueSet, testSyncState, testSyncResult]{}, AsReplicaScoped())
 
-	remainingPCSReplicaIndices, err := registry.ReplicaIndicesWithRemainingResources(t.Context(), metav1.ObjectMeta{}, []int{0, 1})
+	remainingPCSReplicaIndices, err := registry.ReplicaIndicesWithRemainingResources(t.Context(), &grovecorev1beta1.PodCliqueSet{}, []int{0, 1})
 
 	var observationError *groveerr.GroveError
 	require.ErrorAs(t, err, &observationError)
@@ -415,9 +400,9 @@ func TestOperatorRegistryObservationPropagatesErrors(t *testing.T) {
 				observationError:           tc.cause,
 			}
 			registry.Register(KindPodClique, observer, AsReplicaScoped())
-			pcsObjectMeta := metav1.ObjectMeta{Namespace: "test-namespace", Name: "test-pcs"}
+			pcs := &grovecorev1beta1.PodCliqueSet{ObjectMeta: metav1.ObjectMeta{Namespace: "test-namespace", Name: "test-pcs"}}
 
-			remainingPCSReplicaIndices, err := registry.ReplicaIndicesWithRemainingResources(t.Context(), pcsObjectMeta, []int{0, 1})
+			remainingPCSReplicaIndices, err := registry.ReplicaIndicesWithRemainingResources(t.Context(), pcs, []int{0, 1})
 
 			var observationError *groveerr.GroveError
 			require.ErrorAs(t, err, &observationError)
@@ -447,7 +432,7 @@ func TestOperatorRegistryObservationRejectsUnrequestedIndices(t *testing.T) {
 			observer := &mockObserverOperatorImpl[grovecorev1beta1.PodCliqueSet, testSyncState, testSyncResult]{remainingPCSReplicaIndices: []int{1, tc.unrequestedPCSReplicaIndex}}
 			registry.Register(KindPodClique, observer, AsReplicaScoped())
 
-			remainingPCSReplicaIndices, err := registry.ReplicaIndicesWithRemainingResources(t.Context(), metav1.ObjectMeta{}, []int{0, 1, 2})
+			remainingPCSReplicaIndices, err := registry.ReplicaIndicesWithRemainingResources(t.Context(), &grovecorev1beta1.PodCliqueSet{}, []int{0, 1, 2})
 
 			var observationError *groveerr.GroveError
 			require.ErrorAs(t, err, &observationError)
@@ -459,20 +444,38 @@ func TestOperatorRegistryObservationRejectsUnrequestedIndices(t *testing.T) {
 	}
 }
 
+// Ensure mockOperatorImpl implements Operator interface at compile time
+var _ Operator[grovecorev1beta1.PodCliqueSet, testSyncState, testSyncResult] = (*mockOperatorImpl[grovecorev1beta1.PodCliqueSet, testSyncState, testSyncResult])(nil)
+
+type mockOperatorImpl[T GroveCustomResourceType, S any, R any] struct{}
+
+func (m *mockOperatorImpl[T, S, R]) GetExistingResourceNames(_ context.Context, _ logr.Logger, _ metav1.ObjectMeta) ([]string, error) {
+	return []string{"resource1", "resource2"}, nil
+}
+
+func (m *mockOperatorImpl[T, S, R]) Sync(_ context.Context, _ logr.Logger, _ *T, _ *S) (R, error) {
+	var result R
+	return result, nil
+}
+
+func (m *mockOperatorImpl[T, S, R]) Delete(_ context.Context, _ logr.Logger, _ metav1.ObjectMeta) error {
+	return nil
+}
+
 type mockObserverOperatorImpl[T GroveCustomResourceType, S any, R any] struct {
 	mockOperatorImpl[T, S, R]
 	remainingPCSReplicaIndices []int
 	observationError           error
 	observationCalls           int
 	observedContext            context.Context
-	observedPCSObjectMeta      metav1.ObjectMeta
+	observedPCS                *grovecorev1beta1.PodCliqueSet
 	observedPCSReplicaIndices  []int
 }
 
-func (m *mockObserverOperatorImpl[T, S, R]) ReplicaIndicesWithRemainingResources(ctx context.Context, pcsObjectMeta metav1.ObjectMeta, pcsReplicaIndices []int) ([]int, error) {
+func (m *mockObserverOperatorImpl[T, S, R]) ReplicaIndicesWithRemainingResources(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, pcsReplicaIndices []int) ([]int, error) {
 	m.observationCalls++
 	m.observedContext = ctx
-	m.observedPCSObjectMeta = pcsObjectMeta
+	m.observedPCS = pcs
 	m.observedPCSReplicaIndices = pcsReplicaIndices
 	return m.remainingPCSReplicaIndices, m.observationError
 }

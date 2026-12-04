@@ -60,10 +60,11 @@ type NoResult struct{}
 // Operator registries combine the observations of their registered operators.
 type PCSReplicaResourceObserver interface {
 	// ReplicaIndicesWithRemainingResources returns the subset of pcsReplicaIndices
-	// for which resources associated with the PodCliqueSet identified by pcsObjectMeta
-	// still exist within this observer's scope.
+	// for which resources associated with pcs still exist within this observer's scope.
 	//
-	//   - An index is included when at least one resource remains.
+	//   - Resources intentionally retained outside the component's current management
+	//     scope do not block replica cleanup.
+	//   - An index is included when at least one in-scope resource remains.
 	//   - Resources with a deletion timestamp still count as present.
 	//   - An empty result with a nil error means no resources remain for any requested
 	//     index within this observer's scope. It does not establish cleanup outside
@@ -73,7 +74,7 @@ type PCSReplicaResourceObserver interface {
 	// The method uses cached observations and must work even when intermediate
 	// PodCliqueScalingGroups or PodCliques no longer exist. It must not modify
 	// resources or either input.
-	ReplicaIndicesWithRemainingResources(ctx context.Context, pcsObjectMeta metav1.ObjectMeta, pcsReplicaIndices []int) ([]int, error)
+	ReplicaIndicesWithRemainingResources(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, pcsReplicaIndices []int) ([]int, error)
 }
 
 // Operator manages one kind of component resource for a Grove custom resource.
@@ -217,7 +218,7 @@ func (r *_registry[T, S, R]) ReplicaScopedKinds() sets.Set[Kind] {
 //   - Every replica-scoped operator must have an observer before any observer is called.
 //   - An empty request invokes no observers.
 //   - Observer errors and unrequested indices cause the entire result to be discarded.
-func (r *_registry[T, S, R]) ReplicaIndicesWithRemainingResources(ctx context.Context, pcsObjectMeta metav1.ObjectMeta, pcsReplicaIndices []int) ([]int, error) {
+func (r *_registry[T, S, R]) ReplicaIndicesWithRemainingResources(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, pcsReplicaIndices []int) ([]int, error) {
 	for kind := range r.replicaScopedKinds {
 		if _, exists := r.pcsReplicaResourceObservers[kind]; !exists {
 			return nil, groveerr.New(errCodePCSReplicaResourceObserverMissing, OperationObservePCSReplicaResources,
@@ -232,16 +233,16 @@ func (r *_registry[T, S, R]) ReplicaIndicesWithRemainingResources(ctx context.Co
 	remainingPCSReplicaIndices := sets.New[int]()
 	for kind, observer := range r.pcsReplicaResourceObservers {
 		pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
-			ctx, pcsObjectMeta, pcsReplicaIndices,
+			ctx, pcs, pcsReplicaIndices,
 		)
 		if err != nil {
 			return nil, groveerr.WrapError(err, errCodeObservePCSReplicaResources, OperationObservePCSReplicaResources,
-				fmt.Sprintf("failed to observe resources for component %s of PodCliqueSet %s/%s", kind, pcsObjectMeta.Namespace, pcsObjectMeta.Name))
+				fmt.Sprintf("failed to observe resources for component %s of PodCliqueSet %s/%s", kind, pcs.Namespace, pcs.Name))
 		}
 		for _, pcsReplicaIndex := range pcsReplicaIndicesWithRemainingResources {
 			if !requestedPCSReplicaIndices.Has(pcsReplicaIndex) {
 				return nil, groveerr.New(errCodeInvalidPCSReplicaResourceObservation, OperationObservePCSReplicaResources,
-					fmt.Sprintf("component %s reported unrequested PCS replica index %d for PodCliqueSet %s/%s", kind, pcsReplicaIndex, pcsObjectMeta.Namespace, pcsObjectMeta.Name))
+					fmt.Sprintf("component %s reported unrequested PCS replica index %d for PodCliqueSet %s/%s", kind, pcsReplicaIndex, pcs.Namespace, pcs.Name))
 			}
 			remainingPCSReplicaIndices.Insert(pcsReplicaIndex)
 		}

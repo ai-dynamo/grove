@@ -561,8 +561,8 @@ func TestReplicaIndicesWithRemainingResources(t *testing.T) {
 			observer, ok := operator.(component.PCSReplicaResourceObserver)
 			require.True(t, ok)
 
-			pcsObjectMeta := *pcs.ObjectMeta.DeepCopy()
-			originalPCSObjectMeta := pcsObjectMeta.DeepCopy()
+			pcsToObserve := pcs.DeepCopy()
+			originalPCS := pcsToObserve.DeepCopy()
 			pcsReplicaIndices := []int{4, 0, 1, 4}
 			originalPCSReplicaIndices := slices.Clone(pcsReplicaIndices)
 
@@ -570,13 +570,13 @@ func TestReplicaIndicesWithRemainingResources(t *testing.T) {
 			require.NoError(t, cl.List(t.Context(), podGangsBeforeObservation))
 
 			pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
-				t.Context(), pcsObjectMeta, pcsReplicaIndices,
+				t.Context(), pcsToObserve, pcsReplicaIndices,
 			)
 
 			podGangsAfterObservation := &groveschedulerv1alpha1.PodGangList{}
 			require.NoError(t, cl.List(t.Context(), podGangsAfterObservation))
 			assert.Equal(t, podGangsBeforeObservation, podGangsAfterObservation)
-			assert.Equal(t, *originalPCSObjectMeta, pcsObjectMeta)
+			assert.Equal(t, originalPCS, pcsToObserve)
 			assert.Equal(t, originalPCSReplicaIndices, pcsReplicaIndices)
 
 			if tc.wantErrorCode != "" {
@@ -636,7 +636,7 @@ func TestSyncDeletesUnlabeledLegacyPodGangs(t *testing.T) {
 			observer, ok := operator.(component.PCSReplicaResourceObserver)
 			require.True(t, ok)
 
-			pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(t.Context(), pcs.ObjectMeta, []int{0})
+			pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(t.Context(), pcs, []int{0})
 			var observationError *groveerr.GroveError
 			require.ErrorAs(t, err, &observationError)
 			assert.Equal(t, errCodeGetPCSReplicaIndex, observationError.Code)
@@ -656,7 +656,7 @@ func TestSyncDeletesUnlabeledLegacyPodGangs(t *testing.T) {
 				require.NotNil(t, terminatingPodGang.DeletionTimestamp)
 
 				pcsReplicaIndicesWithRemainingResources, err = observer.ReplicaIndicesWithRemainingResources(
-					t.Context(), pcs.ObjectMeta, []int{0},
+					t.Context(), pcs, []int{0},
 				)
 				require.ErrorAs(t, err, &observationError)
 				assert.Equal(t, errCodeGetPCSReplicaIndex, observationError.Code)
@@ -670,7 +670,7 @@ func TestSyncDeletesUnlabeledLegacyPodGangs(t *testing.T) {
 			require.True(t, apierrors.IsNotFound(err), "expected legacy PodGang to be absent, got %v", err)
 
 			pcsReplicaIndicesWithRemainingResources, err = observer.ReplicaIndicesWithRemainingResources(
-				t.Context(), pcs.ObjectMeta, []int{0},
+				t.Context(), pcs, []int{0},
 			)
 			require.NoError(t, err)
 			assert.Empty(t, pcsReplicaIndicesWithRemainingResources)
@@ -711,7 +711,7 @@ func TestReplicaIndicesWithRemainingResourcesSkipsListingForEmptyPCSReplicaIndic
 			observer, ok := operator.(component.PCSReplicaResourceObserver)
 			require.True(t, ok)
 
-			pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(t.Context(), pcs.ObjectMeta, tc.pcsReplicaIndices)
+			pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(t.Context(), pcs, tc.pcsReplicaIndices)
 			require.NoError(t, err)
 			assert.Empty(t, pcsReplicaIndicesWithRemainingResources)
 		})
@@ -741,7 +741,7 @@ func TestReplicaIndicesWithRemainingResourcesPropagatesListError(t *testing.T) {
 	require.True(t, ok)
 
 	pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
-		t.Context(), pcs.ObjectMeta, []int{0},
+		t.Context(), pcs, []int{0},
 	)
 
 	var observationError *groveerr.GroveError
@@ -813,7 +813,7 @@ func TestSyncRequeuesForPendingPodsWhileDeletingExcessPodGangs(t *testing.T) {
 
 	observer, ok := operator.(component.PCSReplicaResourceObserver)
 	require.True(t, ok)
-	pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(t.Context(), pcs.ObjectMeta, []int{0, 1})
+	pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(t.Context(), pcs, []int{0, 1})
 	require.NoError(t, err)
 	assert.Equal(t, []int{1}, pcsReplicaIndicesWithRemainingResources)
 	assert.Equal(t, []int{1}, state.ExpectedReplicaIndices)

@@ -211,18 +211,18 @@ func TestReplicaIndicesWithRemainingResourcesWithoutPodCliqueParents(t *testing.
 
 			before := &resourcev1.ResourceClaimList{}
 			require.NoError(t, cl.List(t.Context(), before))
-			originalPCSObjectMeta := pcs.ObjectMeta.DeepCopy()
+			originalPCS := pcs.DeepCopy()
 			pcsReplicaIndices := []int{0, 1, 2, 3}
 			originalPCSReplicaIndices := slices.Clone(pcsReplicaIndices)
 
 			pcsReplicaIndicesWithRemainingResources, err := r.ReplicaIndicesWithRemainingResources(
-				t.Context(), pcs.ObjectMeta, pcsReplicaIndices,
+				t.Context(), pcs, pcsReplicaIndices,
 			)
 
 			require.NoError(t, err)
 			assert.Equal(t, []int{2}, pcsReplicaIndicesWithRemainingResources)
 			assert.Zero(t, getCalls)
-			assert.Equal(t, *originalPCSObjectMeta, pcs.ObjectMeta)
+			assert.Equal(t, originalPCS, pcs)
 			assert.Equal(t, originalPCSReplicaIndices, pcsReplicaIndices)
 
 			after := &resourcev1.ResourceClaimList{}
@@ -261,7 +261,7 @@ func TestReplicaIndicesWithRemainingResourcesSkipsListingForEmptyPCSReplicaIndic
 			pcs := newPCS(nil, nil)
 
 			pcsReplicaIndicesWithRemainingResources, err := r.ReplicaIndicesWithRemainingResources(
-				t.Context(), pcs.ObjectMeta, tc.pcsReplicaIndices,
+				t.Context(), pcs, tc.pcsReplicaIndices,
 			)
 
 			require.NoError(t, err)
@@ -306,7 +306,7 @@ func TestReplicaIndicesWithRemainingResourcesPropagatesListErrors(t *testing.T) 
 			pcs := newPCS(nil, nil)
 
 			pcsReplicaIndicesWithRemainingResources, err := r.ReplicaIndicesWithRemainingResources(
-				t.Context(), pcs.ObjectMeta, []int{2},
+				t.Context(), pcs, []int{2},
 			)
 
 			var observationError *groveerr.GroveError
@@ -378,7 +378,7 @@ func TestReplicaIndicesWithRemainingResourcesExcludesUnrelatedResourceClaims(t *
 			r := _resource{client: cl}
 
 			pcsReplicaIndicesWithRemainingResources, err := r.ReplicaIndicesWithRemainingResources(
-				t.Context(), pcs.ObjectMeta, []int{0, 2},
+				t.Context(), pcs, []int{0, 2},
 			)
 
 			require.NoError(t, err)
@@ -422,7 +422,7 @@ func TestReplicaIndicesWithRemainingResourcesFindsClaimsOfReplacedPodClique(t *t
 	require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(oldClaim), before))
 
 	pcsReplicaIndicesWithRemainingResources, err := r.ReplicaIndicesWithRemainingResources(
-		t.Context(), pcs.ObjectMeta, []int{2},
+		t.Context(), pcs, []int{2},
 	)
 
 	require.NoError(t, err)
@@ -447,7 +447,7 @@ func TestReplicaIndicesWithRemainingResourcesRejectsEmptyPCSReplicaIndexLabel(t 
 	r := _resource{client: cl}
 
 	pcsReplicaIndicesWithRemainingResources, err := r.ReplicaIndicesWithRemainingResources(
-		t.Context(), pcs.ObjectMeta, []int{0, 2},
+		t.Context(), pcs, []int{0, 2},
 	)
 
 	var observationError *groveerr.GroveError
@@ -506,7 +506,7 @@ func TestReplicaIndicesWithRemainingResourcesRejectsInvalidLegacyMetadata(t *tes
 			require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(claim), before))
 
 			pcsReplicaIndicesWithRemainingResources, err := r.ReplicaIndicesWithRemainingResources(
-				t.Context(), pcs.ObjectMeta, []int{0, 2},
+				t.Context(), pcs, []int{0, 2},
 			)
 
 			var observationError *groveerr.GroveError
@@ -705,7 +705,7 @@ func TestSyncLabelsNewResourceClaimsWithPCSReplicaIndex(t *testing.T) {
 	}
 
 	pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
-		t.Context(), pcs.ObjectMeta, []int{0, 1, 2},
+		t.Context(), pcs, []int{0, 1, 2},
 	)
 	require.NoError(t, err)
 	assert.Equal(t, []int{2}, pcsReplicaIndicesWithRemainingResources)
@@ -737,7 +737,7 @@ func TestSyncBackfillsPCSReplicaIndexOnDesiredResourceClaims(t *testing.T) {
 	}
 
 	pcsReplicaIndicesWithRemainingResources, err := r.ReplicaIndicesWithRemainingResources(
-		t.Context(), pcs.ObjectMeta, []int{0, 1, 2},
+		t.Context(), pcs, []int{0, 1, 2},
 	)
 	require.NoError(t, err)
 	assert.Equal(t, []int{2}, pcsReplicaIndicesWithRemainingResources)
@@ -758,7 +758,7 @@ func TestSyncBackfillsPCSReplicaIndexOnDesiredResourceClaims(t *testing.T) {
 	}
 
 	pcsReplicaIndicesWithRemainingResources, err = r.ReplicaIndicesWithRemainingResources(
-		t.Context(), pcs.ObjectMeta, []int{0, 1, 2},
+		t.Context(), pcs, []int{0, 1, 2},
 	)
 	require.NoError(t, err)
 	assert.Equal(t, []int{2}, pcsReplicaIndicesWithRemainingResources)

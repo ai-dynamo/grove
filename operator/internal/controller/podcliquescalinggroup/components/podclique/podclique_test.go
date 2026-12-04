@@ -1130,8 +1130,8 @@ func TestReplicaIndicesWithRemainingResourcesWithoutPCSGParents(t *testing.T) {
 				Build()
 			r := _resource{client: cl}
 
-			pcsObjectMeta := pcs.ObjectMeta.DeepCopy()
-			pcsObjectMetaBefore := pcsObjectMeta.DeepCopy()
+			pcsToObserve := pcs.DeepCopy()
+			pcsBefore := pcsToObserve.DeepCopy()
 			pcsReplicaIndices := []int{4, 2, 0, 4}
 			pcsReplicaIndicesBefore := slices.Clone(pcsReplicaIndices)
 
@@ -1141,13 +1141,13 @@ func TestReplicaIndicesWithRemainingResourcesWithoutPCSGParents(t *testing.T) {
 			require.NoError(t, cl.List(t.Context(), claimsBefore))
 
 			indices, err := r.ReplicaIndicesWithRemainingResources(
-				t.Context(), *pcsObjectMeta, pcsReplicaIndices,
+				t.Context(), pcsToObserve, pcsReplicaIndices,
 			)
 
 			require.NoError(t, err)
 			assert.Equal(t, tc.wantPCSReplicaIndices, indices)
 			assert.Zero(t, getCalls, "observation must not fetch parents")
-			assert.Equal(t, pcsObjectMetaBefore, pcsObjectMeta)
+			assert.Equal(t, pcsBefore, pcsToObserve)
 			assert.Equal(t, pcsReplicaIndicesBefore, pcsReplicaIndices)
 
 			pclqsAfter := &grovecorev1beta1.PodCliqueList{}
@@ -1191,7 +1191,7 @@ func TestReplicaIndicesWithRemainingResourcesSkipsListingForEmptyPCSReplicaIndic
 			r := _resource{client: cl}
 
 			indices, err := r.ReplicaIndicesWithRemainingResources(
-				t.Context(), pcs.ObjectMeta, tc.pcsReplicaIndices,
+				t.Context(), pcs, tc.pcsReplicaIndices,
 			)
 
 			require.NoError(t, err)
@@ -1242,7 +1242,7 @@ func TestReplicaIndicesWithRemainingResourcesPropagatesListErrors(t *testing.T) 
 			r := _resource{client: cl}
 
 			indices, err := r.ReplicaIndicesWithRemainingResources(
-				t.Context(), pcs.ObjectMeta, []int{2},
+				t.Context(), pcs, []int{2},
 			)
 
 			var observationError *groveerr.GroveError
@@ -1313,7 +1313,7 @@ func TestReplicaIndicesWithRemainingResourcesRejectsInvalidPCSReplicaIndexLabels
 			r := _resource{client: cl}
 
 			indices, err := r.ReplicaIndicesWithRemainingResources(
-				t.Context(), pcs.ObjectMeta, []int{0, 2},
+				t.Context(), pcs, []int{0, 2},
 			)
 
 			var observationError *groveerr.GroveError
@@ -1442,7 +1442,7 @@ func TestReplicaIndicesWithRemainingResourcesExcludesUnrelatedResources(t *testi
 			r := _resource{client: cl}
 
 			indices, err := r.ReplicaIndicesWithRemainingResources(
-				t.Context(), pcs.ObjectMeta, []int{0, 2, 4},
+				t.Context(), pcs, []int{0, 2, 4},
 			)
 
 			require.NoError(t, err)
@@ -1507,7 +1507,7 @@ func TestReplicaIndicesWithRemainingResourcesFindsPCSGOwnedPodCliquesAndResource
 			r := _resource{client: cl}
 
 			indices, err := r.ReplicaIndicesWithRemainingResources(
-				t.Context(), pcs.ObjectMeta, []int{2, 4},
+				t.Context(), pcs, []int{2, 4},
 			)
 
 			require.NoError(t, err)
@@ -1654,7 +1654,7 @@ func TestReplicaIndicesWithRemainingResourcesUsesPCSGNameWhenResourceClaimPCSInd
 			require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(claim), before))
 
 			indices, err := r.ReplicaIndicesWithRemainingResources(
-				t.Context(), pcs.ObjectMeta, []int{0, 2, 12},
+				t.Context(), pcs, []int{0, 2, 12},
 			)
 
 			after := &resourcev1.ResourceClaim{}

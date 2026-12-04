@@ -533,8 +533,8 @@ func TestReplicaIndicesWithRemainingResources(t *testing.T) {
 			observer, ok := operator.(component.PCSReplicaResourceObserver)
 			require.True(t, ok)
 
-			pcsObjectMeta := *pcs.ObjectMeta.DeepCopy()
-			originalPCSObjectMeta := pcsObjectMeta.DeepCopy()
+			pcsToObserve := pcs.DeepCopy()
+			originalPCS := pcsToObserve.DeepCopy()
 			pcsReplicaIndices := []int{4, 0, 1, 4}
 			originalPCSReplicaIndices := slices.Clone(pcsReplicaIndices)
 
@@ -544,14 +544,14 @@ func TestReplicaIndicesWithRemainingResources(t *testing.T) {
 			require.NoError(t, cl.List(t.Context(), computeDomainsBeforeObservation))
 
 			pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
-				t.Context(), pcsObjectMeta, pcsReplicaIndices,
+				t.Context(), pcsToObserve, pcsReplicaIndices,
 			)
 
 			computeDomainsAfterObservation := &unstructured.UnstructuredList{}
 			computeDomainsAfterObservation.SetGroupVersionKind(computeDomainListGVK)
 			require.NoError(t, cl.List(t.Context(), computeDomainsAfterObservation))
 			assert.Equal(t, computeDomainsBeforeObservation, computeDomainsAfterObservation)
-			assert.Equal(t, *originalPCSObjectMeta, pcsObjectMeta)
+			assert.Equal(t, originalPCS, pcsToObserve)
 			assert.Equal(t, originalPCSReplicaIndices, pcsReplicaIndices)
 
 			if tc.wantErrorCode != "" {
@@ -591,6 +591,13 @@ func TestReplicaIndicesWithRemainingResourcesWhenSyncSkips(t *testing.T) {
 			name: "PCS has no active MNNVL groups",
 			pcs:  createPCSWithMNNVLDisabled(),
 		},
+		{
+			name: "GPU requirements removed while MNNVL annotation remains",
+			pcs: testutils.NewPodCliqueSetBuilder(testPCSName, testPCSNamespace, "pcs-uid-123").
+				WithAnnotations(map[string]string{mnnvl.AnnotationMNNVLGroup: "default"}).
+				WithPodCliqueTemplateSpec(testutils.NewPodCliqueTemplateSpecBuilder("clique1").
+					WithContainer(testutils.NewContainer("container1", "alpine")).Build()).Build(),
+		},
 	}
 
 	for _, tc := range testCases {
@@ -599,7 +606,12 @@ func TestReplicaIndicesWithRemainingResourcesWhenSyncSkips(t *testing.T) {
 
 			cd := computeDomainForPCSReplica(tc.pcs, 0, "default")
 			cdKey := client.ObjectKeyFromObject(cd)
-			cl := fake.NewClientBuilder().WithScheme(testScheme).WithObjects(cd).Build()
+			cl := fake.NewClientBuilder().WithScheme(testScheme).WithObjects(cd).
+				WithInterceptorFuncs(interceptor.Funcs{
+					List: func(_ context.Context, _ client.WithWatch, _ client.ObjectList, _ ...client.ListOption) error {
+						return apierrors.NewServiceUnavailable("ComputeDomain list must not be called")
+					},
+				}).Build()
 			operator := New(cl, testScheme, record.NewFakeRecorder(10), tc.disableSync)
 			observer, ok := operator.(component.PCSReplicaResourceObserver)
 			require.True(t, ok)
@@ -615,10 +627,10 @@ func TestReplicaIndicesWithRemainingResourcesWhenSyncSkips(t *testing.T) {
 			assert.Equal(t, pcssync.Result{}, result)
 
 			pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
-				t.Context(), tc.pcs.ObjectMeta, []int{0},
+				t.Context(), tc.pcs, []int{0},
 			)
 			require.NoError(t, err)
-			assert.Equal(t, []int{0}, pcsReplicaIndicesWithRemainingResources)
+			assert.Empty(t, pcsReplicaIndicesWithRemainingResources)
 
 			afterObservation := emptyComputeDomain(cdKey)
 			require.NoError(t, cl.Get(t.Context(), cdKey, afterObservation))
@@ -648,7 +660,7 @@ func TestReplicaIndicesWithRemainingResourcesSkipsListingForEmptyPCSReplicaIndic
 			require.True(t, ok)
 
 			pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
-				t.Context(), pcs.ObjectMeta, tc.pcsReplicaIndices,
+				t.Context(), pcs, tc.pcsReplicaIndices,
 			)
 
 			require.NoError(t, err)
@@ -694,7 +706,7 @@ func TestReplicaIndicesWithRemainingResourcesPropagatesListErrors(t *testing.T) 
 			require.True(t, ok)
 
 			pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
-				t.Context(), pcs.ObjectMeta, []int{0},
+				t.Context(), pcs, []int{0},
 			)
 
 			var observationError *groveerr.GroveError
@@ -918,7 +930,7 @@ func TestSyncUsesSparseExpectedReplicaIndices(t *testing.T) {
 	assert.True(t, apierrors.IsNotFound(err), "expected excess ComputeDomain to be absent, got %v", err)
 
 	pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
-		t.Context(), pcs.ObjectMeta, []int{3, 2, 0},
+		t.Context(), pcs, []int{3, 2, 0},
 	)
 	require.NoError(t, err)
 	assert.Equal(t, []int{0, 3}, pcsReplicaIndicesWithRemainingResources)
@@ -960,7 +972,7 @@ func TestSyncScaleIn(t *testing.T) {
 	require.True(t, ok)
 
 	pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
-		t.Context(), pcs.ObjectMeta, []int{3, 1, 2, 0},
+		t.Context(), pcs, []int{3, 1, 2, 0},
 	)
 	require.NoError(t, err)
 	assert.Equal(t, []int{0, 1}, pcsReplicaIndicesWithRemainingResources)
@@ -1004,7 +1016,7 @@ func TestSyncKeepsTerminatingComputeDomainsPendingUntilAbsent(t *testing.T) {
 	assert.Equal(t, []string{holdFinalizer}, terminatingCD.GetFinalizers())
 
 	pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
-		t.Context(), pcs.ObjectMeta, []int{1, 0},
+		t.Context(), pcs, []int{1, 0},
 	)
 	require.NoError(t, err)
 	assert.Equal(t, []int{0, 1}, pcsReplicaIndicesWithRemainingResources)
@@ -1023,7 +1035,7 @@ func TestSyncKeepsTerminatingComputeDomainsPendingUntilAbsent(t *testing.T) {
 	require.True(t, apierrors.IsNotFound(err), "expected source ComputeDomain to be absent, got %v", err)
 
 	pcsReplicaIndicesWithRemainingResources, err = observer.ReplicaIndicesWithRemainingResources(
-		t.Context(), pcs.ObjectMeta, []int{1, 0},
+		t.Context(), pcs, []int{1, 0},
 	)
 	require.NoError(t, err)
 	assert.Equal(t, []int{0}, pcsReplicaIndicesWithRemainingResources)

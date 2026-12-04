@@ -293,19 +293,19 @@ func TestReplicaIndicesWithRemainingResources(t *testing.T) {
 			cl := clientBuilder.Build()
 			observer := New(cl, cl.Scheme()).(component.PCSReplicaResourceObserver)
 
-			pcsObjectMeta := pcs.ObjectMeta.DeepCopy()
+			pcsToObserve := pcs.DeepCopy()
 			pcsReplicaIndices := slices.Clone(tc.pcsReplicaIndices)
 			before := &corev1.ServiceList{}
 			require.NoError(t, cl.List(t.Context(), before))
 
 			remainingPCSReplicaIndices, err := observer.ReplicaIndicesWithRemainingResources(
-				t.Context(), *pcsObjectMeta, pcsReplicaIndices,
+				t.Context(), pcsToObserve, pcsReplicaIndices,
 			)
 
 			after := &corev1.ServiceList{}
 			require.NoError(t, cl.List(t.Context(), after))
 			assert.ElementsMatch(t, before.Items, after.Items)
-			assert.Equal(t, pcs.ObjectMeta, *pcsObjectMeta)
+			assert.Equal(t, pcs, pcsToObserve)
 			assert.Equal(t, tc.pcsReplicaIndices, pcsReplicaIndices)
 
 			if tc.wantError {
@@ -352,7 +352,7 @@ func TestReplicaIndicesWithRemainingResourcesSkipsListingForEmptyRequests(t *tes
 			observer := New(cl, cl.Scheme()).(component.PCSReplicaResourceObserver)
 
 			remainingPCSReplicaIndices, err := observer.ReplicaIndicesWithRemainingResources(
-				t.Context(), pcs.ObjectMeta, tc.pcsReplicaIndices,
+				t.Context(), pcs, tc.pcsReplicaIndices,
 			)
 
 			require.NoError(t, err)
@@ -378,7 +378,7 @@ func TestReplicaIndicesWithRemainingResourcesPropagatesListError(t *testing.T) {
 	observer := New(cl, cl.Scheme()).(component.PCSReplicaResourceObserver)
 
 	remainingPCSReplicaIndices, err := observer.ReplicaIndicesWithRemainingResources(
-		t.Context(), pcs.ObjectMeta, []int{0},
+		t.Context(), pcs, []int{0},
 	)
 
 	var observationError *groveerr.GroveError
@@ -556,7 +556,7 @@ func TestSyncUsesSparseReplicaIndices(t *testing.T) {
 	assert.ElementsMatch(t, []string{"test-pcs-0", "test-pcs-2", "test-pcs-4"}, serviceNames)
 	observer := operator.(component.PCSReplicaResourceObserver)
 	pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
-		t.Context(), pcs.ObjectMeta, []int{0, 1, 2, 4},
+		t.Context(), pcs, []int{0, 1, 2, 4},
 	)
 	require.NoError(t, err)
 	assert.Equal(t, []int{0, 2, 4}, pcsReplicaIndicesWithRemainingResources)

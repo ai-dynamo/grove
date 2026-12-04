@@ -160,7 +160,7 @@ func (r *Reconciler) getCleanedUpPCSReplicaIndices(ctx context.Context, pcs *gro
 			)
 		}
 
-		pcsReplicaIndicesWithRemainingResources, err := pcsReplicaResourceObserver.ReplicaIndicesWithRemainingResources(ctx, pcs.ObjectMeta, pcsReplicaIndices)
+		pcsReplicaIndicesWithRemainingResources, err := pcsReplicaResourceObserver.ReplicaIndicesWithRemainingResources(ctx, pcs, pcsReplicaIndices)
 		if err != nil {
 			return nil, groveerr.WrapError(
 				err,

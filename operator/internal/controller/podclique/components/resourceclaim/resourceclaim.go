@@ -91,19 +91,19 @@ func (r _resource) GetExistingResourceNames(ctx context.Context, _ logr.Logger, 
 // It uses a cached list and does not require the parent PodCliques to exist.
 // Association uses the PCS name and replica index, conservatively including
 // ResourceClaims whose PCS incarnation cannot be established.
-func (r _resource) ReplicaIndicesWithRemainingResources(ctx context.Context, pcsObjectMeta metav1.ObjectMeta, pcsReplicaIndices []int) ([]int, error) {
+func (r _resource) ReplicaIndicesWithRemainingResources(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, pcsReplicaIndices []int) ([]int, error) {
 	if len(pcsReplicaIndices) == 0 {
 		return nil, nil
 	}
 
 	claimList := &resourcev1.ResourceClaimList{}
 	if err := r.client.List(ctx, claimList,
-		client.InNamespace(pcsObjectMeta.Namespace),
-		client.MatchingLabels(resourceclaim.ResourceClaimLabels(pcsObjectMeta.Name)),
+		client.InNamespace(pcs.Namespace),
+		client.MatchingLabels(resourceclaim.ResourceClaimLabels(pcs.Name)),
 	); err != nil {
 		return nil, groveerr.WrapError(
 			err, errCodeListResourceClaims, component.OperationObservePCSReplicaResources,
-			fmt.Sprintf("failed to list ResourceClaims for PodCliqueSet %v", k8sutils.GetObjectKeyFromObjectMeta(pcsObjectMeta)),
+			fmt.Sprintf("failed to list ResourceClaims for PodCliqueSet %v", client.ObjectKeyFromObject(pcs)),
 		)
 	}
 
@@ -111,7 +111,7 @@ func (r _resource) ReplicaIndicesWithRemainingResources(ctx context.Context, pcs
 		pcsReplicaIndices,
 		claimList.Items,
 		func(claim *resourcev1.ResourceClaim) (int, bool, error) {
-			return getPCSReplicaIndexForPCLQOwnedResourceClaim(pcsObjectMeta.Name, claim)
+			return getPCSReplicaIndexForPCLQOwnedResourceClaim(pcs.Name, claim)
 		},
 	)
 }

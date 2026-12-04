@@ -94,20 +94,20 @@ func (r _resource) GetExistingResourceNames(ctx context.Context, _ logr.Logger, 
 // PodCliqueScalingGroups count as remaining. Their descendants are outside this scope.
 func (r _resource) ReplicaIndicesWithRemainingResources(
 	ctx context.Context,
-	pcsObjectMeta metav1.ObjectMeta,
+	pcs *grovecorev1beta1.PodCliqueSet,
 	pcsReplicaIndices []int,
 ) ([]int, error) {
 	if len(pcsReplicaIndices) == 0 {
 		return nil, nil
 	}
 
-	pcsgs, err := componentutils.GetPCSGsForPCS(ctx, r.client, pcsObjectMeta)
+	pcsgs, err := componentutils.GetPCSGsForPCS(ctx, r.client, pcs.ObjectMeta)
 	if err != nil {
 		return nil, groveerr.WrapError(
 			err,
 			errCodeListPodCliqueScalingGroups,
 			component.OperationObservePCSReplicaResources,
-			fmt.Sprintf("failed to list PodCliqueScalingGroups for PodCliqueSet %v", k8sutils.GetObjectKeyFromObjectMeta(pcsObjectMeta)),
+			fmt.Sprintf("failed to list PodCliqueScalingGroups for PodCliqueSet %v", client.ObjectKeyFromObject(pcs)),
 		)
 	}
 

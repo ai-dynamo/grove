@@ -32,6 +32,7 @@ import (
 	"github.com/ai-dynamo/grove/operator/internal/controller/common/component"
 	pclqcomponents "github.com/ai-dynamo/grove/operator/internal/controller/podclique/components"
 	pcsgcomponents "github.com/ai-dynamo/grove/operator/internal/controller/podcliquescalinggroup/components"
+	"github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/components/computedomain"
 	pclqcomponent "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/components/podclique"
 	pcsreplicacomponent "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/components/podcliquesetreplica"
 	podgangcomponent "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/components/podgang"
@@ -39,6 +40,7 @@ import (
 	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/sync"
 	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
 	"github.com/ai-dynamo/grove/operator/internal/expect"
+	"github.com/ai-dynamo/grove/operator/internal/mnnvl"
 	"github.com/ai-dynamo/grove/operator/internal/scheduler"
 	testutils "github.com/ai-dynamo/grove/operator/test/utils"
 
@@ -51,6 +53,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -75,19 +78,19 @@ func TestGetCleanedUpPCSReplicaIndices(t *testing.T) {
 	originalIndices := slices.Clone(pcsReplicaIndices)
 	reg := component.NewOperatorRegistry[grovecorev1beta1.PodCliqueSet, pcssync.State, pcssync.Result]()
 	reg.Register(component.KindPodClique, &componentObservationTestOperator{
-		PCSReplicaResourceObserver: pcsReplicaResourceObserverFunc(func(_ context.Context, pcsObjectMeta metav1.ObjectMeta, indices []int) ([]int, error) {
-			assert.Equal(t, pcs.ObjectMeta, pcsObjectMeta)
+		PCSReplicaResourceObserver: pcsReplicaResourceObserverFunc(func(_ context.Context, observedPCS *grovecorev1beta1.PodCliqueSet, indices []int) ([]int, error) {
+			assert.Same(t, pcs, observedPCS)
 			assert.Equal(t, pcsReplicaIndices, indices)
 			return []int{1}, nil
 		}),
 	}, component.AsReplicaScoped())
 	reconciler := &Reconciler{
 		operatorRegistry: reg,
-		pcsgResourceObserver: pcsReplicaResourceObserverFunc(func(_ context.Context, _ metav1.ObjectMeta, indices []int) ([]int, error) {
+		pcsgResourceObserver: pcsReplicaResourceObserverFunc(func(_ context.Context, _ *grovecorev1beta1.PodCliqueSet, indices []int) ([]int, error) {
 			assert.Equal(t, pcsReplicaIndices, indices)
 			return []int{3}, nil
 		}),
-		pclqResourceObserver: pcsReplicaResourceObserverFunc(func(_ context.Context, _ metav1.ObjectMeta, indices []int) ([]int, error) {
+		pclqResourceObserver: pcsReplicaResourceObserverFunc(func(_ context.Context, _ *grovecorev1beta1.PodCliqueSet, indices []int) ([]int, error) {
 			assert.Equal(t, pcsReplicaIndices, indices)
 			return []int{0}, nil
 		}),
@@ -432,12 +435,12 @@ func TestDifferentIndexSourceCleanupRequiresObservation(t *testing.T) {
 					remaining = []int{2}
 				}
 				registry.Register(kind, &componentObservationTestOperator{
-					PCSReplicaResourceObserver: pcsReplicaResourceObserverFunc(func(context.Context, metav1.ObjectMeta, []int) ([]int, error) {
+					PCSReplicaResourceObserver: pcsReplicaResourceObserverFunc(func(context.Context, *grovecorev1beta1.PodCliqueSet, []int) ([]int, error) {
 						return remaining, nil
 					}),
 				}, component.AsReplicaScoped())
 			}
-			emptyObserver := pcsReplicaResourceObserverFunc(func(context.Context, metav1.ObjectMeta, []int) ([]int, error) {
+			emptyObserver := pcsReplicaResourceObserverFunc(func(context.Context, *grovecorev1beta1.PodCliqueSet, []int) ([]int, error) {
 				return nil, nil
 			})
 			reconciler := &Reconciler{operatorRegistry: registry, pcsgResourceObserver: emptyObserver, pclqResourceObserver: emptyObserver}
@@ -494,13 +497,13 @@ func TestRetiredSourceCleanupRequiresObservation(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			emptyObserver := pcsReplicaResourceObserverFunc(func(context.Context, metav1.ObjectMeta, []int) ([]int, error) {
+			emptyObserver := pcsReplicaResourceObserverFunc(func(context.Context, *grovecorev1beta1.PodCliqueSet, []int) ([]int, error) {
 				return nil, nil
 			})
 			reconciler := &Reconciler{
 				operatorRegistry:     component.NewOperatorRegistry[grovecorev1beta1.PodCliqueSet, pcssync.State, pcssync.Result](),
 				pcsgResourceObserver: emptyObserver,
-				pclqResourceObserver: pcsReplicaResourceObserverFunc(func(context.Context, metav1.ObjectMeta, []int) ([]int, error) {
+				pclqResourceObserver: pcsReplicaResourceObserverFunc(func(context.Context, *grovecorev1beta1.PodCliqueSet, []int) ([]int, error) {
 					return tc.remaining, tc.err
 				}),
 			}
@@ -1082,7 +1085,7 @@ func TestSyncPodCliqueSetResourcesCleanupDuringPodGangWait(t *testing.T) {
 				Operator: componentSyncTestOperator{sync: func(context.Context, logr.Logger, *grovecorev1beta1.PodCliqueSet, *pcssync.State) (pcssync.Result, error) {
 					return pcssync.Result{}, nil
 				}},
-				PCSReplicaResourceObserver: pcsReplicaResourceObserverFunc(func(context.Context, metav1.ObjectMeta, []int) ([]int, error) {
+				PCSReplicaResourceObserver: pcsReplicaResourceObserverFunc(func(context.Context, *grovecorev1beta1.PodCliqueSet, []int) ([]int, error) {
 					return nil, nil
 				}),
 			}, component.AsReplicaScoped())
@@ -1138,15 +1141,6 @@ func TestSyncPodCliqueSetResourcesCleanupDuringPodGangWait(t *testing.T) {
 			}
 		})
 	}
-}
-
-type componentSyncTestOperator struct {
-	component.Operator[grovecorev1beta1.PodCliqueSet, pcssync.State, pcssync.Result]
-	sync func(context.Context, logr.Logger, *grovecorev1beta1.PodCliqueSet, *pcssync.State) (pcssync.Result, error)
-}
-
-func (o componentSyncTestOperator) Sync(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, state *pcssync.State) (pcssync.Result, error) {
-	return o.sync(ctx, logger, pcs, state)
 }
 
 // TestUpdateObservedGeneration tests the updateObservedGeneration function for PodCliqueSet
@@ -1498,7 +1492,7 @@ func TestGetCleanedUpPCSReplicaIndicesRequiresDescendantObservers(t *testing.T) 
 		}
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			emptyObserver := pcsReplicaResourceObserverFunc(func(context.Context, metav1.ObjectMeta, []int) ([]int, error) {
+			emptyObserver := pcsReplicaResourceObserverFunc(func(context.Context, *grovecorev1beta1.PodCliqueSet, []int) ([]int, error) {
 				return nil, nil
 			})
 			r := &Reconciler{
@@ -1545,10 +1539,10 @@ func TestSyncPodCliqueSetResourcesPreservesProgressOnObservationError(t *testing
 	r := &Reconciler{
 		client:           cl,
 		operatorRegistry: component.NewOperatorRegistry[grovecorev1beta1.PodCliqueSet, pcssync.State, pcssync.Result](),
-		pcsgResourceObserver: pcsReplicaResourceObserverFunc(func(context.Context, metav1.ObjectMeta, []int) ([]int, error) {
+		pcsgResourceObserver: pcsReplicaResourceObserverFunc(func(context.Context, *grovecorev1beta1.PodCliqueSet, []int) ([]int, error) {
 			return []int{2}, nil
 		}),
-		pclqResourceObserver: pcsReplicaResourceObserverFunc(func(context.Context, metav1.ObjectMeta, []int) ([]int, error) {
+		pclqResourceObserver: pcsReplicaResourceObserverFunc(func(context.Context, *grovecorev1beta1.PodCliqueSet, []int) ([]int, error) {
 			return nil, failure
 		}),
 	}
@@ -1588,10 +1582,10 @@ func TestSyncPodCliqueSetResourcesRetriesPendingCleanup(t *testing.T) {
 			}})
 			r := &Reconciler{
 				operatorRegistry: registry,
-				pcsgResourceObserver: pcsReplicaResourceObserverFunc(func(context.Context, metav1.ObjectMeta, []int) ([]int, error) {
+				pcsgResourceObserver: pcsReplicaResourceObserverFunc(func(context.Context, *grovecorev1beta1.PodCliqueSet, []int) ([]int, error) {
 					return nil, nil
 				}),
-				pclqResourceObserver: pcsReplicaResourceObserverFunc(func(context.Context, metav1.ObjectMeta, []int) ([]int, error) {
+				pclqResourceObserver: pcsReplicaResourceObserverFunc(func(context.Context, *grovecorev1beta1.PodCliqueSet, []int) ([]int, error) {
 					return []int{2}, nil
 				}),
 			}
@@ -1789,6 +1783,106 @@ func TestScaleOutUsesFreshIndexWhileOldPodsTerminate(t *testing.T) {
 	assert.Nil(t, pcs.Status.ScalingProgress)
 }
 
+// TestSyncPodCliqueSetResourcesIgnoresRetainedComputeDomains verifies that
+// intentionally retained ComputeDomains neither block recreation nor reserve
+// scaled-in replica indices. Whole-PCS deletion still cleans them up.
+func TestSyncPodCliqueSetResourcesIgnoresRetainedComputeDomains(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name        string
+		disableSync bool
+	}{
+		{name: "automatic MNNVL management disabled", disableSync: true},
+		{name: "GPU requirements removed while MNNVL annotation remains"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			pcs := testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, "uid").
+				WithReplicas(1).
+				WithAnnotations(map[string]string{mnnvl.AnnotationMNNVLGroup: "default"}).
+				WithPodCliqueTemplateSpec(testutils.NewPodCliqueTemplateSpecBuilder("worker").
+					WithContainer(testutils.NewGPUContainer("worker", "alpine", 1)).Build()).
+				WithScalingProgress(&grovecorev1beta1.PodCliqueSetScalingProgress{ScaleInReplicaIndices: []int32{2}}).
+				WithUpdateProgress(&grovecorev1beta1.PodCliqueSetUpdateProgress{
+					RequiresReplicaRecreation: new(true),
+					CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{
+						ReplicaIndex: 0,
+						Replacement:  &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{TargetReplicaIndex: 0},
+					}},
+				}).Build()
+			scheme := runtime.NewScheme()
+			require.NoError(t, grovecorev1beta1.AddToScheme(scheme))
+			require.NoError(t, corev1.AddToScheme(scheme))
+			require.NoError(t, resourcev1.AddToScheme(scheme))
+			scheme.AddKnownTypeWithName(mnnvl.ComputeDomainGVK, &unstructured.Unstructured{})
+			computeDomainListGVK := mnnvl.ComputeDomainGVK.GroupVersion().WithKind("ComputeDomainList")
+			scheme.AddKnownTypeWithName(computeDomainListGVK, &unstructured.UnstructuredList{})
+			cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pcs).WithStatusSubresource(pcs).Build()
+			eventRecorder := record.NewFakeRecorder(20)
+
+			initialOperator := computedomain.New(cl, scheme, eventRecorder, false)
+			_, err := initialOperator.Sync(t.Context(), logr.Discard(), pcs, &pcssync.State{ExpectedReplicaIndices: []int{0, 2}})
+			require.NoError(t, err)
+			before := &unstructured.UnstructuredList{}
+			before.SetGroupVersionKind(computeDomainListGVK)
+			require.NoError(t, cl.List(t.Context(), before))
+			require.Len(t, before.Items, 2)
+
+			require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(pcs), pcs))
+			if !tc.disableSync {
+				pcs.Spec.Template.Cliques[0].Spec.PodSpec.Containers[0].Resources = corev1.ResourceRequirements{}
+				require.NoError(t, cl.Update(t.Context(), pcs))
+			}
+			registry := component.NewOperatorRegistry[grovecorev1beta1.PodCliqueSet, pcssync.State, pcssync.Result]()
+			registry.Register(component.KindComputeDomain, computedomain.New(cl, scheme, eventRecorder, tc.disableSync), component.AsReplicaScoped())
+			pcsgObserver, pclqObserver := newPCSDescendantObservers(t, cl)
+			r := &Reconciler{
+				client: cl, eventRecorder: eventRecorder, operatorRegistry: registry,
+				pcsgResourceObserver: pcsgObserver, pclqResourceObserver: pclqObserver,
+				scalingProgressExpectations:   &pcsexpectations.ScalingProgress{},
+				currentlyUpdatingExpectations: &pcsexpectations.CurrentlyUpdating{},
+			}
+
+			step := r.syncPodCliqueSetResources(t.Context(), logr.Discard(), pcs, &pcssync.State{ScaleInReplicaIndices: []int{0, 2}})
+
+			result, err := step.Result()
+			require.NoError(t, err)
+			assert.Equal(t, constants.InformerCacheSyncRetryInterval, result.RequeueAfter)
+			stored := &grovecorev1beta1.PodCliqueSet{}
+			require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(pcs), stored))
+			assert.Nil(t, stored.Status.ScalingProgress, "retained ComputeDomains must not reserve the scaled-in index")
+			require.NotNil(t, stored.Status.UpdateProgress)
+			require.Len(t, stored.Status.UpdateProgress.CurrentlyUpdating, 1)
+			replacement := stored.Status.UpdateProgress.CurrentlyUpdating[0].Replacement
+			require.NotNil(t, replacement)
+			assert.NotNil(t, replacement.SourceCleanupCompletedAt, "retained ComputeDomains must not block same-index recreation")
+			assert.Nil(t, stored.Status.UpdateProgress.CurrentlyUpdating[0].UpdateEndedAt)
+
+			after := &unstructured.UnstructuredList{}
+			after.SetGroupVersionKind(computeDomainListGVK)
+			require.NoError(t, cl.List(t.Context(), after))
+			assert.ElementsMatch(t, before.Items, after.Items, "replica cleanup must leave retained ComputeDomains untouched")
+
+			deletionStep := r.releaseComputeDomainFinalizers(t.Context(), logr.Discard(), stored)
+			require.Empty(t, deletionStep.GetErrors())
+			require.NoError(t, cl.List(t.Context(), after))
+			assert.Empty(t, after.Items, "whole-PCS deletion must still remove retained ComputeDomains")
+		})
+	}
+}
+
+type componentSyncTestOperator struct {
+	component.Operator[grovecorev1beta1.PodCliqueSet, pcssync.State, pcssync.Result]
+	sync func(context.Context, logr.Logger, *grovecorev1beta1.PodCliqueSet, *pcssync.State) (pcssync.Result, error)
+}
+
+func (o componentSyncTestOperator) Sync(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, state *pcssync.State) (pcssync.Result, error) {
+	return o.sync(ctx, logger, pcs, state)
+}
+
 // initializeGenerationHashesForTest obtains desired hashes through the real replica component on a fresh PCS.
 // This keeps controller tests independent of the replica component's private hash implementation.
 func initializeGenerationHashesForTest(t *testing.T, pcs *grovecorev1beta1.PodCliqueSet) (string, string) {
@@ -1807,11 +1901,11 @@ func initializeGenerationHashesForTest(t *testing.T, pcs *grovecorev1beta1.PodCl
 }
 
 // pcsReplicaResourceObserverFunc adapts an observation callback for controller tests.
-type pcsReplicaResourceObserverFunc func(context.Context, metav1.ObjectMeta, []int) ([]int, error)
+type pcsReplicaResourceObserverFunc func(context.Context, *grovecorev1beta1.PodCliqueSet, []int) ([]int, error)
 
 // ReplicaIndicesWithRemainingResources delegates to the supplied test callback.
-func (f pcsReplicaResourceObserverFunc) ReplicaIndicesWithRemainingResources(ctx context.Context, pcsObjectMeta metav1.ObjectMeta, pcsReplicaIndices []int) ([]int, error) {
-	return f(ctx, pcsObjectMeta, pcsReplicaIndices)
+func (f pcsReplicaResourceObserverFunc) ReplicaIndicesWithRemainingResources(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, pcsReplicaIndices []int) ([]int, error) {
+	return f(ctx, pcs, pcsReplicaIndices)
 }
 
 // componentObservationTestOperator delegates mutations and allows a stale cached
@@ -1824,11 +1918,11 @@ type componentObservationTestOperator struct {
 
 // ReplicaIndicesWithRemainingResources returns the simulated cached observation
 // when set, otherwise it delegates to the underlying resource observer.
-func (o componentObservationTestOperator) ReplicaIndicesWithRemainingResources(ctx context.Context, pcsObjectMeta metav1.ObjectMeta, pcsReplicaIndices []int) ([]int, error) {
+func (o componentObservationTestOperator) ReplicaIndicesWithRemainingResources(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, pcsReplicaIndices []int) ([]int, error) {
 	if o.cachedPCSReplicaIndices != nil {
 		return slices.Clone(o.cachedPCSReplicaIndices), nil
 	}
-	return o.PCSReplicaResourceObserver.ReplicaIndicesWithRemainingResources(ctx, pcsObjectMeta, pcsReplicaIndices)
+	return o.PCSReplicaResourceObserver.ReplicaIndicesWithRemainingResources(ctx, pcs, pcsReplicaIndices)
 }
 
 // newPCSDescendantObservers creates the real lower component registries with the

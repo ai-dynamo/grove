@@ -85,20 +85,20 @@ func (r _resource) GetExistingResourceNames(ctx context.Context, logger logr.Log
 // count as remaining.
 func (r _resource) ReplicaIndicesWithRemainingResources(
 	ctx context.Context,
-	pcsObjectMeta metav1.ObjectMeta,
+	pcs *grovecorev1beta1.PodCliqueSet,
 	pcsReplicaIndices []int,
 ) ([]int, error) {
 	if len(pcsReplicaIndices) == 0 {
 		return nil, nil
 	}
 
-	servicesByPCSReplicaIndex, err := componentutils.GetHeadlessServicesByPCSReplicaIndex(ctx, r.client, pcsObjectMeta)
+	servicesByPCSReplicaIndex, err := componentutils.GetHeadlessServicesByPCSReplicaIndex(ctx, r.client, pcs.ObjectMeta)
 	if err != nil {
 		return nil, groveerr.WrapError(
 			err,
 			errObservePodCliqueSetService,
 			component.OperationObservePCSReplicaResources,
-			fmt.Sprintf("failed to observe headless Services for PodCliqueSet %s/%s", pcsObjectMeta.Namespace, pcsObjectMeta.Name),
+			fmt.Sprintf("failed to observe headless Services for PodCliqueSet %s/%s", pcs.Namespace, pcs.Name),
 		)
 	}
 

@@ -281,7 +281,7 @@ func TestReplicaIndicesWithRemainingResources(t *testing.T) {
 			pcsReplicaIndices := slices.Clone(tc.pcsReplicaIndices)
 
 			remainingPCSReplicaIndices, err := observer.ReplicaIndicesWithRemainingResources(
-				t.Context(), pcs.ObjectMeta, pcsReplicaIndices,
+				t.Context(), pcs, pcsReplicaIndices,
 			)
 
 			assert.Equal(t, tc.pcsReplicaIndices, pcsReplicaIndices)
@@ -330,7 +330,7 @@ func TestReplicaIndicesWithRemainingResourcesSkipsListingForEmptyPCSReplicaIndic
 			observer := New(cl, cl.Scheme()).(component.PCSReplicaResourceObserver)
 
 			remainingPCSReplicaIndices, err := observer.ReplicaIndicesWithRemainingResources(
-				t.Context(), pcs.ObjectMeta, tc.pcsReplicaIndices,
+				t.Context(), pcs, tc.pcsReplicaIndices,
 			)
 
 			require.NoError(t, err)
@@ -356,7 +356,7 @@ func TestReplicaIndicesWithRemainingResourcesPropagatesListError(t *testing.T) {
 	observer := New(cl, cl.Scheme()).(component.PCSReplicaResourceObserver)
 
 	remainingPCSReplicaIndices, err := observer.ReplicaIndicesWithRemainingResources(
-		t.Context(), pcs.ObjectMeta, []int{0},
+		t.Context(), pcs, []int{0},
 	)
 
 	var observationError *groveerr.GroveError
@@ -402,7 +402,7 @@ func TestSyncHandlesUnlabeledHPAs(t *testing.T) {
 			observer := operator.(component.PCSReplicaResourceObserver)
 
 			remainingPCSReplicaIndices, err := observer.ReplicaIndicesWithRemainingResources(
-				t.Context(), pcs.ObjectMeta, []int{0},
+				t.Context(), pcs, []int{0},
 			)
 			var observationError *groveerr.GroveError
 			require.ErrorAs(t, err, &observationError)
@@ -426,7 +426,7 @@ func TestSyncHandlesUnlabeledHPAs(t *testing.T) {
 			}
 
 			remainingPCSReplicaIndices, err = observer.ReplicaIndicesWithRemainingResources(
-				t.Context(), pcs.ObjectMeta, []int{0},
+				t.Context(), pcs, []int{0},
 			)
 			require.NoError(t, err)
 			if tc.wantHPA {

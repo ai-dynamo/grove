@@ -109,7 +109,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	state := &pcssync.State{}
 	reconcileSpecFlowResult := r.reconcileSpec(ctx, logger, pcs, state)
-	if len(state.ExpectedReplicaIndices) != int(pcs.Spec.Replicas) {
+	hasAllDesiredReplicaIndices := len(state.ExpectedReplicaIndices) == int(pcs.Spec.Replicas)
+	hasReplicaCleanupWork := len(state.ScaleInReplicaIndices) > 0
+
+	// Cleanup can temporarily exclude replacement targets from the expected set.
+	// Keep status current while those replicas are unavailable.
+	shouldReconcileStatus := hasAllDesiredReplicaIndices || hasReplicaCleanupWork
+	if !shouldReconcileStatus {
 		return reconcileSpecFlowResult.Result()
 	}
 	if statusReconcileResult := r.reconcileStatus(ctx, logger, pcs, state); ctrlcommon.ShortCircuitReconcileFlow(statusReconcileResult) {

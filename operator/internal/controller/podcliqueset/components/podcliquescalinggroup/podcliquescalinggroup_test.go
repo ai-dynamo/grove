@@ -362,7 +362,7 @@ func TestReplicaIndicesWithRemainingResourcesSkipsListingForEmptyPCSReplicaIndic
 			require.True(t, ok)
 
 			pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
-				t.Context(), pcs.ObjectMeta, tc.pcsReplicaIndices,
+				t.Context(), pcs, tc.pcsReplicaIndices,
 			)
 
 			require.NoError(t, err)
@@ -390,7 +390,7 @@ func TestReplicaIndicesWithRemainingResourcesPropagatesListError(t *testing.T) {
 	require.True(t, ok)
 
 	pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
-		t.Context(), pcs.ObjectMeta, []int{0},
+		t.Context(), pcs, []int{0},
 	)
 
 	var observationError *groveerr.GroveError
@@ -532,8 +532,8 @@ func TestReplicaIndicesWithRemainingResources(t *testing.T) {
 			observer, ok := operator.(component.PCSReplicaResourceObserver)
 			require.True(t, ok)
 
-			pcsObjectMeta := *pcs.ObjectMeta.DeepCopy()
-			originalPCSObjectMeta := pcsObjectMeta.DeepCopy()
+			pcsToObserve := pcs.DeepCopy()
+			originalPCS := pcsToObserve.DeepCopy()
 			pcsReplicaIndices := []int{4, 0, 1, 4}
 			originalPCSReplicaIndices := slices.Clone(pcsReplicaIndices)
 
@@ -541,13 +541,13 @@ func TestReplicaIndicesWithRemainingResources(t *testing.T) {
 			require.NoError(t, cl.List(t.Context(), pcsgsBeforeObservation))
 
 			pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
-				t.Context(), pcsObjectMeta, pcsReplicaIndices,
+				t.Context(), pcsToObserve, pcsReplicaIndices,
 			)
 
 			pcsgsAfterObservation := &grovecorev1beta1.PodCliqueScalingGroupList{}
 			require.NoError(t, cl.List(t.Context(), pcsgsAfterObservation))
 			assert.Equal(t, pcsgsBeforeObservation, pcsgsAfterObservation)
-			assert.Equal(t, *originalPCSObjectMeta, pcsObjectMeta)
+			assert.Equal(t, originalPCS, pcsToObserve)
 			assert.Equal(t, originalPCSReplicaIndices, pcsReplicaIndices)
 
 			if tc.wantErrorCode != "" {
@@ -918,7 +918,7 @@ func TestSyncUsesSparseReplicaIndices(t *testing.T) {
 	}
 	assert.ElementsMatch(t, []string{"test-pcs-0-workers", "test-pcs-2-workers", "test-pcs-4-workers"}, pcsgNames)
 
-	pcsReplicaIndicesWithRemainingResources, err := r.ReplicaIndicesWithRemainingResources(t.Context(), pcs.ObjectMeta, []int{0, 1, 2, 4})
+	pcsReplicaIndicesWithRemainingResources, err := r.ReplicaIndicesWithRemainingResources(t.Context(), pcs, []int{0, 1, 2, 4})
 	require.NoError(t, err)
 	assert.Equal(t, []int{0, 2, 4}, pcsReplicaIndicesWithRemainingResources)
 

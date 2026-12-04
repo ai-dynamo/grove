@@ -94,21 +94,21 @@ func (r _resource) GetExistingResourceNames(ctx context.Context, _ logr.Logger, 
 // as remaining. Resources referenced by their entries are outside this scope.
 func (r _resource) ReplicaIndicesWithRemainingResources(
 	ctx context.Context,
-	pcsObjectMeta metav1.ObjectMeta,
+	pcs *grovecorev1beta1.PodCliqueSet,
 	pcsReplicaIndices []int,
 ) ([]int, error) {
 	if len(pcsReplicaIndices) == 0 {
 		return nil, nil
 	}
 
-	pgms, err := componentutils.ListPodGangMapsForPCS(ctx, r.client, pcsObjectMeta)
+	pgms, err := componentutils.ListPodGangMapsForPCS(ctx, r.client, pcs.ObjectMeta)
 	if err != nil {
 		return nil, groveerr.WrapError(
 			err,
 			errCodeListPodGangMaps,
 			component.OperationObservePCSReplicaResources,
 			fmt.Sprintf("failed to list PodGangMaps for PodCliqueSet %v",
-				k8sutils.GetObjectKeyFromObjectMeta(pcsObjectMeta)),
+				client.ObjectKeyFromObject(pcs)),
 		)
 	}
 

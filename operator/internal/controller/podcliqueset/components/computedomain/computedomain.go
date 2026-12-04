@@ -159,25 +159,32 @@ func getSelectorLabels(pcsName string) map[string]string {
 
 // ReplicaIndicesWithRemainingResources returns the requested PCS replica indices
 // with remaining PCS-controlled ComputeDomains, including terminating ones.
+// ComputeDomains do not block replica cleanup when automatic MNNVL management
+// is disabled or the PodCliqueSet requires no MNNVL groups.
 func (r _resource) ReplicaIndicesWithRemainingResources(
 	ctx context.Context,
-	pcsObjectMeta metav1.ObjectMeta,
+	pcs *grovecorev1beta1.PodCliqueSet,
 	pcsReplicaIndices []int,
 ) ([]int, error) {
-	if len(pcsReplicaIndices) == 0 {
+	// ComputeDomains are intentionally retained when automatic MNNVL management
+	// is disabled or the PCS requires no MNNVL groups. They must not block
+	// replica cleanup in either case.
+	if len(pcsReplicaIndices) == 0 || r.disableSync || len(collectDistinctGroups(pcs)) == 0 {
 		return nil, nil
 	}
 
-	existingCDs, err := r.listExistingComputeDomains(ctx, pcsObjectMeta)
+	existingCDs, err := r.listExistingComputeDomains(ctx, pcs.ObjectMeta)
 	if err != nil {
 		return nil, groveerr.WrapError(
 			err, errCodeListComputeDomains, component.OperationObservePCSReplicaResources,
 			fmt.Sprintf("failed to list ComputeDomains for PodCliqueSet %v",
-				k8sutils.GetObjectKeyFromObjectMeta(pcsObjectMeta)),
+				client.ObjectKeyFromObject(pcs)),
 		)
 	}
 
-	return componentutils.CollectPCSReplicaIndicesWithRemainingResources(pcsReplicaIndices, existingCDs, getPCSReplicaIndexForComputeDomain)
+	return componentutils.CollectPCSReplicaIndicesWithRemainingResources(
+		pcsReplicaIndices, existingCDs, getPCSReplicaIndexForComputeDomain,
+	)
 }
 
 // getPCSReplicaIndexForComputeDomain resolves the PCS replica index of a ComputeDomain

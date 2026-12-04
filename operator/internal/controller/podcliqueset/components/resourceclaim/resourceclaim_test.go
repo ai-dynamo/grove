@@ -271,8 +271,8 @@ func TestReplicaIndicesWithRemainingResources(t *testing.T) {
 			observer, ok := operator.(component.PCSReplicaResourceObserver)
 			require.True(t, ok)
 
-			pcsObjectMeta := *pcs.ObjectMeta.DeepCopy()
-			originalPCSObjectMeta := pcsObjectMeta.DeepCopy()
+			pcsToObserve := pcs.DeepCopy()
+			originalPCS := pcsToObserve.DeepCopy()
 			pcsReplicaIndices := []int{4, 0, 1, 4}
 			originalPCSReplicaIndices := slices.Clone(pcsReplicaIndices)
 
@@ -280,13 +280,13 @@ func TestReplicaIndicesWithRemainingResources(t *testing.T) {
 			require.NoError(t, cl.List(t.Context(), claimsBeforeObservation))
 
 			pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
-				t.Context(), pcsObjectMeta, pcsReplicaIndices,
+				t.Context(), pcsToObserve, pcsReplicaIndices,
 			)
 
 			claimsAfterObservation := &resourcev1.ResourceClaimList{}
 			require.NoError(t, cl.List(t.Context(), claimsAfterObservation))
 			assert.Equal(t, claimsBeforeObservation, claimsAfterObservation)
-			assert.Equal(t, *originalPCSObjectMeta, pcsObjectMeta)
+			assert.Equal(t, originalPCS, pcsToObserve)
 			assert.Equal(t, originalPCSReplicaIndices, pcsReplicaIndices)
 
 			if tc.wantErrorCode != "" {
@@ -339,7 +339,7 @@ func TestReplicaIndicesWithRemainingResourcesSkipsListingForEmptyPCSReplicaIndic
 			r := _resource{client: cl, scheme: cl.Scheme()}
 
 			pcsReplicaIndicesWithRemainingResources, err := r.ReplicaIndicesWithRemainingResources(
-				t.Context(), pcs.ObjectMeta, tc.pcsReplicaIndices,
+				t.Context(), pcs, tc.pcsReplicaIndices,
 			)
 
 			require.NoError(t, err)
@@ -366,7 +366,7 @@ func TestReplicaIndicesWithRemainingResourcesPropagatesListError(t *testing.T) {
 	r := _resource{client: cl, scheme: cl.Scheme()}
 
 	pcsReplicaIndicesWithRemainingResources, err := r.ReplicaIndicesWithRemainingResources(
-		t.Context(), pcs.ObjectMeta, []int{0},
+		t.Context(), pcs, []int{0},
 	)
 
 	var observationError *groveerr.GroveError
@@ -491,7 +491,7 @@ func TestSync(t *testing.T) {
 		assert.NotContains(t, rcList.Items[0].Labels, apicommon.LabelPodCliqueSetReplicaIndex)
 
 		pcsReplicaIndicesWithRemainingResources, err := r.ReplicaIndicesWithRemainingResources(
-			t.Context(), pcs.ObjectMeta, []int{0, 1, 2},
+			t.Context(), pcs, []int{0, 1, 2},
 		)
 		require.NoError(t, err)
 		assert.Empty(t, pcsReplicaIndicesWithRemainingResources)
@@ -554,7 +554,7 @@ func TestSyncUsesSparseReplicaIndices(t *testing.T) {
 	assert.True(t, apierrors.IsNotFound(err), "expected stale claim to be absent, got %v", err)
 
 	pcsReplicaIndicesWithRemainingResources, err := r.ReplicaIndicesWithRemainingResources(
-		t.Context(), pcs.ObjectMeta, []int{4, 1, 0, 2},
+		t.Context(), pcs, []int{4, 1, 0, 2},
 	)
 	require.NoError(t, err)
 	assert.Equal(t, []int{0, 2, 4}, pcsReplicaIndicesWithRemainingResources)

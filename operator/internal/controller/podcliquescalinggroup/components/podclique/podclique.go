@@ -124,17 +124,17 @@ func (r _resource) GetExistingResourceNames(ctx context.Context, logger logr.Log
 // ResourceClaims associated with the requested PCS replica indices.
 // Parent PCSGs need not exist. Association uses the PCS name and replica index,
 // conservatively including descendants whose PCS incarnation cannot be established.
-func (r _resource) ReplicaIndicesWithRemainingResources(ctx context.Context, pcsObjectMeta metav1.ObjectMeta, pcsReplicaIndices []int) ([]int, error) {
+func (r _resource) ReplicaIndicesWithRemainingResources(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, pcsReplicaIndices []int) ([]int, error) {
 	if len(pcsReplicaIndices) == 0 {
 		return nil, nil
 	}
 
-	pcsObjectKey := k8sutils.GetObjectKeyFromObjectMeta(pcsObjectMeta)
-	pclqSelectorLabels := apicommon.GetDefaultLabelsForPodCliqueSetManagedResources(pcsObjectMeta.Name)
+	pcsObjectKey := client.ObjectKeyFromObject(pcs)
+	pclqSelectorLabels := apicommon.GetDefaultLabelsForPodCliqueSetManagedResources(pcs.Name)
 	pclqSelectorLabels[apicommon.LabelComponentKey] = apicommon.LabelComponentNamePodCliqueScalingGroupPodClique
 
 	pclqList := &grovecorev1beta1.PodCliqueList{}
-	if err := r.client.List(ctx, pclqList, client.InNamespace(pcsObjectMeta.Namespace), client.MatchingLabels(pclqSelectorLabels)); err != nil {
+	if err := r.client.List(ctx, pclqList, client.InNamespace(pcs.Namespace), client.MatchingLabels(pclqSelectorLabels)); err != nil {
 		return nil, groveerr.WrapError(
 			err, errCodeListPodClique, component.OperationObservePCSReplicaResources,
 			fmt.Sprintf("failed to list PCSG member PodCliques for PodCliqueSet %v", pcsObjectKey),
@@ -151,7 +151,7 @@ func (r _resource) ReplicaIndicesWithRemainingResources(ctx context.Context, pcs
 	}
 
 	claimList := &resourcev1.ResourceClaimList{}
-	if err := r.client.List(ctx, claimList, client.InNamespace(pcsObjectMeta.Namespace), client.MatchingLabels(resourceclaim.ResourceClaimLabels(pcsObjectMeta.Name))); err != nil {
+	if err := r.client.List(ctx, claimList, client.InNamespace(pcs.Namespace), client.MatchingLabels(resourceclaim.ResourceClaimLabels(pcs.Name))); err != nil {
 		return nil, groveerr.WrapError(
 			err, errCodeListResourceClaims, component.OperationObservePCSReplicaResources,
 			fmt.Sprintf("failed to list ResourceClaims for PodCliqueSet %v", pcsObjectKey),
@@ -162,7 +162,7 @@ func (r _resource) ReplicaIndicesWithRemainingResources(ctx context.Context, pcs
 		pcsReplicaIndices,
 		claimList.Items,
 		func(claim *resourcev1.ResourceClaim) (int, bool, error) {
-			return getPCSReplicaIndexForPCSGOwnedResourceClaim(pcsObjectMeta.Name, claim)
+			return getPCSReplicaIndexForPCSGOwnedResourceClaim(pcs.Name, claim)
 		},
 	)
 	if err != nil {

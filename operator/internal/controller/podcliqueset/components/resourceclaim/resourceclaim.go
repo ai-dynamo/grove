@@ -87,7 +87,7 @@ func (r _resource) GetExistingResourceNames(ctx context.Context, logger logr.Log
 // outside this scope.
 func (r _resource) ReplicaIndicesWithRemainingResources(
 	ctx context.Context,
-	pcsObjectMeta metav1.ObjectMeta,
+	pcs *grovecorev1beta1.PodCliqueSet,
 	pcsReplicaIndices []int,
 ) ([]int, error) {
 	if len(pcsReplicaIndices) == 0 {
@@ -95,7 +95,7 @@ func (r _resource) ReplicaIndicesWithRemainingResources(
 	}
 
 	resourceClaimsByPCSReplicaIndex, err := r.getResourceClaimsByPCSReplicaIndex(
-		ctx, pcsObjectMeta, component.OperationObservePCSReplicaResources,
+		ctx, pcs.ObjectMeta, component.OperationObservePCSReplicaResources,
 	)
 	if err != nil {
 		return nil, err

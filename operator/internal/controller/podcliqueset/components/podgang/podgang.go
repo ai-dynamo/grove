@@ -104,21 +104,21 @@ func (r _resource) GetExistingResourceNames(ctx context.Context, logger logr.Log
 // count as remaining. Pods and scheduler-created resources are outside this scope.
 func (r _resource) ReplicaIndicesWithRemainingResources(
 	ctx context.Context,
-	pcsObjectMeta metav1.ObjectMeta,
+	pcs *grovecorev1beta1.PodCliqueSet,
 	pcsReplicaIndices []int,
 ) ([]int, error) {
 	if len(pcsReplicaIndices) == 0 {
 		return nil, nil
 	}
 
-	podGangs, err := componentutils.GetExistingPodGangs(ctx, r.client, pcsObjectMeta, pcsObjectMeta.Namespace)
+	podGangs, err := componentutils.GetExistingPodGangs(ctx, r.client, pcs.ObjectMeta, pcs.Namespace)
 	if err != nil {
 		return nil, groveerr.WrapError(
 			err,
 			errCodeListPodGangs,
 			component.OperationObservePCSReplicaResources,
 			fmt.Sprintf("failed to list PodGangs for PodCliqueSet %v",
-				k8sutils.GetObjectKeyFromObjectMeta(pcsObjectMeta)),
+				client.ObjectKeyFromObject(pcs)),
 		)
 	}
 

@@ -140,21 +140,21 @@ func (r _resource) GetExistingResourceNames(ctx context.Context, _ logr.Logger, 
 // It uses a cached list and does not require the parent PodCliques to exist.
 // Association uses the PCS name and replica-index label, conservatively counting
 // Pods whose PCS incarnation cannot be established.
-func (r _resource) ReplicaIndicesWithRemainingResources(ctx context.Context, pcsObjectMeta metav1.ObjectMeta, pcsReplicaIndices []int) ([]int, error) {
+func (r _resource) ReplicaIndicesWithRemainingResources(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, pcsReplicaIndices []int) ([]int, error) {
 	if len(pcsReplicaIndices) == 0 {
 		return nil, nil
 	}
 
 	podList := &corev1.PodList{}
 	if err := r.client.List(ctx, podList,
-		client.InNamespace(pcsObjectMeta.Namespace),
-		client.MatchingLabels(apicommon.GetDefaultLabelsForPodCliqueSetManagedResources(pcsObjectMeta.Name)),
+		client.InNamespace(pcs.Namespace),
+		client.MatchingLabels(apicommon.GetDefaultLabelsForPodCliqueSetManagedResources(pcs.Name)),
 	); err != nil {
 		return nil, groveerr.WrapError(
 			err,
 			errCodeListPod,
 			component.OperationObservePCSReplicaResources,
-			fmt.Sprintf("failed to list Pods for PodCliqueSet %v", k8sutils.GetObjectKeyFromObjectMeta(pcsObjectMeta)),
+			fmt.Sprintf("failed to list Pods for PodCliqueSet %v", client.ObjectKeyFromObject(pcs)),
 		)
 	}
 

@@ -435,8 +435,8 @@ func TestReplicaIndicesWithRemainingResources(t *testing.T) {
 			observer, ok := operator.(component.PCSReplicaResourceObserver)
 			require.True(t, ok)
 
-			pcsObjectMeta := *pcs.ObjectMeta.DeepCopy()
-			originalPCSObjectMeta := pcsObjectMeta.DeepCopy()
+			pcsToObserve := pcs.DeepCopy()
+			originalPCS := pcsToObserve.DeepCopy()
 			pcsReplicaIndices := []int{4, 0, 1, 4}
 			originalPCSReplicaIndices := slices.Clone(pcsReplicaIndices)
 
@@ -444,13 +444,13 @@ func TestReplicaIndicesWithRemainingResources(t *testing.T) {
 			require.NoError(t, cl.List(t.Context(), pclqsBeforeObservation))
 
 			pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
-				t.Context(), pcsObjectMeta, pcsReplicaIndices,
+				t.Context(), pcsToObserve, pcsReplicaIndices,
 			)
 
 			pclqsAfterObservation := &grovecorev1beta1.PodCliqueList{}
 			require.NoError(t, cl.List(t.Context(), pclqsAfterObservation))
 			assert.Equal(t, pclqsBeforeObservation, pclqsAfterObservation)
-			assert.Equal(t, *originalPCSObjectMeta, pcsObjectMeta)
+			assert.Equal(t, originalPCS, pcsToObserve)
 			assert.Equal(t, originalPCSReplicaIndices, pcsReplicaIndices)
 
 			if tc.wantErrorCode != "" {
@@ -505,7 +505,7 @@ func TestReplicaIndicesWithRemainingResourcesSkipsListingForEmptyPCSReplicaIndic
 			require.True(t, ok)
 
 			pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
-				t.Context(), pcs.ObjectMeta, tc.pcsReplicaIndices,
+				t.Context(), pcs, tc.pcsReplicaIndices,
 			)
 
 			require.NoError(t, err)
@@ -535,7 +535,7 @@ func TestReplicaIndicesWithRemainingResourcesPropagatesListError(t *testing.T) {
 	require.True(t, ok)
 
 	pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
-		t.Context(), pcs.ObjectMeta, []int{0},
+		t.Context(), pcs, []int{0},
 	)
 
 	var observationError *groveerr.GroveError
@@ -726,7 +726,7 @@ func TestSyncUsesSparseReplicaIndices(t *testing.T) {
 	require.True(t, ok)
 
 	pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
-		t.Context(), pcs.ObjectMeta, []int{0, 1, 2, 4},
+		t.Context(), pcs, []int{0, 1, 2, 4},
 	)
 	require.NoError(t, err)
 	assert.Equal(t, []int{0, 2, 4}, pcsReplicaIndicesWithRemainingResources)
@@ -887,44 +887,6 @@ func TestDelete(t *testing.T) {
 			}
 		})
 	}
-}
-
-func getExistingPodCliques(t *testing.T, cl client.Client, pcsObjMeta metav1.ObjectMeta) []grovecorev1beta1.PodClique {
-	podCliqueList := &grovecorev1beta1.PodCliqueList{}
-	assert.NoError(t, cl.List(context.Background(), podCliqueList, client.InNamespace(pcsObjMeta.Namespace), client.MatchingLabels(getPodCliqueSelectorLabels(pcsObjMeta))))
-	return podCliqueList.Items
-}
-
-func createDefaultPodCliques(pcsObjMeta metav1.ObjectMeta, pclqNamePrefix string, numPodCliques int) []client.Object {
-	podCliqueNames := make([]client.Object, 0, numPodCliques)
-	for i := range numPodCliques {
-		pclq := testutils.NewPodCliqueBuilder(pcsObjMeta.Name, pcsObjMeta.GetUID(), fmt.Sprintf("%s-%d", pclqNamePrefix, i), pcsObjMeta.Namespace, 0).
-			WithLabels(getPodCliqueSelectorLabels(pcsObjMeta)).
-			Build()
-		podCliqueNames = append(podCliqueNames, pclq)
-	}
-	return podCliqueNames
-}
-
-func createExistingPodCliquesFromPCS(pcs *grovecorev1beta1.PodCliqueSet, podCliqueNamesNotOwnedByPCS []string) []client.Object {
-	existingPodCliques := make([]client.Object, 0, len(pcs.Spec.Template.Cliques)*int(pcs.Spec.Replicas)+len(podCliqueNamesNotOwnedByPCS))
-	for replicaIndex := range pcs.Spec.Replicas {
-		for _, pclqTemplate := range pcs.Spec.Template.Cliques {
-			pclq := testutils.NewPodCliqueBuilder(pcs.Name, pcs.UID, pclqTemplate.Name, pcs.Namespace, replicaIndex).
-				WithLabels(getPodCliqueSelectorLabels(pcs.ObjectMeta)).
-				WithStartsAfter(pclqTemplate.Spec.StartsAfter).
-				Build()
-			existingPodCliques = append(existingPodCliques, pclq)
-		}
-	}
-	// Add additional PodCliques not owned by the PodCliqueSet
-	nonExistingPCSName := "ebony"
-	for _, podCliqueName := range podCliqueNamesNotOwnedByPCS {
-		pclq := testutils.NewPodCliqueBuilder(nonExistingPCSName, uuid.NewUUID(), podCliqueName, pcs.Namespace, 0).
-			WithOwnerReference("PodCliqueSet", nonExistingPCSName, uuid.NewUUID()).Build()
-		existingPodCliques = append(existingPodCliques, pclq)
-	}
-	return existingPodCliques
 }
 
 func TestBuildResource_MNNVLInjection(t *testing.T) {
@@ -1337,6 +1299,44 @@ func TestBuildResource_DoesNotWriteStartsAfter(t *testing.T) {
 		require.NoError(t, err, "reconcile %d", i)
 		assert.Equal(t, staleStartsAfter, pclq.Spec.StartsAfter, "reconcile %d", i)
 	}
+}
+
+func getExistingPodCliques(t *testing.T, cl client.Client, pcsObjMeta metav1.ObjectMeta) []grovecorev1beta1.PodClique {
+	podCliqueList := &grovecorev1beta1.PodCliqueList{}
+	assert.NoError(t, cl.List(context.Background(), podCliqueList, client.InNamespace(pcsObjMeta.Namespace), client.MatchingLabels(getPodCliqueSelectorLabels(pcsObjMeta))))
+	return podCliqueList.Items
+}
+
+func createDefaultPodCliques(pcsObjMeta metav1.ObjectMeta, pclqNamePrefix string, numPodCliques int) []client.Object {
+	podCliqueNames := make([]client.Object, 0, numPodCliques)
+	for i := range numPodCliques {
+		pclq := testutils.NewPodCliqueBuilder(pcsObjMeta.Name, pcsObjMeta.GetUID(), fmt.Sprintf("%s-%d", pclqNamePrefix, i), pcsObjMeta.Namespace, 0).
+			WithLabels(getPodCliqueSelectorLabels(pcsObjMeta)).
+			Build()
+		podCliqueNames = append(podCliqueNames, pclq)
+	}
+	return podCliqueNames
+}
+
+func createExistingPodCliquesFromPCS(pcs *grovecorev1beta1.PodCliqueSet, podCliqueNamesNotOwnedByPCS []string) []client.Object {
+	existingPodCliques := make([]client.Object, 0, len(pcs.Spec.Template.Cliques)*int(pcs.Spec.Replicas)+len(podCliqueNamesNotOwnedByPCS))
+	for replicaIndex := range pcs.Spec.Replicas {
+		for _, pclqTemplate := range pcs.Spec.Template.Cliques {
+			pclq := testutils.NewPodCliqueBuilder(pcs.Name, pcs.UID, pclqTemplate.Name, pcs.Namespace, replicaIndex).
+				WithLabels(getPodCliqueSelectorLabels(pcs.ObjectMeta)).
+				WithStartsAfter(pclqTemplate.Spec.StartsAfter).
+				Build()
+			existingPodCliques = append(existingPodCliques, pclq)
+		}
+	}
+	// Add additional PodCliques not owned by the PodCliqueSet
+	nonExistingPCSName := "ebony"
+	for _, podCliqueName := range podCliqueNamesNotOwnedByPCS {
+		pclq := testutils.NewPodCliqueBuilder(nonExistingPCSName, uuid.NewUUID(), podCliqueName, pcs.Namespace, 0).
+			WithOwnerReference("PodCliqueSet", nonExistingPCSName, uuid.NewUUID()).Build()
+		existingPodCliques = append(existingPodCliques, pclq)
+	}
+	return existingPodCliques
 }
 
 // triageContainersByMNNVLClaim separates containers into those with MNNVL claim and those without.
