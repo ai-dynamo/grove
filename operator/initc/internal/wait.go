@@ -232,6 +232,15 @@ func (c *ParentPodCliqueDependencies) registerEventHandler(factory informers.Sha
 
 // refreshReadyPodsOfPodClique updates the ready pod count for the PodClique that owns the given pod.
 func (c *ParentPodCliqueDependencies) refreshReadyPodsOfPodClique(pod *corev1.Pod, deletionEvent bool) {
+	// Drop any earlier record of this pod first, so a pod whose PodClique label was removed or changed
+	// is not left counted as ready under its old PodClique.
+	for _, readyPods := range c.currentPCLQReadyPods {
+		readyPods.Delete(pod.Name)
+	}
+	if deletionEvent {
+		return
+	}
+
 	// Find which parent PodClique this pod belongs to using the PodClique label set on every Grove pod.
 	podCliqueName, ok := pod.Labels[apicommon.LabelPodClique]
 	if !ok {
@@ -241,21 +250,12 @@ func (c *ParentPodCliqueDependencies) refreshReadyPodsOfPodClique(pod *corev1.Po
 		return // Pod doesn't belong to any tracked parent PodClique
 	}
 
-	if deletionEvent {
-		c.currentPCLQReadyPods[podCliqueName].Delete(pod.Name)
-		return
-	}
-
-	// Check if pod is in Ready state
-	readyCondition, ok := lo.Find(pod.Status.Conditions, func(podCondition corev1.PodCondition) bool {
+	// Count the pod only while it is in Ready state
+	readyCondition, found := lo.Find(pod.Status.Conditions, func(podCondition corev1.PodCondition) bool {
 		return podCondition.Type == corev1.PodReady
 	})
-	podReady := ok && readyCondition.Status == corev1.ConditionTrue
-
-	if podReady {
+	if found && readyCondition.Status == corev1.ConditionTrue {
 		c.currentPCLQReadyPods[podCliqueName].Insert(pod.Name)
-	} else {
-		c.currentPCLQReadyPods[podCliqueName].Delete(pod.Name)
 	}
 }
 

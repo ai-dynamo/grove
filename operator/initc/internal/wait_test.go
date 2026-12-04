@@ -383,12 +383,67 @@ func TestRefreshReadyPodsOfPodCliqueOverlappingNames(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Run several times since map iteration order is random
-			for range 20 {
-				deps := newPodCliqueStateWithInfo(tt.pclqFQNToMinAvailable, "default", "pcs-0")
-				deps.refreshReadyPodsOfPodClique(tt.pod, false)
-				require.Equal(t, tt.expectedReadyPods, deps.currentPCLQReadyPods, "Ready pods state should match expected")
-			}
+			deps := newPodCliqueStateWithInfo(tt.pclqFQNToMinAvailable, "default", "pcs-0")
+			deps.refreshReadyPodsOfPodClique(tt.pod, false)
+			require.Equal(t, tt.expectedReadyPods, deps.currentPCLQReadyPods, "Ready pods state should match expected")
+		})
+	}
+}
+
+// TestRefreshReadyPodsOfPodCliqueLabelChange verifies that a ready pod stops counting toward its old PodClique once
+// its PodClique label is removed or changed.
+func TestRefreshReadyPodsOfPodCliqueLabelChange(t *testing.T) {
+	readyPod := func(labels map[string]string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "pcs-0-prefill-x7k2p", Labels: labels},
+			Status: corev1.PodStatus{
+				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+			},
+		}
+	}
+
+	tests := []struct {
+		// Test case name for identifying failures
+		name string
+		// Labels on the pod after the update
+		updatedLabels map[string]string
+		// Expected state after processing the update
+		expectedReadyPods map[string]sets.Set[string]
+	}{
+		{
+			name:          "label_removed",
+			updatedLabels: nil,
+			expectedReadyPods: map[string]sets.Set[string]{
+				"pcs-0-prefill": sets.New[string](),
+				"pcs-0-decode":  sets.New[string](),
+			},
+		},
+		{
+			name:          "label_changed_to_untracked_clique",
+			updatedLabels: map[string]string{apicommon.LabelPodClique: "pcs-0-other"},
+			expectedReadyPods: map[string]sets.Set[string]{
+				"pcs-0-prefill": sets.New[string](),
+				"pcs-0-decode":  sets.New[string](),
+			},
+		},
+		{
+			name:          "label_changed_to_another_tracked_clique",
+			updatedLabels: map[string]string{apicommon.LabelPodClique: "pcs-0-decode"},
+			expectedReadyPods: map[string]sets.Set[string]{
+				"pcs-0-prefill": sets.New[string](),
+				"pcs-0-decode":  sets.New("pcs-0-prefill-x7k2p"),
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			deps := newPodCliqueStateWithInfo(map[string]int{"pcs-0-prefill": 1, "pcs-0-decode": 1}, "default", "pcs-0")
+			deps.refreshReadyPodsOfPodClique(readyPod(map[string]string{apicommon.LabelPodClique: "pcs-0-prefill"}), false)
+			require.True(t, deps.currentPCLQReadyPods["pcs-0-prefill"].Has("pcs-0-prefill-x7k2p"))
+
+			deps.refreshReadyPodsOfPodClique(readyPod(tt.updatedLabels), false)
+			require.Equal(t, tt.expectedReadyPods, deps.currentPCLQReadyPods, "Ready pods state should match expected")
 		})
 	}
 }
