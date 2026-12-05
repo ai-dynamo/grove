@@ -128,7 +128,9 @@ spec:
       spec:
         roleName: worker
         replicas: 1
-        # Raise together with --tp-size/--ep-size for a larger engine (README).
+        # Keep minAvailable equal to replicas so the whole engine is gang
+        # scheduled. Raise both together with --tp-size/--ep-size (README).
+        minAvailable: 1
         podSpec:
           terminationGracePeriodSeconds: 60
           containers:

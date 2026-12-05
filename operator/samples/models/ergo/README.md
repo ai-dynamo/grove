@@ -37,8 +37,7 @@ kubectl apply -f ergo-sglang-single-node.yaml
 kubectl apply -f ergo-sglang-multi-node.yaml
 
 # 3. Watch the gang come up. Expect about 15 minutes after the image is
-#    pulled: ~4 min to load weights, ~8 min FlashInfer autotuning, ~2 min
-#    CUDA graph capture (measured on GB300). The image is ~16 GB.
+#    pulled (measured on GB300).
 kubectl get pcs ergo-multi-node
 kubectl get pods -l app.kubernetes.io/part-of=ergo-multi-node -w
 ```
@@ -76,9 +75,9 @@ Grove adds the rest:
 
 ## Adapt the samples
 
-**More capacity.** Raise `spec.replicas`. Each PodCliqueSet replica is another independent engine with its own ComputeDomain, and the Service balances across all of them.
+**More capacity.** Raise `spec.replicas`. Each PodCliqueSet replica is another independent engine, and the Service balances across all of them. With auto-MNNVL, each replica gets its own ComputeDomain; with a [manual ComputeDomain](#without-auto-mnnvl), all replicas share one.
 
-**Larger engines.** For layouts such as TP16 with attention data parallelism over 4 GB300 nodes, set the `worker` clique to `replicas: 3` and use the matching flags from the [SGLang Ergo cookbook](https://docs.sglang.io/cookbook/autoregressive/Amazon/Ergo) in both cliques. `--nnodes` follows the template. Do not `kubectl scale` the worker clique of a running engine: every rank reads `--nnodes` once at start, and all ranks must agree on it.
+**Larger engines.** For layouts such as TP16 with attention data parallelism over 4 GB300 nodes, set the `worker` clique to `replicas: 3` and `minAvailable: 3`, and use the matching flags from the [SGLang Ergo cookbook](https://docs.sglang.io/cookbook/autoregressive/Amazon/Ergo) in both cliques. `minAvailable` defaults to 1, so without it the gang can be admitted with only some ranks placed, and those pods hold GPUs while SGLang waits for the rest. `--nnodes` follows the template. Do not `kubectl scale` the worker clique of a running engine: every rank reads `--nnodes` once at start, and all ranks must agree on it.
 
 **Tuned settings.** For measured settings (HiCache, DeepEP v2, KV-aware routing, disaggregated prefill/decode), see the [Dynamo Ergo recipes](https://github.com/ai-dynamo/dynamo/tree/main/recipes/ergo). They run on Grove through Dynamo's `DynamoGraphDeployment`.
 

@@ -3,8 +3,6 @@
 #
 # One standalone PodClique with one pod: SGLang serves Amazon-FMR/Ergo (MXFP4)
 # with TP8/EP8 and DSpark speculative decoding on 8x B200 or 8x B300.
-# To add capacity, raise spec.replicas: each PodCliqueSet replica is another
-# independent 8-GPU engine behind the same Service.
 #
 # Prerequisites:
 #   - Grove installed (v0.2.0-beta1 or later, grove.io/v1beta1 API).
@@ -27,6 +25,8 @@ spec:
         replicas: 1
         podSpec:
           terminationGracePeriodSeconds: 60
+          # On clusters with mixed GPU types, pin the engine to supported GPUs:
+          # nodeSelector: {nvidia.com/gpu.product: NVIDIA-B200}
           containers:
           - name: sglang
             image: lmsysorg/sglang:ergo
