@@ -7,7 +7,7 @@
 | [`model-cache.yaml`](model-cache.yaml) | A PVC and a Job that download `Qwen/Qwen3-235B-A22B-FP8` (~239 GB) | none |
 | [`qwen3-235b-sglang-single-node.yaml`](qwen3-235b-sglang-single-node.yaml) | One TP8/EP8 engine on one node | 8x B200 |
 
-Tested: this manifest ran on 8x B200 (Grove v0.2.0-beta1, `lmsysorg/sglang:v1.0.0`, December 2026), with weights from an existing shared cache. It answered chat, reasoning-off and tool-call requests through the Service at about 139 tokens/s for one stream.
+Tested end to end on 8x B200 (Grove v0.2.0-beta1, `lmsysorg/sglang:v1.0.0`, December 2026): `model-cache.yaml` filled an empty RWX volume in about 3 minutes (a rerun skips the finished download), and the serving manifest then read from it. The engine answered chat, reasoning-off and tool-call requests through the Service at about 139 tokens/s for one stream.
 
 ## Prerequisites
 
