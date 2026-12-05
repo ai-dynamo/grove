@@ -1,0 +1,238 @@
+# Example: Ergo (1.1T MoE, MXFP4) across 2 GB300 nodes with SGLang (TP8/EP8)
+# Documentation: operator/samples/models/ergo/README.md
+#
+# One engine = the `engine` PodCliqueScalingGroup: a leader pod (SGLang rank 0,
+# serves the API) and a worker pod (rank 1), 4 GPUs each. Grove's injected
+# GROVE_PCSG_* variables give each pod its rank, the node count, and the
+# leader's address, so both cliques run the same command.
+#
+# Needs: Grove v0.2.0-beta1+ with auto-MNNVL on (or see "Without auto-MNNVL"
+# in the README), the PVC from model-cache.yaml, and a gang scheduler (README).
+---
+apiVersion: grove.io/v1beta1
+kind: PodCliqueSet
+metadata:
+  name: ergo-multi-node
+  annotations:
+    # Grove creates one ComputeDomain per PodCliqueSet replica and attaches
+    # every GPU pod in it, so the two nodes share one NVLink fabric.
+    grove.io/mnnvl-group: ergo
+spec:
+  replicas: 1
+  template:
+    # Optional: pack each engine into one NVLink domain. Needs Grove
+    # topology-aware scheduling and a ClusterTopologyBinding (see README).
+    # topologyConstraint:
+    #   topologyName: gb300-nvl
+    #   pack:
+    #     required: nvl-domain
+    cliques:
+    - name: leader
+      labels:
+        role: leader
+      spec:
+        roleName: leader
+        replicas: 1
+        podSpec:
+          terminationGracePeriodSeconds: 60
+          containers:
+          - name: sglang
+            image: lmsysorg/sglang:ergo
+            command: ["/bin/bash", "-c"]
+            args:
+            - |
+              set -euo pipefail
+              # Rank 0 (the leader pod) hosts the torch.distributed rendezvous.
+              LEADER="${GROVE_PCSG_NAME}-${GROVE_PCSG_INDEX}-leader-0.${GROVE_HEADLESS_SERVICE}"
+              exec python3 -m sglang.launch_server \
+                --model-path /models/Ergo \
+                --served-model-name ergo \
+                --tp-size 8 \
+                --ep-size 8 \
+                --nnodes "${GROVE_PCSG_TEMPLATE_NUM_PODS}" \
+                --node-rank "${GROVE_PCSG_POD_INDEX}" \
+                --dist-init-addr "${LEADER}:20000" \
+                --moe-runner-backend flashinfer_mxfp4 \
+                --moe-a2a-backend none \
+                --enable-shared-experts-attn-tp \
+                --enable-fp32-lm-head \
+                --mem-fraction-static 0.85 \
+                --swa-full-tokens-ratio 0.03 \
+                --kv-cache-dtype fp8_e4m3 \
+                --attention-backend trtllm_mha \
+                --speculative-algorithm DSPARK \
+                --speculative-draft-model-path /models/Ergo-dspark \
+                --speculative-draft-kv-cache-dtype bf16 \
+                --enable-metrics \
+                --host 0.0.0.0 \
+                --port 30000
+            env:
+            - name: HF_HUB_OFFLINE
+              value: "1"
+            - name: NCCL_MNNVL_ENABLE
+              value: "1"
+            - name: SGLANG_ERGO_FUSE_QK_NORM
+              value: "1"
+            - name: SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV
+              value: "1"
+            - name: SGLANG_ERGO_FUSE_ROUTE_PAD_MASK
+              value: "1"
+            - name: SGLANG_DSPARK_OVERLAP_COMMIT_PROJ
+              value: "1"
+            ports:
+            - name: http
+              containerPort: 30000
+            # The leader serves the API on /health. Other ranks answer /health
+            # from a small built-in server once their scheduler has started.
+            startupProbe:
+              httpGet:
+                path: /health
+                port: http
+              periodSeconds: 10
+              timeoutSeconds: 10
+              failureThreshold: 720
+            readinessProbe:
+              httpGet:
+                path: /health
+                port: http
+              periodSeconds: 10
+              timeoutSeconds: 10
+            resources:
+              requests:
+                cpu: "32"
+                memory: 512Gi
+                nvidia.com/gpu: "4"
+              limits:
+                nvidia.com/gpu: "4"
+            securityContext:
+              capabilities:
+                add: ["IPC_LOCK", "SYS_RESOURCE"]
+            volumeMounts:
+            - name: models
+              mountPath: /models
+              readOnly: true
+            - name: dshm
+              mountPath: /dev/shm
+          volumes:
+          - name: models
+            persistentVolumeClaim:
+              claimName: ergo-model-cache
+              readOnly: true
+          - name: dshm
+            emptyDir:
+              medium: Memory
+              sizeLimit: 64Gi
+    - name: worker
+      labels:
+        role: worker
+      spec:
+        roleName: worker
+        replicas: 1
+        # Raise together with --tp-size/--ep-size for a larger engine (README).
+        podSpec:
+          terminationGracePeriodSeconds: 60
+          containers:
+          - name: sglang
+            image: lmsysorg/sglang:ergo
+            command: ["/bin/bash", "-c"]
+            args:
+            - |
+              set -euo pipefail
+              # Rank 0 (the leader pod) hosts the torch.distributed rendezvous.
+              LEADER="${GROVE_PCSG_NAME}-${GROVE_PCSG_INDEX}-leader-0.${GROVE_HEADLESS_SERVICE}"
+              exec python3 -m sglang.launch_server \
+                --model-path /models/Ergo \
+                --served-model-name ergo \
+                --tp-size 8 \
+                --ep-size 8 \
+                --nnodes "${GROVE_PCSG_TEMPLATE_NUM_PODS}" \
+                --node-rank "${GROVE_PCSG_POD_INDEX}" \
+                --dist-init-addr "${LEADER}:20000" \
+                --moe-runner-backend flashinfer_mxfp4 \
+                --moe-a2a-backend none \
+                --enable-shared-experts-attn-tp \
+                --enable-fp32-lm-head \
+                --mem-fraction-static 0.85 \
+                --swa-full-tokens-ratio 0.03 \
+                --kv-cache-dtype fp8_e4m3 \
+                --attention-backend trtllm_mha \
+                --speculative-algorithm DSPARK \
+                --speculative-draft-model-path /models/Ergo-dspark \
+                --speculative-draft-kv-cache-dtype bf16 \
+                --enable-metrics \
+                --host 0.0.0.0 \
+                --port 30000
+            env:
+            - name: HF_HUB_OFFLINE
+              value: "1"
+            - name: NCCL_MNNVL_ENABLE
+              value: "1"
+            - name: SGLANG_ERGO_FUSE_QK_NORM
+              value: "1"
+            - name: SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV
+              value: "1"
+            - name: SGLANG_ERGO_FUSE_ROUTE_PAD_MASK
+              value: "1"
+            - name: SGLANG_DSPARK_OVERLAP_COMMIT_PROJ
+              value: "1"
+            ports:
+            - name: http
+              containerPort: 30000
+            # The leader serves the API on /health. Other ranks answer /health
+            # from a small built-in server once their scheduler has started.
+            startupProbe:
+              httpGet:
+                path: /health
+                port: http
+              periodSeconds: 10
+              timeoutSeconds: 10
+              failureThreshold: 720
+            readinessProbe:
+              httpGet:
+                path: /health
+                port: http
+              periodSeconds: 10
+              timeoutSeconds: 10
+            resources:
+              requests:
+                cpu: "32"
+                memory: 512Gi
+                nvidia.com/gpu: "4"
+              limits:
+                nvidia.com/gpu: "4"
+            securityContext:
+              capabilities:
+                add: ["IPC_LOCK", "SYS_RESOURCE"]
+            volumeMounts:
+            - name: models
+              mountPath: /models
+              readOnly: true
+            - name: dshm
+              mountPath: /dev/shm
+          volumes:
+          - name: models
+            persistentVolumeClaim:
+              claimName: ergo-model-cache
+              readOnly: true
+          - name: dshm
+            emptyDir:
+              medium: Memory
+              sizeLimit: 64Gi
+    podCliqueScalingGroups:
+    - name: engine
+      cliqueNames: [leader, worker]
+      replicas: 1
+---
+# Clients talk to the leader pods only: rank 0 serves the OpenAI API.
+apiVersion: v1
+kind: Service
+metadata:
+  name: ergo-multi-node
+spec:
+  selector:
+    app.kubernetes.io/part-of: ergo-multi-node
+    role: leader
+  ports:
+  - name: http
+    port: 30000
+    targetPort: http
