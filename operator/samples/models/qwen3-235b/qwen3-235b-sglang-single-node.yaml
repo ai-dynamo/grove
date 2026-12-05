@@ -1,0 +1,108 @@
+# Example: Qwen3-235B-A22B (FP8 MoE) on one 8-GPU node with SGLang
+# Documentation: operator/samples/models/qwen3-235b/README.md
+#
+# One standalone PodClique with one pod: SGLang serves Qwen/Qwen3-235B-A22B-FP8
+# with TP8/EP8 on 8x B200. To add capacity, raise spec.replicas: each
+# PodCliqueSet replica is another independent 8-GPU engine behind the same
+# Service.
+#
+# Prerequisites:
+#   - Grove installed (v0.2.0-beta1 or later, grove.io/v1beta1 API).
+#   - The qwen3-235b-model-cache PVC filled by model-cache.yaml.
+#   - Nodes with 8 B200 GPUs.
+---
+apiVersion: grove.io/v1beta1
+kind: PodCliqueSet
+metadata:
+  name: qwen3-235b
+spec:
+  replicas: 1
+  template:
+    cliques:
+    - name: engine
+      labels:
+        role: engine
+      spec:
+        roleName: engine
+        replicas: 1
+        podSpec:
+          terminationGracePeriodSeconds: 60
+          containers:
+          - name: sglang
+            image: lmsysorg/sglang:v1.0.0
+            command: ["python3", "-m", "sglang.launch_server"]
+            args:
+            - --model-path=/models/Qwen3-235B-A22B-FP8
+            - --served-model-name=qwen3-235b
+            - --tp-size=8
+            - --ep-size=8
+            - --mem-fraction-static=0.85
+            - --reasoning-parser=qwen3
+            - --tool-call-parser=qwen
+            # Without this, startup hung on B200 after the all-reduce workspace
+            # was set up (GPUs idle, no further log lines).
+            - --disable-custom-all-reduce
+            - --enable-metrics
+            - --host=0.0.0.0
+            - --port=30000
+            env:
+            - name: HF_HUB_OFFLINE
+              value: "1"
+            ports:
+            - name: http
+              containerPort: 30000
+            # Loading weights, autotuning and CUDA graph capture take 5 to 10
+            # minutes on B200. The startup probe allows up to 2 hours.
+            startupProbe:
+              httpGet:
+                path: /health
+                port: http
+              periodSeconds: 10
+              timeoutSeconds: 10
+              failureThreshold: 720
+            readinessProbe:
+              httpGet:
+                path: /health
+                port: http
+              periodSeconds: 10
+              timeoutSeconds: 10
+            resources:
+              requests:
+                cpu: "32"
+                memory: 256Gi
+                nvidia.com/gpu: "8"
+              limits:
+                nvidia.com/gpu: "8"
+            securityContext:
+              capabilities:
+                add: ["IPC_LOCK", "SYS_RESOURCE"]
+            volumeMounts:
+            - name: models
+              mountPath: /models
+              readOnly: true
+            - name: dshm
+              mountPath: /dev/shm
+          volumes:
+          - name: models
+            persistentVolumeClaim:
+              claimName: qwen3-235b-model-cache
+              readOnly: true
+          - name: dshm
+            emptyDir:
+              medium: Memory
+              sizeLimit: 64Gi
+---
+# Grove creates a headless Service for pod discovery only. This Service gives
+# clients one OpenAI-compatible endpoint across all ready engine pods.
+apiVersion: v1
+kind: Service
+metadata:
+  name: qwen3-235b
+spec:
+  selector:
+    app.kubernetes.io/part-of: qwen3-235b
+    role: engine
+  ports:
+  - name: http
+    port: 30000
+    targetPort: http
