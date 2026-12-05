@@ -51,6 +51,6 @@ Qwen3 reasons by default. The answer is in `content` and the reasoning in `reaso
 ## Troubleshooting
 
 - **Pods stay Pending.** No node has 8 free GPUs. If your GPU nodes are tainted, add a toleration to `podSpec`.
-- **Startup stops after the all-reduce workspace is set up, with idle GPUs.** Keep `--disable-custom-all-reduce`. Without it, startup hung on B200 with both `lmsysorg/sglang:v1.0.0` and the Ergo image.
+- **Startup stops after the all-reduce workspace is set up, with idle GPUs.** Keep `--disable-custom-all-reduce`. Without it, startup hung on the B200 test cluster with both `lmsysorg/sglang:v1.0.0` and the Ergo image.
 - **Pods are Running but never Ready.** Check the engine log. Keep `timeoutSeconds: 10` on the probes; SGLang's `/health` runs a short generation.
 - **The engine fails with "couldn't connect to huggingface.co".** `--model-path` must point at a directory that holds `config.json` and the weights. If your cache uses the Hugging Face hub layout (`models--Qwen--Qwen3-235B-A22B-FP8/snapshots/<revision>`), point at the snapshot directory.

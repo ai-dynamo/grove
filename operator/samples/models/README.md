@@ -1,6 +1,6 @@
 # Model deployment samples
 
-The other samples in this directory use placeholder containers to teach the Grove API. The samples here serve real models with a real inference engine, as a plain `PodCliqueSet`. They do not need Dynamo or any other operator. Copy one, point it at your storage, and apply it.
+These samples serve real models with a plain Grove `PodCliqueSet`, without Dynamo or any other operator. The other Grove samples use placeholder containers.
 
 | Model | Engine | Layouts | Tested on |
 | --- | --- | --- | --- |

@@ -2,9 +2,7 @@
 # Documentation: operator/samples/models/qwen3-235b/README.md
 #
 # One standalone PodClique with one pod: SGLang serves Qwen/Qwen3-235B-A22B-FP8
-# with TP8/EP8 on 8x B200. To add capacity, raise spec.replicas: each
-# PodCliqueSet replica is another independent 8-GPU engine behind the same
-# Service.
+# with TP8/EP8 on 8x B200.
 #
 # Prerequisites:
 #   - Grove installed (v0.2.0-beta1 or later, grove.io/v1beta1 API).
@@ -27,6 +25,8 @@ spec:
         replicas: 1
         podSpec:
           terminationGracePeriodSeconds: 60
+          # On clusters with mixed GPU types, pin the engine to supported GPUs:
+          # nodeSelector: {nvidia.com/gpu.product: NVIDIA-B200}
           containers:
           - name: sglang
             image: lmsysorg/sglang:v1.0.0
@@ -39,8 +39,8 @@ spec:
             - --mem-fraction-static=0.85
             - --reasoning-parser=qwen3
             - --tool-call-parser=qwen
-            # Without this, startup hung on B200 after the all-reduce workspace
-            # was set up (GPUs idle, no further log lines).
+            # Without this, startup hung on the B200 test cluster after the
+            # all-reduce workspace was set up (GPUs idle, no further logs).
             - --disable-custom-all-reduce
             - --enable-metrics
             - --host=0.0.0.0
