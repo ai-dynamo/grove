@@ -1,0 +1,67 @@
+# Example: Model cache for the Ergo samples
+# Documentation: operator/samples/models/ergo/README.md
+#
+# Creates the `ergo-model-cache` PVC and a Job that downloads two public
+# Hugging Face repositories into it (no token needed):
+#   /models/Ergo          Amazon-FMR/Ergo         target model, MXFP4 (~626 GB)
+#   /models/Ergo-dspark   Amazon-FMR/Ergo-dspark  DSpark draft model, BF16 (~6.5 GB)
+#
+# Set storageClassName before you apply this file. The class must support
+# ReadWriteMany (or ReadOnlyMany for the serving pods), because every engine
+# pod mounts the same volume. The download can take hours; wait for the Job
+# to complete before you apply a serving manifest.
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ergo-model-cache
+spec:
+  accessModes:
+  - ReadWriteMany
+  resources:
+    requests:
+      storage: 1000Gi
+  storageClassName: "your-rwx-storage-class" # EDIT ME
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ergo-model-download
+spec:
+  backoffLimit: 3
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: download
+        image: python:3.12-slim
+        command: ["/bin/bash", "-c"]
+        args:
+        - |
+          set -euo pipefail
+          pip install --no-cache-dir "huggingface_hub[hf_xet]"
+          # hf download resumes a partial download in place. The .complete
+          # marker is written only after a repository finished downloading.
+          fetch() {
+            local repo="$1" dest="/models/$2"
+            if [ -f "$dest/.complete" ]; then echo "$dest already complete"; return; fi
+            hf download "$repo" --local-dir "$dest"
+            touch "$dest/.complete"
+          }
+          fetch Amazon-FMR/Ergo Ergo
+          fetch Amazon-FMR/Ergo-dspark Ergo-dspark
+          ls -la /models
+        env:
+        - name: HF_XET_HIGH_PERFORMANCE
+          value: "1"
+        resources:
+          requests:
+            cpu: "8"
+            memory: 16Gi
+        volumeMounts:
+        - name: models
+          mountPath: /models
+      volumes:
+      - name: models
+        persistentVolumeClaim:
+          claimName: ergo-model-cache
