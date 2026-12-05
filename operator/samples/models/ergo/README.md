@@ -1,6 +1,6 @@
 # Deploy Ergo with Grove
 
-[Ergo](https://huggingface.co/Amazon-FMR/Ergo) is a 1.1T-parameter mixture-of-experts model from Amazon. These samples serve it with [SGLang](https://docs.sglang.io/cookbook/autoregressive/Amazon/Ergo) as a plain Grove `PodCliqueSet`. They do not need Dynamo or any other operator. Copy a manifest, set the storage class, and apply it.
+[Ergo](https://huggingface.co/Amazon-FMR/Ergo) is a 1.1T-parameter mixture-of-experts model from Amazon. These samples serve it with [SGLang](https://docs.sglang.io/cookbook/autoregressive/Amazon/Ergo) as a plain Grove `PodCliqueSet`. They do not need Dynamo or any other operator. The single-node sample needs only a storage class; the multi-node sample also needs a gang scheduler and multi-node NVLink set up (see [Prerequisites](#prerequisites)).
 
 | File | What it deploys | GPUs |
 | --- | --- | --- |
@@ -10,7 +10,7 @@
 
 Both serving manifests use the MXFP4 checkpoint, an FP8 KV cache, and DSpark speculative decoding. Their engine flags follow the SGLang Ergo cookbook. The FP8 KV cache with a BF16 draft KV cache follows the Dynamo recipe measured on B200 and GB300. Treat them as a working starting point, not as a tuned benchmark configuration.
 
-Tested: the multi-node sample's engine command ran on 2 GB300 nodes (Grove v0.2.0-beta1, December 2026) and answered chat, reasoning-off and tool-call requests through the Service at about 325 tokens/s for one warm stream. That cluster had auto-MNNVL off, so the run used the [manual ComputeDomain](#without-auto-mnnvl), [KAI](#gang-scheduling-with-kai), and weights already in a shared cache. The single-node sample has not run on hardware yet.
+Tested: the multi-node sample's engine command ran on 2 GB300 nodes (Grove v0.2.0-beta1, December 2026) and answered chat, reasoning-off and tool-call requests through the Service at about 325 tokens/s for one warm stream. That cluster had auto-MNNVL off, so the run used the [manual ComputeDomain](#without-auto-mnnvl), [KAI](#gang-scheduling-with-kai), and weights already in a shared cache. Not yet run on hardware: the multi-node manifest as shipped (with auto-MNNVL), the single-node sample, and the `model-cache.yaml` download Job.
 
 ## Prerequisites
 
