@@ -17,15 +17,15 @@ package podcliquescalinggroup
 import (
 	"context"
 	"fmt"
-	"slices"
+	"maps"
 	"strconv"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	apiconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
-	grovecorev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/internal/constants"
 	"github.com/ai-dynamo/grove/operator/internal/controller/common/component"
-	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/components/sync"
+	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/sync"
 	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
 	"github.com/ai-dynamo/grove/operator/internal/mnnvl"
 	"github.com/ai-dynamo/grove/operator/internal/utils"
@@ -44,10 +44,17 @@ import (
 )
 
 const (
-	errListPodCliqueScalingGroup       grovecorev1alpha1.ErrorCode = "ERR_LIST_PODCLIQUESCALINGGROUP"
-	errSyncPodCliqueScalingGroup       grovecorev1alpha1.ErrorCode = "ERR_SYNC_PODCLIQUESCALINGGROUP"
-	errDeletePodCliqueScalingGroup     grovecorev1alpha1.ErrorCode = "ERR_DELETE_PODCLIQUESCALINGGROUP"
-	errCodeCreatePodCliqueScalingGroup grovecorev1alpha1.ErrorCode = "ERR_CREATE_PODCLIQUESCALINGGROUP"
+	errCodeListPodCliqueScalingGroups         grovecorev1beta1.ErrorCode = "ERR_LIST_PODCLIQUESCALINGGROUPS"
+	errCodeDeletePodCliqueScalingGroups       grovecorev1beta1.ErrorCode = "ERR_DELETE_PODCLIQUESCALINGGROUPS"
+	errCodeCreateOrPatchPodCliqueScalingGroup grovecorev1beta1.ErrorCode = "ERR_CREATE_OR_PATCH_PODCLIQUESCALINGGROUP"
+	errCodeSetControllerReference             grovecorev1beta1.ErrorCode = "ERR_SET_CONTROLLER_REFERENCE"
+	errCodeGetPCSReplicaIndex                 grovecorev1beta1.ErrorCode = "ERR_GET_PCS_REPLICA_INDEX"
+	errCodeGroupPCSGsByPCSReplicaIndex        grovecorev1beta1.ErrorCode = "ERR_GROUP_PCSGS_BY_PCS_REPLICA_INDEX"
+)
+
+var (
+	_ component.Operator[grovecorev1beta1.PodCliqueSet, pcssync.State, pcssync.Result] = (*_resource)(nil)
+	_ component.PCSReplicaResourceObserver                                             = (*_resource)(nil)
 )
 
 type _resource struct {
@@ -57,7 +64,7 @@ type _resource struct {
 }
 
 // New creates an instance of PodCliqueScalingGroup components operator.
-func New(client client.Client, scheme *runtime.Scheme, eventRecorder record.EventRecorder) component.Operator[grovecorev1alpha1.PodCliqueSet, pcssync.State, pcssync.Result] {
+func New(client client.Client, scheme *runtime.Scheme, eventRecorder record.EventRecorder) component.Operator[grovecorev1beta1.PodCliqueSet, pcssync.State, pcssync.Result] {
 	return &_resource{
 		client:        client,
 		scheme:        scheme,
@@ -67,14 +74,14 @@ func New(client client.Client, scheme *runtime.Scheme, eventRecorder record.Even
 
 // GetExistingResourceNames returns the names of all the existing resources that the PodCliqueScalingGroup Operator manages.
 func (r _resource) GetExistingResourceNames(ctx context.Context, _ logr.Logger, pcsObjMeta metav1.ObjectMeta) ([]string, error) {
-	pcsgList := &grovecorev1alpha1.PodCliqueScalingGroupList{}
+	pcsgList := &grovecorev1beta1.PodCliqueScalingGroupList{}
 	if err := r.client.List(ctx,
 		pcsgList,
 		client.InNamespace(pcsObjMeta.Namespace),
 		client.MatchingLabels(getPodCliqueScalingGroupSelectorLabels(pcsObjMeta)),
 	); err != nil {
 		return nil, groveerr.WrapError(err,
-			errListPodCliqueScalingGroup,
+			errCodeListPodCliqueScalingGroups,
 			component.OperationGetExistingResourceNames,
 			fmt.Sprintf("Error listing PodCliqueScalingGroup for PodCliqueSet: %v", k8sutils.GetObjectKeyFromObjectMeta(pcsObjMeta)),
 		)
@@ -82,19 +89,75 @@ func (r _resource) GetExistingResourceNames(ctx context.Context, _ logr.Logger, 
 	return k8sutils.FilterMapOwnedResourceNames(pcsObjMeta, pcsgList.Items), nil
 }
 
-// Sync synchronizes all resources that the PodCliqueScalingGroup Operator manages.
-func (r _resource) Sync(ctx context.Context, logger logr.Logger, pcs *grovecorev1alpha1.PodCliqueSet, state *pcssync.State) (pcssync.Result, error) {
-	pcsgsByPCSReplicaIndex, err := componentutils.GetPCSGsByPCSReplicaIndex(ctx, r.client, pcs.ObjectMeta)
+// ReplicaIndicesWithRemainingResources returns the requested PCS replica indices
+// that still have PodCliqueScalingGroups controlled by the PCS. Terminating
+// PodCliqueScalingGroups count as remaining. Their descendants are outside this scope.
+func (r _resource) ReplicaIndicesWithRemainingResources(
+	ctx context.Context,
+	pcs *grovecorev1beta1.PodCliqueSet,
+	pcsReplicaIndices []int,
+) ([]int, error) {
+	if len(pcsReplicaIndices) == 0 {
+		return nil, nil
+	}
+
+	pcsgs, err := componentutils.GetPCSGsForPCS(ctx, r.client, pcs.ObjectMeta)
 	if err != nil {
-		return pcssync.Result{}, groveerr.WrapError(err,
-			errListPodCliqueScalingGroup,
-			component.OperationSync,
-			fmt.Sprintf("Error listing PodCliqueScalingGroups for PodCliqueSet: %v", client.ObjectKeyFromObject(pcs)),
+		return nil, groveerr.WrapError(
+			err,
+			errCodeListPodCliqueScalingGroups,
+			component.OperationObservePCSReplicaResources,
+			fmt.Sprintf("failed to list PodCliqueScalingGroups for PodCliqueSet %v", client.ObjectKeyFromObject(pcs)),
 		)
 	}
-	expectedPCSGFQNsByReplicaIndex := componentutils.GetPCSGFQNsForPCSReplicaIndices(pcs, state.ExpectedReplicaIndices)
 
-	replicaIndicesAwaitingResourceCleanup, err := r.triggerDeletionOfExcessPCSGs(ctx, logger, pcs, pcsgsByPCSReplicaIndex, expectedPCSGFQNsByReplicaIndex, state.ScaleInReplicaIndices)
+	return componentutils.CollectPCSReplicaIndicesWithRemainingResources(pcsReplicaIndices, pcsgs, getPCSReplicaIndexForPodCliqueScalingGroup)
+}
+
+// getPCSReplicaIndexForPodCliqueScalingGroup resolves the PCS replica index of a
+// PodCliqueScalingGroup already selected by namespace, labels, and PCS controller
+// UID. Successful resolution returns inScope=true because it belongs to this
+// observation scope; requested-index membership is checked by the collector.
+func getPCSReplicaIndexForPodCliqueScalingGroup(pcsg *grovecorev1beta1.PodCliqueScalingGroup) (pcsReplicaIndex int, inScope bool, err error) {
+	pcsReplicaIndex, err = k8sutils.GetPodCliqueSetReplicaIndex(pcsg.ObjectMeta)
+	if err != nil {
+		return 0, false, groveerr.WrapError(
+			err, errCodeGetPCSReplicaIndex, component.OperationObservePCSReplicaResources,
+			fmt.Sprintf("failed to get PCS replica index from PodCliqueScalingGroup %v", client.ObjectKeyFromObject(pcsg)),
+		)
+	}
+	return pcsReplicaIndex, true, nil
+}
+
+// Sync synchronizes all resources that the PodCliqueScalingGroup Operator manages.
+func (r _resource) Sync(
+	ctx context.Context,
+	logger logr.Logger,
+	pcs *grovecorev1beta1.PodCliqueSet,
+	state *pcssync.State,
+) (pcssync.Result, error) {
+	pcsgs, err := componentutils.GetPCSGsForPCS(ctx, r.client, pcs.ObjectMeta)
+	if err != nil {
+		return pcssync.Result{}, groveerr.WrapError(
+			err, errCodeListPodCliqueScalingGroups, component.OperationSync,
+			fmt.Sprintf("failed to list PodCliqueScalingGroups for PodCliqueSet %v", client.ObjectKeyFromObject(pcs)),
+		)
+	}
+
+	pcsgsByPCSReplicaIndex, err := componentutils.GroupPCSGsByPCSReplicaIndex(pcsgs)
+	if err != nil {
+		return pcssync.Result{}, groveerr.WrapError(
+			err, errCodeGroupPCSGsByPCSReplicaIndex, component.OperationSync,
+			fmt.Sprintf("failed to group PodCliqueScalingGroups for PodCliqueSet %v", client.ObjectKeyFromObject(pcs)),
+		)
+	}
+
+	expectedPCSGFQNsByPCSReplicaIndex := componentutils.GetPCSGFQNsForPCSReplicaIndices(
+		pcs, state.ExpectedReplicaIndices,
+	)
+	err = r.triggerDeletionOfExcessPCSGs(
+		ctx, logger, pcs, pcsgsByPCSReplicaIndex, expectedPCSGFQNsByPCSReplicaIndex,
+	)
 	if err != nil {
 		return pcssync.Result{}, err
 	}
@@ -102,27 +165,24 @@ func (r _resource) Sync(ctx context.Context, logger logr.Logger, pcs *grovecorev
 		return pcssync.Result{}, err
 	}
 
-	return pcssync.Result{
-		ScaleInReplicaIndicesAwaitingResourceCleanup: replicaIndicesAwaitingResourceCleanup,
-	}, nil
+	return pcssync.Result{}, nil
 }
 
-// triggerDeletionOfExcessPCSGs deletes PCSGs that are not expected and returns scale-in indices that still have PCSGs.
-func (r _resource) triggerDeletionOfExcessPCSGs(ctx context.Context, logger logr.Logger, pcs *grovecorev1alpha1.PodCliqueSet, pcsgsByPCSReplicaIndex map[int][]grovecorev1alpha1.PodCliqueScalingGroup, expectedPCSGFQNsByReplicaIndex map[int][]string, scaleInReplicaIndices []int) ([]int, error) {
+// triggerDeletionOfExcessPCSGs deletes PodCliqueScalingGroups that are not expected.
+func (r _resource) triggerDeletionOfExcessPCSGs(
+	ctx context.Context,
+	logger logr.Logger,
+	pcs *grovecorev1beta1.PodCliqueSet,
+	pcsgsByPCSReplicaIndex map[int][]grovecorev1beta1.PodCliqueScalingGroup,
+	expectedPCSGFQNsByPCSReplicaIndex map[int][]string,
+) error {
 	expectedPCSGFQNs := sets.New[string]()
-	for _, replicaPCSGFQNs := range expectedPCSGFQNsByReplicaIndex {
+	for _, replicaPCSGFQNs := range expectedPCSGFQNsByPCSReplicaIndex {
 		expectedPCSGFQNs.Insert(replicaPCSGFQNs...)
 	}
 
-	var (
-		deleteTasks                           []utils.Task
-		replicaIndicesAwaitingResourceCleanup []int
-	)
-	scaleInIndices := sets.New(scaleInReplicaIndices...)
-	for pcsReplicaIndex, pcsgs := range pcsgsByPCSReplicaIndex {
-		if scaleInIndices.Has(pcsReplicaIndex) && len(pcsgs) > 0 {
-			replicaIndicesAwaitingResourceCleanup = append(replicaIndicesAwaitingResourceCleanup, pcsReplicaIndex)
-		}
+	var deleteTasks []utils.Task
+	for _, pcsgs := range pcsgsByPCSReplicaIndex {
 		for _, pcsg := range pcsgs {
 			if expectedPCSGFQNs.Has(pcsg.Name) {
 				continue
@@ -138,19 +198,13 @@ func (r _resource) triggerDeletionOfExcessPCSGs(ctx context.Context, logger logr
 	}
 
 	if runResult := utils.RunConcurrentlyAndWait(ctx, logger, deleteTasks); runResult.HasErrors() {
-		return nil, groveerr.WrapError(runResult.GetAggregatedError(),
-			errSyncPodCliqueScalingGroup,
-			component.OperationSync,
-			fmt.Sprintf("Error deleting PodCliqueScalingGroups for PodCliqueSet: %v, run summary: %s", client.ObjectKeyFromObject(pcs), runResult.GetSummary()),
-		)
+		return runResult.GetAggregatedError()
 	}
-
-	slices.Sort(replicaIndicesAwaitingResourceCleanup)
-	return replicaIndicesAwaitingResourceCleanup, nil
+	return nil
 }
 
 // createOrUpdatePCSGs creates or updates the expected PodCliqueScalingGroups.
-func (r _resource) createOrUpdatePCSGs(ctx context.Context, logger logr.Logger, pcs *grovecorev1alpha1.PodCliqueSet, pcsgsByReplicaIndex map[int][]grovecorev1alpha1.PodCliqueScalingGroup, expectedReplicaIndices []int) error {
+func (r _resource) createOrUpdatePCSGs(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, pcsgsByReplicaIndex map[int][]grovecorev1beta1.PodCliqueScalingGroup, expectedReplicaIndices []int) error {
 	existingPCSGFQNs := sets.New[string]()
 	for _, pcsgs := range pcsgsByReplicaIndex {
 		for _, pcsg := range pcsgs {
@@ -174,11 +228,7 @@ func (r _resource) createOrUpdatePCSGs(ctx context.Context, logger logr.Logger, 
 	}
 
 	if runResult := utils.RunConcurrentlyAndWait(ctx, logger, tasks); runResult.HasErrors() {
-		return groveerr.WrapError(runResult.GetAggregatedError(),
-			errSyncPodCliqueScalingGroup,
-			component.OperationSync,
-			fmt.Sprintf("Error creating or updating PodCliqueScalingGroups for PodCliqueSet: %v, run summary: %s", client.ObjectKeyFromObject(pcs), runResult.GetSummary()),
-		)
+		return runResult.GetAggregatedError()
 	}
 	logger.V(1).Info("Successfully synced PodCliqueScalingGroups for PodCliqueSet")
 	return nil
@@ -188,11 +238,11 @@ func (r _resource) createOrUpdatePCSGs(ctx context.Context, logger logr.Logger, 
 func (r _resource) Delete(ctx context.Context, logger logr.Logger, pcsObjMeta metav1.ObjectMeta) error {
 	logger.Info("Triggering delete of PodCliqueScalingGroups")
 	if err := r.client.DeleteAllOf(ctx,
-		&grovecorev1alpha1.PodCliqueScalingGroup{},
+		&grovecorev1beta1.PodCliqueScalingGroup{},
 		client.InNamespace(pcsObjMeta.Namespace),
 		client.MatchingLabels(getPodCliqueScalingGroupSelectorLabels(pcsObjMeta))); err != nil {
 		return groveerr.WrapError(err,
-			errDeletePodCliqueScalingGroup,
+			errCodeDeletePodCliqueScalingGroups,
 			component.OperationDelete,
 			fmt.Sprintf("Error deleting PodCliqueScalingGroup for PodCliqueSet: %v", k8sutils.GetObjectKeyFromObjectMeta(pcsObjMeta)),
 		)
@@ -202,22 +252,29 @@ func (r _resource) Delete(ctx context.Context, logger logr.Logger, pcsObjMeta me
 }
 
 // doCreateOrUpdate creates or updates a single PCSG resource.
-func (r _resource) doCreateOrUpdate(ctx context.Context, logger logr.Logger, pcs *grovecorev1alpha1.PodCliqueSet, pcsReplica int, pcsgObjectKey client.ObjectKey, pcsgConfig grovecorev1alpha1.PodCliqueScalingGroupConfig, pcsgExists bool) error {
+func (r _resource) doCreateOrUpdate(
+	ctx context.Context,
+	logger logr.Logger,
+	pcs *grovecorev1beta1.PodCliqueSet,
+	pcsReplica int,
+	pcsgObjectKey client.ObjectKey,
+	pcsgConfig grovecorev1beta1.PodCliqueScalingGroupConfig,
+	pcsgExists bool,
+) error {
 	logger.V(1).Info("CreateOrUpdate PodCliqueScalingGroup", "objectKey", pcsgObjectKey)
 	pcsg := emptyPodCliqueScalingGroup(pcsgObjectKey)
 
-	if _, err := k8sutils.CreateOrPatchSpec(ctx, r.client, pcsg, func() error {
-		if err := r.buildResource(pcsg, pcs, pcsReplica, pcsgConfig, pcsgExists); err != nil {
-			return groveerr.WrapError(err,
-				errCodeCreatePodCliqueScalingGroup,
-				component.OperationSync,
-				fmt.Sprintf("Error creating or updating PodCliqueScalingGroup: %v for PodCliqueSet: %v", pcsgObjectKey, client.ObjectKeyFromObject(pcs)),
-			)
-		}
-		return nil
-	}); err != nil {
+	_, err := k8sutils.CreateOrPatchSpec(ctx, r.client, pcsg, func() error {
+		return r.buildResource(pcsg, pcs, pcsReplica, pcsgConfig, pcsgExists)
+	})
+	if err != nil {
 		r.eventRecorder.Eventf(pcs, corev1.EventTypeWarning, constants.ReasonPodCliqueScalingGroupCreateOrUpdateFailed, "Error creating or updating PodCliqueScalingGroup %v: %v", pcsgObjectKey, err)
-		return err
+		return groveerr.WrapError(
+			err,
+			errCodeCreateOrPatchPodCliqueScalingGroup,
+			component.OperationSync,
+			fmt.Sprintf("Error creating or updating PodCliqueScalingGroup: %v for PodCliqueSet: %v", pcsgObjectKey, client.ObjectKeyFromObject(pcs)),
+		)
 	}
 
 	r.eventRecorder.Eventf(pcs, corev1.EventTypeNormal, constants.ReasonPodCliqueScalingGroupCreateSuccessful, "Created PodCliqueScalingGroup %v", pcsgObjectKey)
@@ -226,13 +283,13 @@ func (r _resource) doCreateOrUpdate(ctx context.Context, logger logr.Logger, pcs
 }
 
 // doDelete deletes a single PCSG resource.
-func (r _resource) doDelete(ctx context.Context, logger logr.Logger, pcs *grovecorev1alpha1.PodCliqueSet, pcsgObjectKey client.ObjectKey) error {
+func (r _resource) doDelete(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, pcsgObjectKey client.ObjectKey) error {
 	logger.Info("Delete PodCliqueScalingGroup", "objectKey", pcsgObjectKey)
 	pcsg := emptyPodCliqueScalingGroup(pcsgObjectKey)
 	if err := r.client.Delete(ctx, pcsg); err != nil {
 		r.eventRecorder.Eventf(pcs, corev1.EventTypeWarning, constants.ReasonPodCliqueScalingGroupDeleteFailed, "Error deleting PodCliqueScalingGroup %v: %v", pcsgObjectKey, err)
 		return groveerr.WrapError(err,
-			errDeletePodCliqueScalingGroup,
+			errCodeDeletePodCliqueScalingGroups,
 			component.OperationSync,
 			fmt.Sprintf("Error in delete of PodCliqueScalingGroup: %v", pcsg),
 		)
@@ -243,10 +300,10 @@ func (r _resource) doDelete(ctx context.Context, logger logr.Logger, pcs *grovec
 }
 
 // buildResource configures a PCSG with the desired state from the template.
-func (r _resource) buildResource(pcsg *grovecorev1alpha1.PodCliqueScalingGroup, pcs *grovecorev1alpha1.PodCliqueSet, pcsReplica int, pcsgConfig grovecorev1alpha1.PodCliqueScalingGroupConfig, pcsgExists bool) error {
+func (r _resource) buildResource(pcsg *grovecorev1beta1.PodCliqueScalingGroup, pcs *grovecorev1beta1.PodCliqueSet, pcsReplica int, pcsgConfig grovecorev1beta1.PodCliqueScalingGroupConfig, pcsgExists bool) error {
 	if err := controllerutil.SetControllerReference(pcs, pcsg, r.scheme); err != nil {
 		return groveerr.WrapError(err,
-			errSyncPodCliqueScalingGroup,
+			errCodeSetControllerReference,
 			component.OperationSync,
 			fmt.Sprintf("Error setting controller reference for PodCliqueScalingGroup: %v", client.ObjectKeyFromObject(pcsg)),
 		)
@@ -258,9 +315,20 @@ func (r _resource) buildResource(pcsg *grovecorev1alpha1.PodCliqueScalingGroup, 
 	if !pcsgExists {
 		pcsg.Spec.Replicas = *pcsgConfig.Replicas
 	}
-	pcsg.Spec.MinAvailable = pcsgConfig.MinAvailable
-	pcsg.Spec.CliqueNames = pcsgConfig.CliqueNames
+	preserveRevision := pcsgExists && componentutils.ShouldPreservePCSReplicaRevision(pcs, pcsReplica)
+	resourceGenerationHash := pcsg.Labels[apicommon.LabelPodCliqueSetGenerationHash]
+	if preserveRevision {
+		// Migrate an existing resource using only its previously reconciled generation.
+		if resourceGenerationHash == "" && pcsg.Status.CurrentPodCliqueSetGenerationHash != nil {
+			resourceGenerationHash = *pcsg.Status.CurrentPodCliqueSetGenerationHash
+		}
+	} else {
+		resourceGenerationHash = *pcs.Status.CurrentGenerationHash
+		pcsg.Spec.MinAvailable = pcsgConfig.MinAvailable
+		pcsg.Spec.CliqueNames = pcsgConfig.CliqueNames
+	}
 	pcsg.Labels = getLabels(pcs, pcsReplica, client.ObjectKeyFromObject(pcsg))
+	componentutils.SetMaterializedPCSGenerationHash(&pcsg.ObjectMeta, resourceGenerationHash)
 	pcsg.Annotations = getAnnotations(pcsgConfig)
 	pcsg.Annotations = propagateMNNVLAnnotations(pcsg.Annotations, pcs.Annotations)
 	// A PCS pod-template change does not necessarily change the PCSG spec, so it would not trigger
@@ -304,19 +372,17 @@ func propagateAnnotation(target map[string]string, source map[string]string, key
 }
 
 // getAnnotations constructs annotations for a PodCliqueScalingGroup resource.
-func getAnnotations(pcsgConfig grovecorev1alpha1.PodCliqueScalingGroupConfig) map[string]string {
+func getAnnotations(pcsgConfig grovecorev1beta1.PodCliqueScalingGroupConfig) map[string]string {
 	if len(pcsgConfig.Annotations) == 0 {
 		return nil
 	}
 	annotations := make(map[string]string, len(pcsgConfig.Annotations))
-	for k, v := range pcsgConfig.Annotations {
-		annotations[k] = v
-	}
+	maps.Copy(annotations, pcsgConfig.Annotations)
 	return annotations
 }
 
 // getLabels constructs labels for a PodCliqueScalingGroup resource.
-func getLabels(pcs *grovecorev1alpha1.PodCliqueSet, pcsReplica int, pclqScalingGroupObjKey client.ObjectKey) map[string]string {
+func getLabels(pcs *grovecorev1beta1.PodCliqueSet, pcsReplica int, pclqScalingGroupObjKey client.ObjectKey) map[string]string {
 	componentLabels := map[string]string{
 		apicommon.LabelAppNameKey:               pclqScalingGroupObjKey.Name,
 		apicommon.LabelComponentKey:             apicommon.LabelComponentNamePodCliqueScalingGroup,
@@ -339,8 +405,8 @@ func getPodCliqueScalingGroupSelectorLabels(pcsObjMeta metav1.ObjectMeta) map[st
 }
 
 // emptyPodCliqueScalingGroup creates an empty PCSG with only metadata set.
-func emptyPodCliqueScalingGroup(objKey client.ObjectKey) *grovecorev1alpha1.PodCliqueScalingGroup {
-	return &grovecorev1alpha1.PodCliqueScalingGroup{
+func emptyPodCliqueScalingGroup(objKey client.ObjectKey) *grovecorev1beta1.PodCliqueScalingGroup {
+	return &grovecorev1beta1.PodCliqueScalingGroup{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      objKey.Name,
 			Namespace: objKey.Namespace,

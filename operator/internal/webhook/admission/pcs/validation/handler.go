@@ -18,8 +18,8 @@ import (
 	"context"
 	"fmt"
 
-	configv1alpha1 "github.com/ai-dynamo/grove/operator/api/config/v1alpha1"
-	"github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	configv1beta1 "github.com/ai-dynamo/grove/operator/api/config/v1beta1"
+	"github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/internal/errors"
 	"github.com/ai-dynamo/grove/operator/internal/scheduler"
 
@@ -34,25 +34,25 @@ import (
 
 const (
 	// ErrValidateCreatePodCliqueSet is the error code returned where the request to create a PodCliqueSet is invalid.
-	ErrValidateCreatePodCliqueSet v1alpha1.ErrorCode = "ERR_VALIDATE_CREATE_PODCLIQUESET"
+	ErrValidateCreatePodCliqueSet v1beta1.ErrorCode = "ERR_VALIDATE_CREATE_PODCLIQUESET"
 	// ErrValidateUpdatePodCliqueSet is the error code returned where the request to update a PodCliqueSet is invalid.
-	ErrValidateUpdatePodCliqueSet v1alpha1.ErrorCode = "ERR_VALIDATE_UPDATE_PODCLIQUESET"
+	ErrValidateUpdatePodCliqueSet v1beta1.ErrorCode = "ERR_VALIDATE_UPDATE_PODCLIQUESET"
 )
 
 // Handler is a handler for validating PodCliqueSet resources.
 type Handler struct {
 	logger          logr.Logger
 	client          client.Client
-	tasConfig       configv1alpha1.TopologyAwareSchedulingConfiguration
-	networkConfig   configv1alpha1.NetworkAcceleration
-	schedulerConfig configv1alpha1.SchedulerConfiguration
+	tasConfig       configv1beta1.TopologyAwareSchedulingConfiguration
+	networkConfig   configv1beta1.NetworkAcceleration
+	schedulerConfig configv1beta1.SchedulerConfiguration
 	schedRegistry   scheduler.Registry
 }
 
 // NewHandler creates a new handler for PodCliqueSet Webhook.
 // It reads TopologyAwareScheduling, Network, and Scheduler from the operator configuration.
 // operatorCfg must not be nil.
-func NewHandler(mgr manager.Manager, operatorCfg *configv1alpha1.OperatorConfiguration, schedRegistry scheduler.Registry) *Handler {
+func NewHandler(mgr manager.Manager, operatorCfg *configv1beta1.OperatorConfiguration, schedRegistry scheduler.Registry) *Handler {
 	return &Handler{
 		logger:          mgr.GetLogger().WithName("webhook").WithName(Name),
 		client:          mgr.GetClient(),
@@ -83,7 +83,9 @@ func (h *Handler) ValidateCreate(ctx context.Context, obj runtime.Object) (admis
 	allErrs = append(allErrs, validateMNNVLOnCreate(pcs, h.networkConfig.AutoMNNVLEnabled)...)
 
 	// Scheduler-backend-specific validation
-	if err := h.validatePodCliqueSetWithBackend(ctx, pcs); err != nil {
+	backendWarnings, err := h.validatePodCliqueSetWithBackend(ctx, pcs)
+	warnings = append(warnings, backendWarnings...)
+	if err != nil {
 		allErrs = append(allErrs, field.Invalid(field.NewPath("spec"), pcs.Spec, err.Error()))
 	}
 
@@ -109,15 +111,15 @@ func (h *Handler) ValidateUpdate(ctx context.Context, oldObj, newObj runtime.Obj
 	errs = append(errs, validateMNNVLOnUpdate(oldPCS, newPCS)...)
 
 	// Scheduler-backend-specific validation
-	if err := h.validatePodCliqueSetWithBackend(ctx, newPCS, scheduler.WithOldPodCliqueSet(oldPCS)); err != nil {
+	backendWarnings, err := h.validatePodCliqueSetWithBackend(ctx, newPCS, scheduler.WithOldPodCliqueSet(oldPCS))
+	warnings = append(warnings, backendWarnings...)
+	if err != nil {
 		errs = append(errs, field.Invalid(field.NewPath("spec"), newPCS.Spec, err.Error()))
 	}
 
 	if len(errs) > 0 {
 		return warnings, errs.ToAggregate()
 	}
-	updateWarnings := newTopologyConstraintsValidator(newPCS, h.tasConfig.Enabled, nil).updateWarnings()
-	warnings = append(warnings, updateWarnings...)
 	return warnings, v.validateUpdate(oldPCS)
 }
 
@@ -126,9 +128,10 @@ func (h *Handler) ValidateDelete(_ context.Context, _ runtime.Object) (admission
 	return nil, nil
 }
 
-// validatePodCliqueSetWithBackend resolves the scheduler backend for the PCS and runs backend-specific validation.
+// validatePodCliqueSetWithBackend resolves the scheduler backend for the PCS and runs backend-specific validation,
+// returning the backend's admission warnings if it implements scheduler.PodCliqueSetWarner.
 // All cliques share the same (resolved) schedulerName after validateSchedulerNames, so we use the first clique.
-func (h *Handler) validatePodCliqueSetWithBackend(ctx context.Context, pcs *v1alpha1.PodCliqueSet, opts ...scheduler.ValidateOption) error {
+func (h *Handler) validatePodCliqueSetWithBackend(ctx context.Context, pcs *v1beta1.PodCliqueSet, opts ...scheduler.ValidateOption) (admission.Warnings, error) {
 	schedulerName := ""
 	if len(pcs.Spec.Template.Cliques) > 0 && pcs.Spec.Template.Cliques[0] != nil {
 		schedulerName = pcs.Spec.Template.Cliques[0].Spec.PodSpec.SchedulerName
@@ -137,16 +140,20 @@ func (h *Handler) validatePodCliqueSetWithBackend(ctx context.Context, pcs *v1al
 	backend := h.schedRegistry.GetOrDefault(schedulerName)
 	if backend == nil {
 		if schedulerName == "" {
-			return fmt.Errorf("default scheduler backend is not configured")
+			return nil, fmt.Errorf("default scheduler backend is not configured")
 		}
-		return fmt.Errorf("schedulerName %q is not enabled in OperatorConfiguration", schedulerName)
+		return nil, fmt.Errorf("schedulerName %q is not enabled in OperatorConfiguration", schedulerName)
 	}
-	return backend.ValidatePodCliqueSet(ctx, pcs, opts...)
+	var warnings admission.Warnings
+	if warner, ok := backend.(scheduler.PodCliqueSetWarner); ok {
+		warnings = warner.WarnPodCliqueSet(ctx, pcs, opts...)
+	}
+	return warnings, backend.ValidatePodCliqueSet(ctx, pcs, opts...)
 }
 
 // castToPodCliqueSet attempts to cast a runtime.Object to a PodCliqueSet.
-func castToPodCliqueSet(obj runtime.Object) (*v1alpha1.PodCliqueSet, error) {
-	pcs, ok := obj.(*v1alpha1.PodCliqueSet)
+func castToPodCliqueSet(obj runtime.Object) (*v1beta1.PodCliqueSet, error) {
+	pcs, ok := obj.(*v1beta1.PodCliqueSet)
 	if !ok {
 		return nil, fmt.Errorf("expected an PodCliqueSet object but got %T", obj)
 	}

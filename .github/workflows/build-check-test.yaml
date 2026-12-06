@@ -57,7 +57,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v4
         with:
-          go-version: "1.26.8"
+          go-version: "1.26.11"
           cache: true
           cache-dependency-path: |
             operator/go.sum
@@ -75,7 +75,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v4
         with:
-          go-version: "1.26.8"
+          go-version: "1.26.11"
           cache: true
           cache-dependency-path: operator/go.sum
       - name: build-operator
@@ -89,7 +89,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v4
         with:
-          go-version: "1.26.8"
+          go-version: "1.26.11"
           cache: true
           cache-dependency-path: operator/go.sum
       - name: check
@@ -123,6 +123,8 @@ jobs:
             test_pattern: "^Test_PCSS"
           - test_name: rolling_updates
             test_pattern: "^Test_RU"
+          - test_name: replica_recreation
+            test_pattern: "^Test_RR"
           - test_name: ondelete_updates
             test_pattern: "^Test_OD"
           - test_name: coherent_updates
@@ -141,6 +143,8 @@ jobs:
             make_target: "run-e2e-mnnvl-full"
           - test_name: crd_installer
             test_pattern: "^Test_CRD_Installer"
+          - test_name: api_conversion
+            test_pattern: "^Test_CONV"
           - test_name: resource_sharing
             test_pattern: "^Test_RS"
           - test_name: podgangmap_reconstruct
@@ -148,6 +152,9 @@ jobs:
           - test_name: version_upgrade
             test_pattern: "^Test_VUPG"
             make_target: "run-upgrade-e2e"
+          - test_name: version_downgrade
+            test_pattern: "^Test_VDGR"
+            make_target: "run-downgrade-e2e"
           - test_name: kueue
             test_pattern: "^Test_Kueue[0-9]"
             make_target: "run-e2e-kueue-full"
@@ -175,7 +182,7 @@ jobs:
 
       - name: Run e2e tests - ${{ matrix.test_name }}
         env:
-          GITHUB_TOKEN: ${{ matrix.test_name == 'version_upgrade' && secrets.GITHUB_TOKEN || '' }}
+          GITHUB_TOKEN: ${{ (matrix.test_name == 'version_upgrade' || matrix.test_name == 'version_downgrade') && secrets.GITHUB_TOKEN || '' }}
         run: |
           make ${{ matrix.make_target || 'run-e2e-full' }} TEST_PATTERN='${{ matrix.test_pattern }}' E2E_CREATE_FLAGS='--dind-memory-mode'
         working-directory: operator
@@ -217,6 +224,7 @@ jobs:
           - test_name: gang_termination
           - test_name: pcs_scaling
           - test_name: rolling_updates
+          - test_name: replica_recreation
           - test_name: coherent_updates
           - test_name: ondelete_updates
           - test_name: startup_ordering
@@ -225,9 +233,11 @@ jobs:
           - test_name: cascade_delete
           - test_name: auto_mnnvl
           - test_name: crd_installer
+          - test_name: api_conversion
           - test_name: resource_sharing
           - test_name: podgangmap_reconstruct
           - test_name: version_upgrade
+          - test_name: version_downgrade
           - test_name: kueue
           - test_name: kueue_update
     name: E2E - ${{ matrix.test_name }}

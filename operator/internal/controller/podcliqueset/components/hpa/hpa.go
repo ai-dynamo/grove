@@ -22,11 +22,12 @@ import (
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	"github.com/ai-dynamo/grove/operator/api/common/constants"
-	grovecorev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/internal/controller/common/component"
-	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/components/sync"
+	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/sync"
 	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
 	"github.com/ai-dynamo/grove/operator/internal/utils"
+	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
 	k8sutils "github.com/ai-dynamo/grove/operator/internal/utils/kubernetes"
 
 	"github.com/go-logr/logr"
@@ -35,15 +36,21 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
 const (
-	errListHPA   grovecorev1alpha1.ErrorCode = "ERR_LIST_HPA"
-	errSyncHPA   grovecorev1alpha1.ErrorCode = "ERR_SYNC_HPA"
-	errDeleteHPA grovecorev1alpha1.ErrorCode = "ERR_DELETE_HPA"
+	errCodeListHPAs               grovecorev1beta1.ErrorCode = "ERR_LIST_HPAS"
+	errCodeDeleteHPAs             grovecorev1beta1.ErrorCode = "ERR_DELETE_HPAS"
+	errCodeCreateOrPatchHPA       grovecorev1beta1.ErrorCode = "ERR_CREATE_OR_PATCH_HPA"
+	errCodeSetControllerReference grovecorev1beta1.ErrorCode = "ERR_SET_CONTROLLER_REFERENCE"
+	errCodeGetPCSReplicaIndex     grovecorev1beta1.ErrorCode = "ERR_GET_PCS_REPLICA_INDEX"
+)
+
+var (
+	_ component.Operator[grovecorev1beta1.PodCliqueSet, pcssync.State, pcssync.Result] = (*_resource)(nil)
+	_ component.PCSReplicaResourceObserver                                             = (*_resource)(nil)
 )
 
 type _resource struct {
@@ -52,7 +59,7 @@ type _resource struct {
 }
 
 // New creates an instance of HPA components operator.
-func New(client client.Client, scheme *runtime.Scheme) component.Operator[grovecorev1alpha1.PodCliqueSet, pcssync.State, pcssync.Result] {
+func New(client client.Client, scheme *runtime.Scheme) component.Operator[grovecorev1beta1.PodCliqueSet, pcssync.State, pcssync.Result] {
 	return &_resource{
 		client: client,
 		scheme: scheme,
@@ -69,8 +76,44 @@ func (r _resource) GetExistingResourceNames(ctx context.Context, logger logr.Log
 	return lo.Map(existingHPAs, func(hpa autoscalingv2.HorizontalPodAutoscaler, _ int) string { return hpa.Name }), nil
 }
 
+// ReplicaIndicesWithRemainingResources returns the requested PCS replica indices
+// that still have HPAs controlled by the PCS. Terminating HPAs count as remaining.
+// An HPA without a valid PCS replica-index label prevents cleanup confirmation.
+func (r _resource) ReplicaIndicesWithRemainingResources(
+	ctx context.Context,
+	pcs *grovecorev1beta1.PodCliqueSet,
+	pcsReplicaIndices []int,
+) ([]int, error) {
+	if len(pcsReplicaIndices) == 0 {
+		return nil, nil
+	}
+	existingHPAs, err := r.listExistingHPAs(ctx, pcs.ObjectMeta)
+	if err != nil {
+		return nil, err
+	}
+	return componentutils.CollectPCSReplicaIndicesWithRemainingResources(pcsReplicaIndices, existingHPAs, getPCSReplicaIndexForHPA)
+}
+
+// getPCSReplicaIndexForHPA resolves the PCS replica index from an HPA's label.
+// Discovery already filters namespace, labels, and PCS controller UID, so
+// successful resolution always returns inScope=true. That flag does not indicate
+// whether the index was requested; the collector performs that filtering.
+// Invalid labels retain the observation error classification.
+func getPCSReplicaIndexForHPA(hpa *autoscalingv2.HorizontalPodAutoscaler) (pcsReplicaIndex int, inScope bool, err error) {
+	pcsReplicaIndex, err = k8sutils.GetPodCliqueSetReplicaIndex(hpa.ObjectMeta)
+	if err != nil {
+		return 0, false, groveerr.WrapError(
+			err,
+			errCodeGetPCSReplicaIndex,
+			component.OperationObservePCSReplicaResources,
+			fmt.Sprintf("failed to get PCS replica index from HorizontalPodAutoscaler %v", client.ObjectKeyFromObject(hpa)),
+		)
+	}
+	return pcsReplicaIndex, true, nil
+}
+
 // Sync synchronizes all resources that the HPA Operator manages.
-func (r _resource) Sync(ctx context.Context, logger logr.Logger, pcs *grovecorev1alpha1.PodCliqueSet, state *pcssync.State) (pcssync.Result, error) {
+func (r _resource) Sync(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, state *pcssync.State) (pcssync.Result, error) {
 	existingHPAs, err := r.listExistingHPAs(ctx, pcs.ObjectMeta)
 	if err != nil {
 		return pcssync.Result{}, err
@@ -78,25 +121,15 @@ func (r _resource) Sync(ctx context.Context, logger logr.Logger, pcs *grovecorev
 	existingHPANames := lo.Map(existingHPAs, func(hpa autoscalingv2.HorizontalPodAutoscaler, _ int) string { return hpa.Name })
 
 	expectedHPAInfos := r.computeExpectedHPAs(pcs, state.ExpectedReplicaIndices)
-	replicaIndicesAwaitingResourceCleanup, err := r.getScaleInPCSReplicaIndicesAwaitingHPACleanup(ctx, existingHPAs, state.ScaleInReplicaIndices)
-	if err != nil {
-		return pcssync.Result{}, err
-	}
 	tasks := make([]utils.Task, 0, len(existingHPANames)+len(expectedHPAInfos))
 	tasks = append(tasks, r.deleteExcessHPATasks(logger, pcs, existingHPANames, expectedHPAInfos)...)
 	tasks = append(tasks, r.createOrUpdateHPATasks(logger, pcs, expectedHPAInfos)...)
 
 	if runResult := utils.RunConcurrentlyWithSlowStart(ctx, logger, 1, tasks); runResult.HasErrors() {
-		return pcssync.Result{}, groveerr.WrapError(runResult.GetAggregatedError(),
-			errSyncHPA,
-			component.OperationSync,
-			fmt.Sprintf("Error CreateOrUpdate HorizontalPodAutoscalers for PodCliqueSet: %v, run summary: %s", client.ObjectKeyFromObject(pcs), runResult.GetSummary()),
-		)
+		return pcssync.Result{}, runResult.GetAggregatedError()
 	}
 	logger.V(1).Info("Successfully synced HorizontalPodAutoscalers for PodCliqueSet")
-	return pcssync.Result{
-		ScaleInReplicaIndicesAwaitingResourceCleanup: replicaIndicesAwaitingResourceCleanup,
-	}, nil
+	return pcssync.Result{}, nil
 }
 
 // listExistingHPAs lists HPAs controlled by the PodCliqueSet.
@@ -108,7 +141,7 @@ func (r _resource) listExistingHPAs(ctx context.Context, pcsObjectMeta metav1.Ob
 		client.MatchingLabels(getPodCliqueHPASelectorLabels(pcsObjectMeta)),
 	); err != nil {
 		return nil, groveerr.WrapError(err,
-			errListHPA,
+			errCodeListHPAs,
 			component.OperationGetExistingResourceNames,
 			fmt.Sprintf("Error listing HorizontalPodAutoscaler for PodCliques belonging to PodCliqueSet: %s", k8sutils.GetObjectKeyFromObjectMeta(pcsObjectMeta)),
 		)
@@ -116,61 +149,6 @@ func (r _resource) listExistingHPAs(ctx context.Context, pcsObjectMeta metav1.Ob
 	return lo.Filter(hpaList.Items, func(hpa autoscalingv2.HorizontalPodAutoscaler, _ int) bool {
 		return metav1.IsControlledBy(&hpa, &pcsObjectMeta)
 	}), nil
-}
-
-// getScaleInPCSReplicaIndicesAwaitingHPACleanup returns scale-in PCS replica indices for which at least one HPA still exists.
-func (r _resource) getScaleInPCSReplicaIndicesAwaitingHPACleanup(ctx context.Context, existingHPAs []autoscalingv2.HorizontalPodAutoscaler, scaleInReplicaIndices []int) ([]int, error) {
-	scaleInPCSReplicaIndices := sets.New(scaleInReplicaIndices...)
-	pcsReplicaIndicesAwaitingResourceCleanup := sets.New[int]()
-	for i := range existingHPAs {
-		pcsReplicaIndex, found, err := r.pcsReplicaIndexForHPA(ctx, &existingHPAs[i])
-		if err != nil {
-			return nil, err
-		}
-		if found && scaleInPCSReplicaIndices.Has(pcsReplicaIndex) {
-			pcsReplicaIndicesAwaitingResourceCleanup.Insert(pcsReplicaIndex)
-		}
-	}
-	return sets.List(pcsReplicaIndicesAwaitingResourceCleanup), nil
-}
-
-// pcsReplicaIndexForHPA returns the PCS replica index associated with an HPA.
-func (r _resource) pcsReplicaIndexForHPA(ctx context.Context, hpa *autoscalingv2.HorizontalPodAutoscaler) (int, bool, error) {
-	if _, exists := hpa.Labels[apicommon.LabelPodCliqueSetReplicaIndex]; exists {
-		pcsReplicaIndex, err := k8sutils.GetPodCliqueSetReplicaIndex(hpa.ObjectMeta)
-		return pcsReplicaIndex, true, err
-	}
-	return r.pcsReplicaIndexFromScaleTarget(ctx, hpa)
-}
-
-// pcsReplicaIndexFromScaleTarget returns the PCS replica index from an HPA's scale target.
-// This compatibility function can be removed once all existing HPAs carry LabelPodCliqueSetReplicaIndex.
-func (r _resource) pcsReplicaIndexFromScaleTarget(ctx context.Context, hpa *autoscalingv2.HorizontalPodAutoscaler) (int, bool, error) {
-	targetObjectKey := client.ObjectKey{Namespace: hpa.Namespace, Name: hpa.Spec.ScaleTargetRef.Name}
-	switch hpa.Spec.ScaleTargetRef.Kind {
-	case constants.KindPodClique:
-		pclq := &grovecorev1alpha1.PodClique{}
-		if err := r.client.Get(ctx, targetObjectKey, pclq); err != nil {
-			if errors.IsNotFound(err) {
-				return 0, false, nil
-			}
-			return 0, false, err
-		}
-		pcsReplicaIndex, err := k8sutils.GetPodCliqueSetReplicaIndex(pclq.ObjectMeta)
-		return pcsReplicaIndex, true, err
-	case constants.KindPodCliqueScalingGroup:
-		pcsg := &grovecorev1alpha1.PodCliqueScalingGroup{}
-		if err := r.client.Get(ctx, targetObjectKey, pcsg); err != nil {
-			if errors.IsNotFound(err) {
-				return 0, false, nil
-			}
-			return 0, false, err
-		}
-		pcsReplicaIndex, err := k8sutils.GetPodCliqueSetReplicaIndex(pcsg.ObjectMeta)
-		return pcsReplicaIndex, true, err
-	default:
-		return 0, false, fmt.Errorf("unsupported scale target kind %q on HorizontalPodAutoscaler %v", hpa.Spec.ScaleTargetRef.Kind, client.ObjectKeyFromObject(hpa))
-	}
 }
 
 // Delete deletes all resources that the HPA Operator manages.
@@ -182,7 +160,7 @@ func (r _resource) Delete(ctx context.Context, logger logr.Logger, pcsObjMeta me
 		client.MatchingLabels(getPodCliqueHPASelectorLabels(pcsObjMeta)),
 	); err != nil {
 		return groveerr.WrapError(err,
-			errDeleteHPA,
+			errCodeDeleteHPAs,
 			component.OperationDelete,
 			fmt.Sprintf("Error deleting HPA for PodCliqueSet %v", k8sutils.GetObjectKeyFromObjectMeta(pcsObjMeta)),
 		)
@@ -197,11 +175,11 @@ type hpaInfo struct {
 	objectKey               client.ObjectKey
 	targetScaleResourceKind string
 	targetScaleResourceName string
-	scaleConfig             grovecorev1alpha1.AutoScalingConfig
+	scaleConfig             grovecorev1beta1.AutoScalingConfig
 }
 
 // computeExpectedHPAs calculates the HPAs that should exist for the given PCS replica indices.
-func (r _resource) computeExpectedHPAs(pcs *grovecorev1alpha1.PodCliqueSet, replicaIndices []int) []hpaInfo {
+func (r _resource) computeExpectedHPAs(pcs *grovecorev1beta1.PodCliqueSet, replicaIndices []int) []hpaInfo {
 	expectedHPAInfos := make([]hpaInfo, 0, (len(pcs.Spec.Template.Cliques)+len(pcs.Spec.Template.PodCliqueScalingGroupConfigs))*len(replicaIndices))
 	for _, replicaIndex := range replicaIndices {
 		expectedHPAInfos = append(expectedHPAInfos, computeExpectedHPAsForReplica(pcs, replicaIndex)...)
@@ -210,7 +188,7 @@ func (r _resource) computeExpectedHPAs(pcs *grovecorev1alpha1.PodCliqueSet, repl
 }
 
 // computeExpectedHPAsForReplica calculates the HPAs that should exist for one PCS replica index.
-func computeExpectedHPAsForReplica(pcs *grovecorev1alpha1.PodCliqueSet, replicaIndex int) []hpaInfo {
+func computeExpectedHPAsForReplica(pcs *grovecorev1beta1.PodCliqueSet, replicaIndex int) []hpaInfo {
 	var expectedHPAInfos []hpaInfo
 	for _, pclqTemplateSpec := range pcs.Spec.Template.Cliques {
 		if pclqTemplateSpec.Spec.ScaleConfig == nil {
@@ -242,7 +220,7 @@ func computeExpectedHPAsForReplica(pcs *grovecorev1alpha1.PodCliqueSet, replicaI
 }
 
 // createOrUpdateHPATasks generates tasks to create or update HPAs.
-func (r _resource) createOrUpdateHPATasks(logger logr.Logger, pcs *grovecorev1alpha1.PodCliqueSet, expectedHPAInfos []hpaInfo) []utils.Task {
+func (r _resource) createOrUpdateHPATasks(logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, expectedHPAInfos []hpaInfo) []utils.Task {
 	createOrUpdateTasks := make([]utils.Task, 0, len(expectedHPAInfos))
 	for _, expectedHPAInfo := range expectedHPAInfos {
 		task := utils.Task{
@@ -258,7 +236,7 @@ func (r _resource) createOrUpdateHPATasks(logger logr.Logger, pcs *grovecorev1al
 }
 
 // deleteExcessHPATasks generates tasks to delete HPAs that are no longer needed.
-func (r _resource) deleteExcessHPATasks(logger logr.Logger, pcs *grovecorev1alpha1.PodCliqueSet, existingHPANames []string, expectedHPAInfos []hpaInfo) []utils.Task {
+func (r _resource) deleteExcessHPATasks(logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, existingHPANames []string, expectedHPAInfos []hpaInfo) []utils.Task {
 	deleteTasks := make([]utils.Task, 0)
 	expectedHPANames := lo.Map(expectedHPAInfos, func(h hpaInfo, _ int) string {
 		return h.objectKey.Name
@@ -284,7 +262,7 @@ func (r _resource) deleteExcessHPATasks(logger logr.Logger, pcs *grovecorev1alph
 }
 
 // doCreateOrUpdateHPA creates or updates a single HPA resource.
-func (r _resource) doCreateOrUpdateHPA(ctx context.Context, logger logr.Logger, pcs *grovecorev1alpha1.PodCliqueSet, expectedHPAInfo hpaInfo) error {
+func (r _resource) doCreateOrUpdateHPA(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, expectedHPAInfo hpaInfo) error {
 	logger.V(1).Info("Running CreateOrUpdate HPA", "targetScaleResourceKind", expectedHPAInfo.targetScaleResourceKind, "targetScaleResourceName", expectedHPAInfo.targetScaleResourceName, "hpaObjectKey", expectedHPAInfo.objectKey)
 	hpa := emptyHPA(expectedHPAInfo.objectKey)
 	opResult, err := k8sutils.CreateOrPatchSpec(ctx, r.client, hpa, func() error {
@@ -292,7 +270,7 @@ func (r _resource) doCreateOrUpdateHPA(ctx context.Context, logger logr.Logger, 
 	})
 	if err != nil {
 		return groveerr.WrapError(err,
-			errSyncHPA,
+			errCodeCreateOrPatchHPA,
 			component.OperationSync,
 			fmt.Sprintf("Error creating or updating HPA: %v for [Kind: %s, Name: %s]", expectedHPAInfo.objectKey, expectedHPAInfo.targetScaleResourceKind, expectedHPAInfo.targetScaleResourceName),
 		)
@@ -310,7 +288,7 @@ func (r _resource) doDeleteHPA(ctx context.Context, logger logr.Logger, pcsObjec
 			return nil
 		}
 		return groveerr.WrapError(err,
-			errDeleteHPA,
+			errCodeDeleteHPAs,
 			component.OperationSync,
 			fmt.Sprintf("Error deleting excess HPA for PodCliqueSet %v", k8sutils.GetObjectKeyFromObjectMeta(pcsObjectMeta)),
 		)
@@ -320,22 +298,22 @@ func (r _resource) doDeleteHPA(ctx context.Context, logger logr.Logger, pcsObjec
 }
 
 // buildResource configures an HPA with the desired state.
-func (r _resource) buildResource(pcs *grovecorev1alpha1.PodCliqueSet, hpa *autoscalingv2.HorizontalPodAutoscaler, expectedHPAInfo hpaInfo) error {
+func (r _resource) buildResource(pcs *grovecorev1beta1.PodCliqueSet, hpa *autoscalingv2.HorizontalPodAutoscaler, expectedHPAInfo hpaInfo) error {
 	// MinReplicas is always set by defaulting webhook
 	hpa.Spec.MinReplicas = expectedHPAInfo.scaleConfig.MinReplicas
 	hpa.Spec.MaxReplicas = expectedHPAInfo.scaleConfig.MaxReplicas
 	hpa.Spec.ScaleTargetRef = autoscalingv2.CrossVersionObjectReference{
 		Kind:       expectedHPAInfo.targetScaleResourceKind,
 		Name:       expectedHPAInfo.targetScaleResourceName,
-		APIVersion: grovecorev1alpha1.SchemeGroupVersion.String(),
+		APIVersion: grovecorev1beta1.SchemeGroupVersion.String(),
 	}
 	hpa.Spec.Metrics = expectedHPAInfo.scaleConfig.Metrics
 	hpa.Labels = getLabels(pcs.Name, hpa.Name, expectedHPAInfo.replicaIndex)
 	if err := controllerutil.SetControllerReference(pcs, hpa, r.scheme); err != nil {
 		return groveerr.WrapError(err,
-			errSyncHPA,
+			errCodeSetControllerReference,
 			component.OperationSync,
-			fmt.Sprintf("Error setting owner reference of HPA %s to PodGang %s", hpa.Name, pcs.Name),
+			fmt.Sprintf("Error setting controller reference of HPA %s to PodCliqueSet %s", hpa.Name, pcs.Name),
 		)
 	}
 	return nil

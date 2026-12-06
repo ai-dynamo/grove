@@ -24,8 +24,10 @@ import (
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	apiconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
-	grovecorev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/internal/constants"
+	"github.com/ai-dynamo/grove/operator/internal/controller/common/component"
+	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
 	"github.com/ai-dynamo/grove/operator/internal/utils"
 	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
 	k8sutils "github.com/ai-dynamo/grove/operator/internal/utils/kubernetes"
@@ -36,6 +38,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -43,9 +46,6 @@ import (
 
 // deletionWork captures the PodCliqueSet replica deletion work.
 type deletionWork struct {
-	// deletionTasks are a slice of PodCliqueSet replica deletion tasks. These are the replicas where there is at least
-	// one child resource whose MinAvailableBreached condition is set to true and TerminationDelay has expired.
-	deletionTasks []utils.Task
 	// pcsIndicesToTerminate are the PodCliqueSet replica indices for which one or more constituent standalone PCLQ or PCSG
 	// have MinAvailableBreached condition set to true for a duration greater than TerminationDelay.
 	pcsIndicesToTerminate []int
@@ -61,29 +61,32 @@ func (d deletionWork) shouldRequeue() bool {
 	return len(d.minAvailableBreachedConstituents) > 0
 }
 
-// hasPendingPCSReplicaDeletion returns true if there are replica deletion tasks ready to execute.
-func (d deletionWork) hasPendingPCSReplicaDeletion() bool {
-	return len(d.deletionTasks) > 0
+// computePCSReplicaGangTerminationCandidates excludes unfinished update selections and replacement-owned indices.
+// These exclusions apply only to gang termination, not to scaling or replacement cleanup.
+func computePCSReplicaGangTerminationCandidates(pcs *grovecorev1beta1.PodCliqueSet, pcsReplicaIndicesAfterScaling sets.Set[int]) []int {
+	pcsReplicaIndicesExcludedFromGangTermination := groupPCSReplicaReplacements(pcs.Status.UpdateProgress).reservedReplicaIndices()
+	for _, replicaIndex := range componentutils.PCSReplicaIndicesSelectedForUpdate(pcs) {
+		pcsReplicaIndicesExcludedFromGangTermination.Insert(int(replicaIndex))
+	}
+	return sortedReplicaIndices(pcsReplicaIndicesAfterScaling.Difference(pcsReplicaIndicesExcludedFromGangTermination))
 }
 
 // getPCSReplicaDeletionWork identifies PCS replicas that need termination due to MinAvailable breaches.
-func (r *_resource) getPCSReplicaDeletionWork(ctx context.Context, logger logr.Logger, pcs *grovecorev1alpha1.PodCliqueSet, expectedPCSReplicaIndices []int) (*deletionWork, error) {
+func (r *_resource) getPCSReplicaDeletionWork(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, candidatePCSReplicaIndices []int, reconcileTime time.Time) (*deletionWork, error) {
 	var (
-		now              = time.Now()
 		pcsObjectKey     = client.ObjectKeyFromObject(pcs)
 		terminationDelay = pcs.Spec.Template.TerminationDelay.Duration
-		deletionTasks    = make([]utils.Task, 0, len(expectedPCSReplicaIndices))
 		work             = &deletionWork{
 			minAvailableBreachedConstituents: make(map[int][]string),
 		}
 	)
 
-	for _, pcsReplicaIndex := range expectedPCSReplicaIndices {
-		breachedPCSGNames, minPCSGWaitFor, err := r.getMinAvailableBreachedPCSGs(ctx, pcsObjectKey, pcsReplicaIndex, terminationDelay, now)
+	for _, pcsReplicaIndex := range candidatePCSReplicaIndices {
+		breachedPCSGNames, minPCSGWaitFor, err := r.getMinAvailableBreachedPCSGs(ctx, pcsObjectKey, pcsReplicaIndex, terminationDelay, reconcileTime)
 		if err != nil {
 			return nil, err
 		}
-		breachedPCLQNames, minPCLQWaitFor, skipPCSReplicaIndex, err := r.getMinAvailableBreachedPCLQsNotInPCSG(ctx, logger, pcs, pcsReplicaIndex, now)
+		breachedPCLQNames, minPCLQWaitFor, skipPCSReplicaIndex, err := r.getMinAvailableBreachedPCLQsNotInPCSG(ctx, logger, pcs, pcsReplicaIndex, reconcileTime)
 		if err != nil {
 			return nil, err
 		}
@@ -92,23 +95,40 @@ func (r *_resource) getPCSReplicaDeletionWork(ctx context.Context, logger logr.L
 		}
 		if (len(breachedPCSGNames) > 0 && minPCSGWaitFor <= 0) ||
 			(len(breachedPCLQNames) > 0 && minPCLQWaitFor <= 0) {
-			// terminate all PodCliques for this PCS replica index
-			reason := fmt.Sprintf("Delete all PodCliques for PodCliqueSet %v with replicaIndex :%d due to MinAvailable breached longer than TerminationDelay: %s", pcsObjectKey, pcsReplicaIndex, terminationDelay)
-			pclqGangTerminationTask := r.createPCSReplicaDeleteTask(logger, pcs, pcsReplicaIndex, reason)
-			deletionTasks = append(deletionTasks, pclqGangTerminationTask)
 			work.pcsIndicesToTerminate = append(work.pcsIndicesToTerminate, pcsReplicaIndex)
 		} else if len(breachedPCSGNames) > 0 || len(breachedPCLQNames) > 0 {
 			work.minAvailableBreachedConstituents[pcsReplicaIndex] = append(work.minAvailableBreachedConstituents[pcsReplicaIndex], breachedPCLQNames...)
 			work.minAvailableBreachedConstituents[pcsReplicaIndex] = append(work.minAvailableBreachedConstituents[pcsReplicaIndex], breachedPCSGNames...)
 		}
 	}
-	work.deletionTasks = deletionTasks
 	return work, nil
+}
+
+// executePCSReplicaGangTermination executes gang termination for the selected PCS replicas.
+//
+//   - The caller must first observe persisted lifecycle progress.
+//   - An error can occur after some deletion requests succeed.
+//   - Successful requests do not confirm observed resource absence.
+func (r *_resource) executePCSReplicaGangTermination(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, pcsReplicaIndices []int) error {
+	if len(pcsReplicaIndices) == 0 {
+		return nil
+	}
+	pcsObjectKey := client.ObjectKeyFromObject(pcs)
+	deletionTasks := make([]utils.Task, 0, len(pcsReplicaIndices))
+	for _, pcsReplicaIndex := range pcsReplicaIndices {
+		reason := fmt.Sprintf("Delete all PodCliques for PodCliqueSet %v with replicaIndex :%d due to MinAvailable breached longer than TerminationDelay: %s", pcsObjectKey, pcsReplicaIndex, pcs.Spec.Template.TerminationDelay.Duration)
+		deletionTasks = append(deletionTasks, r.createPCSReplicaDeleteTask(logger, pcs, pcsReplicaIndex, reason))
+	}
+	if runResult := utils.RunConcurrentlyAndWait(ctx, logger, deletionTasks); runResult.HasErrors() {
+		return groveerr.WrapError(runResult.GetAggregatedError(), errCodeDeletePCSReplica, component.OperationSync,
+			fmt.Sprintf("Error deleting PodCliques for PodCliqueSet: %v", pcsObjectKey))
+	}
+	return nil
 }
 
 // getMinAvailableBreachedPCSGs retrieves PCSGs that have breached MinAvailable for a PCS replica.
 func (r *_resource) getMinAvailableBreachedPCSGs(ctx context.Context, pcsObjKey client.ObjectKey, pcsReplicaIndex int, terminationDelay time.Duration, since time.Time) ([]string, time.Duration, error) {
-	pcsgList := &grovecorev1alpha1.PodCliqueScalingGroupList{}
+	pcsgList := &grovecorev1beta1.PodCliqueScalingGroupList{}
 	if err := r.client.List(ctx,
 		pcsgList,
 		client.InNamespace(pcsObjKey.Namespace),
@@ -126,7 +146,7 @@ func (r *_resource) getMinAvailableBreachedPCSGs(ctx context.Context, pcsObjKey 
 }
 
 // getMinAvailableBreachedPCLQsNotInPCSG retrieves standalone PCLQs that have breached MinAvailable.
-func (r *_resource) getMinAvailableBreachedPCLQsNotInPCSG(ctx context.Context, logger logr.Logger, pcs *grovecorev1alpha1.PodCliqueSet, pcsReplicaIndex int, since time.Time) (breachedPCLQNames []string, minWaitFor time.Duration, skipPCSReplica bool, err error) {
+func (r *_resource) getMinAvailableBreachedPCLQsNotInPCSG(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, pcsReplicaIndex int, since time.Time) (breachedPCLQNames []string, minWaitFor time.Duration, skipPCSReplica bool, err error) {
 	pclqFQNsNotInPCSG := make([]string, 0, len(pcs.Spec.Template.Cliques))
 	for _, pclqTemplateSpec := range pcs.Spec.Template.Cliques {
 		if !isPCLQInPCSG(pclqTemplateSpec.Name, pcs.Spec.Template.PodCliqueScalingGroupConfigs) {
@@ -134,7 +154,7 @@ func (r *_resource) getMinAvailableBreachedPCLQsNotInPCSG(ctx context.Context, l
 		}
 	}
 	var (
-		pclqs            []grovecorev1alpha1.PodClique
+		pclqs            []grovecorev1beta1.PodClique
 		notFoundPCLQFQNs []string
 	)
 	pclqs, notFoundPCLQFQNs, err = r.getExistingPCLQsByNames(ctx, pcs.Namespace, pclqFQNsNotInPCSG)
@@ -151,9 +171,9 @@ func (r *_resource) getMinAvailableBreachedPCLQsNotInPCSG(ctx context.Context, l
 }
 
 // getExistingPCLQsByNames fetches PodClique objects. It returns the PCLQ objects that it found and a slice of PCLQ FQNs for which no PCLQ object exists. If there is an error it just returns the error.
-func (r *_resource) getExistingPCLQsByNames(ctx context.Context, namespace string, pclqFQNs []string) (pclqs []grovecorev1alpha1.PodClique, notFoundPCLQFQNs []string, err error) {
+func (r *_resource) getExistingPCLQsByNames(ctx context.Context, namespace string, pclqFQNs []string) (pclqs []grovecorev1beta1.PodClique, notFoundPCLQFQNs []string, err error) {
 	for _, pclqFQN := range pclqFQNs {
-		pclq := grovecorev1alpha1.PodClique{}
+		pclq := grovecorev1beta1.PodClique{}
 		if err = r.client.Get(ctx, client.ObjectKey{Name: pclqFQN, Namespace: namespace}, &pclq); err != nil {
 			if apierrors.IsNotFound(err) {
 				notFoundPCLQFQNs = append(notFoundPCLQFQNs, pclqFQN)
@@ -166,7 +186,7 @@ func (r *_resource) getExistingPCLQsByNames(ctx context.Context, namespace strin
 	return pclqs, notFoundPCLQFQNs, nil
 }
 
-// getMinAvailableBreachedPCSGInfo filters PodCliqueScalingGroups that have grovecorev1alpha1.ConditionTypeMinAvailableBreached set to true.
+// getMinAvailableBreachedPCSGInfo filters PodCliqueScalingGroups that have grovecorev1beta1.ConditionTypeMinAvailableBreached set to true.
 // It returns the names of all such PodCliqueScalingGroups and minimum of all the waitDurations.
 //
 // Two gates run on top of the MinAvailableBreached=True check:
@@ -178,7 +198,7 @@ func (r *_resource) getExistingPCLQsByNames(ctx context.Context, namespace strin
 //     it's still in flight would also churn-loop. The flag is set by createPCSReplicaDeleteTask
 //     after the DeleteAllOf succeeds, and cleared by the PCSG status reconciler once it
 //     observes MinAvailableBreached=False (recovery).
-func getMinAvailableBreachedPCSGInfo(pcsgs []grovecorev1alpha1.PodCliqueScalingGroup, terminationDelay time.Duration, since time.Time) ([]string, time.Duration) {
+func getMinAvailableBreachedPCSGInfo(pcsgs []grovecorev1beta1.PodCliqueScalingGroup, terminationDelay time.Duration, since time.Time) ([]string, time.Duration) {
 	pcsgCandidateNames := make([]string, 0, len(pcsgs))
 	waitForDurations := make([]time.Duration, 0, len(pcsgs))
 	for _, pcsg := range pcsgs {
@@ -226,7 +246,7 @@ func getMinAvailableBreachedPCSGInfo(pcsgs []grovecorev1alpha1.PodCliqueScalingG
 // new fire indefinitely. Re-running the delete after a partial flag-write failure is instead
 // kept rare by retrying the flag writes inline (see markGangTerminationInProgress), and kept
 // harmless by the convergence property above.
-func (r *_resource) createPCSReplicaDeleteTask(logger logr.Logger, pcs *grovecorev1alpha1.PodCliqueSet, pcsReplicaIndex int, reason string) utils.Task {
+func (r *_resource) createPCSReplicaDeleteTask(logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, pcsReplicaIndex int, reason string) utils.Task {
 	return utils.Task{
 		Name: fmt.Sprintf("DeletePCSReplicaPodCliques-%d", pcsReplicaIndex),
 		Fn: func(ctx context.Context) error {
@@ -236,7 +256,7 @@ func (r *_resource) createPCSReplicaDeleteTask(logger logr.Logger, pcs *grovecor
 					apicommon.LabelPodCliqueSetReplicaIndex: strconv.Itoa(pcsReplicaIndex),
 				},
 			)
-			pcsgList := &grovecorev1alpha1.PodCliqueScalingGroupList{}
+			pcsgList := &grovecorev1beta1.PodCliqueScalingGroupList{}
 			if err := r.client.List(ctx, pcsgList,
 				client.InNamespace(pcs.Namespace),
 				client.MatchingLabels(pcsReplicaLabels)); err != nil {
@@ -244,7 +264,7 @@ func (r *_resource) createPCSReplicaDeleteTask(logger logr.Logger, pcs *grovecor
 				return err
 			}
 			if err := r.client.DeleteAllOf(ctx,
-				&grovecorev1alpha1.PodClique{},
+				&grovecorev1beta1.PodClique{},
 				client.InNamespace(pcs.Namespace),
 				client.MatchingLabels(pcsReplicaLabels)); err != nil {
 				logger.Error(err, "failed to delete PodCliques for PCS Replica index", "pcsReplicaIndex", pcsReplicaIndex, "reason", reason)
@@ -259,7 +279,7 @@ func (r *_resource) createPCSReplicaDeleteTask(logger logr.Logger, pcs *grovecor
 			// coherent update may have left this replica's PodGangMap with several anchor and tail entries, a
 			// structure the steady-state reconcile does not collapse back to the initial shape. Delete the
 			// PodGangMap so the next reconcile bootstraps a fresh map that matches the redeployed replica.
-			pgmToDelete := &grovecorev1alpha1.PodGangMap{
+			pgmToDelete := &grovecorev1beta1.PodGangMap{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      apicommon.GeneratePodGangMapName(apicommon.ResourceNameReplica{Name: pcs.Name, Replica: pcsReplicaIndex}),
 					Namespace: pcs.Namespace,
@@ -306,7 +326,7 @@ var flagWriteBackoff = wait.Backoff{Steps: 6, Duration: 25 * time.Millisecond, F
 // deleted concurrently and needs no suppression, so it counts as success.
 func (r *_resource) markGangTerminationInProgress(ctx context.Context, pcsgObjectKey client.ObjectKey, pcsReplicaIndex int) error {
 	return retry.OnError(flagWriteBackoff, k8sutils.IsRetriableAPIError, func() error {
-		latest := &grovecorev1alpha1.PodCliqueScalingGroup{}
+		latest := &grovecorev1beta1.PodCliqueScalingGroup{}
 		if err := r.client.Get(ctx, pcsgObjectKey, latest); err != nil {
 			if apierrors.IsNotFound(err) {
 				return nil
@@ -331,8 +351,8 @@ func (r *_resource) markGangTerminationInProgress(ctx context.Context, pcsgObjec
 }
 
 // isPCLQInPCSG checks if a PodClique is part of any PCSG configuration.
-func isPCLQInPCSG(pclqName string, pcsgConfigs []grovecorev1alpha1.PodCliqueScalingGroupConfig) bool {
-	return lo.Reduce(pcsgConfigs, func(agg bool, pcsgConfig grovecorev1alpha1.PodCliqueScalingGroupConfig, _ int) bool {
+func isPCLQInPCSG(pclqName string, pcsgConfigs []grovecorev1beta1.PodCliqueScalingGroupConfig) bool {
+	return lo.Reduce(pcsgConfigs, func(agg bool, pcsgConfig grovecorev1beta1.PodCliqueScalingGroupConfig, _ int) bool {
 		return agg || slices.Contains(pcsgConfig.CliqueNames, pclqName)
 	}, false)
 }

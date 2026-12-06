@@ -19,8 +19,7 @@ import (
 	"fmt"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
-	"github.com/ai-dynamo/grove/operator/api/common/constants"
-	grovecorev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/internal/controller/common/component"
 	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
 	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
@@ -35,11 +34,12 @@ import (
 // remains and the sub-step gate holds, emits the next one. It returns the entry set that should exist after
 // this reconcile, which is the current set unchanged when nothing remains to emit or the gate holds. It
 // does not report update completion, which the orchestrator determines from live child status.
-func (r _resource) buildCoherentUpdateEntries(ctx context.Context, syncSnap *syncSnapshot, pcsReplicaIndex int, pgm *grovecorev1alpha1.PodGangMap) ([]grovecorev1alpha1.PodGangEntry, error) {
+// The boolean requests a retry without writing entries when the live inventory requires replanning.
+func (r _resource) buildCoherentUpdateEntries(ctx context.Context, syncSnap *syncSnapshot, pcsReplicaIndex int, pgm *grovecorev1beta1.PodGangMap) ([]grovecorev1beta1.PodGangEntry, bool, error) {
 	standalonePCLQByComponent := syncSnap.inScopeStandalonePCLQsByComponent(pcsReplicaIndex)
 	pcsgByComponent, err := syncSnap.inScopePCSGsByComponent(pcsReplicaIndex)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	desiredReplicas := syncSnap.computeDesiredReplicas(standalonePCLQByComponent, pcsgByComponent)
@@ -51,80 +51,103 @@ func (r _resource) buildCoherentUpdateEntries(ctx context.Context, syncSnap *syn
 	// new-not-ready counts feed the count-anchored MaxUnavailable budget.
 	pclqPodCounts, err := r.gatherStandalonePodCounts(ctx, syncSnap.pcs, pcsReplicaIndex, pgm.Spec.Entries, standalonePCLQByComponent)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	// pcsgReplicaInfos is derived from the member PodCliques of each in-scope PodCliqueScalingGroup under
 	// update. Its per-index health and roll state feed the count-anchored MaxUnavailable budget and the
 	// health-ordered drain selection.
 	pcsgReplicaInfos, err := r.gatherPCSGReplicaInfos(ctx, syncSnap.pcs, pgm.Spec.Entries, pcsgByComponent)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	planner := newSubStepPlanner(syncSnap, pcsReplicaIndex, pgm.Spec.Entries, r.clk, desiredReplicas, standalonePCLQByComponent, pcsgReplicaInfos, pclqPodCounts)
 
 	planPos, err := planner.ascertainPlanPosition()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	syncSnap.logger.V(1).Info("Computed coherent step plan and position", "pcsReplicaIndex", pcsReplicaIndex, "plan", planner.plan.String(), "position", planPos.String())
 
 	headroom := planner.headroomByComponent()
-	ss, err := planner.next(planPos, headroom)
+	ss, needsReplan, err := planner.next(planPos, headroom)
 	if err != nil {
-		return nil, err
+		return nil, false, err
+	}
+	if needsReplan {
+		syncSnap.logger.V(1).Info("Waiting to replan a coherent update with insufficient old replica indices", "pcsReplicaIndex", pcsReplicaIndex)
+		return nil, true, nil
 	}
 	// A nil sub-step means every in-scope component is committed to the current hash, so nothing remains to
 	// emit. Reconverge any entry drained of its in-scope content to the current generation before returning.
 	if ss == nil {
 		syncSnap.logger.V(1).Info("No coherent update sub-step to emit, in-scope components committed to the current generation", "pcsReplicaIndex", pcsReplicaIndex)
-		return planner.heldEntries(), nil
+		return planner.heldEntries(), false, nil
 	}
 
 	// Hold the advance when the gate is not met, so the current sub-step keeps converging before the next
 	// one takes more Pods down.
 	canEmit, holdReason, err := r.canEmitNextSubStep(ctx, planner, planPos, ss)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if !canEmit {
 		syncSnap.logger.Info("Holding coherent update sub-step", "pcsReplicaIndex", pcsReplicaIndex, "reason", holdReason)
-		return planner.heldEntries(), nil
+		return planner.heldEntries(), false, nil
 	}
 	syncSnap.logger.V(1).Info("Emitting coherent update sub-step", "pcsReplicaIndex", pcsReplicaIndex, "subStep", ss.String())
 	applied, err := planner.applySubStep(*ss)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	applied = advanceFullyDrainedEntries(applied, *syncSnap.pcs.Status.CurrentGenerationHash, planner.mvu)
 	syncSnap.logger.V(1).Info("Applied coherent update sub-step", "pcsReplicaIndex", pcsReplicaIndex, "entries", formatPodGangEntries(applied))
-	return applied, nil
+	return applied, false, nil
 }
 
-// heldEntries returns the current entries for a reconcile that emits no sub-step, advancing any fully
-// drained old entry to the current generation. The committed content is otherwise unchanged.
-func (p *subStepPlanner) heldEntries() []grovecorev1alpha1.PodGangEntry {
-	return advanceFullyDrainedEntries(clonePodGangEntries(p.entries), *p.pcs.Status.CurrentGenerationHash, p.mvu)
+// heldEntries reconverges a copy of the current entries for a reconcile that emits no sub-step.
+// The committed placement and the snapshot's PodGangMap remain unchanged.
+func (p *subStepPlanner) heldEntries() []grovecorev1beta1.PodGangEntry {
+	return p.reconvergeEntries(clonePodGangEntries(p.entries))
 }
 
-// advanceFullyDrainedEntries reconverges the PodGangMap during a coherent update. It bumps an entry's
-// generation hash to the current hash once the entry holds no in-scope drainable content and is
-// non-empty, so each entry moves to the current generation as its in-scope content finishes draining
-// and the map is single-generation by the time the update completes. Empty entries are left for
-// removeEmptyEntries to drop, and entries still holding in-scope content keep their generation so the
-// engine keeps draining them.
-func advanceFullyDrainedEntries(entries []grovecorev1alpha1.PodGangEntry, pcsCurrentGenerationHash string, mvu *mvuTemplate) []grovecorev1alpha1.PodGangEntry {
+// reconvergeEntries advances surviving entries before removing drained entries and empty ScaleOut
+// entries whose anchor dependency is no longer valid. Both emitted and held sub-steps use this order
+// so an empty old-generation entry cannot prevent coherent update completion.
+func (p *subStepPlanner) reconvergeEntries(entries []grovecorev1beta1.PodGangEntry) []grovecorev1beta1.PodGangEntry {
+	entries = advanceFullyDrainedEntries(entries, *p.pcs.Status.CurrentGenerationHash, p.mvu)
+	return removeEmptyEntries(entries)
+}
+
+// advanceFullyDrainedEntries advances non-empty entries once their in-scope content has drained.
+// An empty ScaleOut follows its referenced anchor only when their PCS generation hashes matched
+// before the anchor advanced. Its epoch and DependsOn remain unchanged.
+func advanceFullyDrainedEntries(entries []grovecorev1beta1.PodGangEntry, pcsCurrentGenerationHash string, mvu *mvuTemplate) []grovecorev1beta1.PodGangEntry {
+	oldHashByAdvancedAnchorEpoch := make(map[string]string)
 	for i := range entries {
-		if entries[i].PodCliqueSetGenerationHash == pcsCurrentGenerationHash || isPodGangEntryEmpty(entries[i]) || entryHoldsInScopeContent(entries[i], mvu) {
+		entry := &entries[i]
+		if entry.PodCliqueSetGenerationHash == pcsCurrentGenerationHash || isPodGangEntryEmpty(*entry) || entryHoldsInScopeContent(*entry, mvu) {
 			continue
 		}
-		entries[i].PodCliqueSetGenerationHash = pcsCurrentGenerationHash
+		if entry.Role == grovecorev1beta1.PodGangEntryRoleAnchor {
+			oldHashByAdvancedAnchorEpoch[entry.Epoch] = entry.PodCliqueSetGenerationHash
+		}
+		entry.PodCliqueSetGenerationHash = pcsCurrentGenerationHash
+	}
+	for i := range entries {
+		entry := &entries[i]
+		if entry.Role != grovecorev1beta1.PodGangEntryRoleScaleOut || !isPodGangEntryEmpty(*entry) || len(entry.DependsOn) != 1 {
+			continue
+		}
+		oldAnchorHash, anchorAdvanced := oldHashByAdvancedAnchorEpoch[entry.DependsOn[0]]
+		if anchorAdvanced && entry.PodCliqueSetGenerationHash == oldAnchorHash {
+			entry.PodCliqueSetGenerationHash = pcsCurrentGenerationHash
+		}
 	}
 	return entries
 }
 
 // entryHoldsInScopeContent reports whether the entry still carries content for any in-scope component,
 // meaning the coherent roll has more to drain from it.
-func entryHoldsInScopeContent(entry grovecorev1alpha1.PodGangEntry, mvu *mvuTemplate) bool {
+func entryHoldsInScopeContent(entry grovecorev1beta1.PodGangEntry, mvu *mvuTemplate) bool {
 	for cliqueName := range mvu.standalonePCLQs {
 		if entry.PodCliques[cliqueName] > 0 {
 			return true
@@ -139,7 +162,7 @@ func entryHoldsInScopeContent(entry grovecorev1alpha1.PodGangEntry, mvu *mvuTemp
 }
 
 // formatPodGangEntries renders PodGangMap entries in a compact one per entry form for tracing.
-func formatPodGangEntries(entries []grovecorev1alpha1.PodGangEntry) []string {
+func formatPodGangEntries(entries []grovecorev1beta1.PodGangEntry) []string {
 	out := make([]string, 0, len(entries))
 	for i := range entries {
 		entry := entries[i]
@@ -155,8 +178,8 @@ func formatPodGangEntries(entries []grovecorev1alpha1.PodGangEntry) []string {
 // every in-scope component this way keeps each count at or above MinAvailable, so the step plan is always
 // well-defined and numAnchorBearingSteps is never zero.
 func (s *syncSnapshot) computeDesiredReplicas(
-	standalonePCLQByComponent map[string]grovecorev1alpha1.PodClique,
-	pcsgByComponent map[string]grovecorev1alpha1.PodCliqueScalingGroup,
+	standalonePCLQByComponent map[string]grovecorev1beta1.PodClique,
+	pcsgByComponent map[string]grovecorev1beta1.PodCliqueScalingGroup,
 ) map[string]int32 {
 	standaloneTemplateReplicas := componentutils.GetStandalonePCLQReplicasFromPCSTemplateSpec(s.pcs)
 	pcsgTemplateReplicas := componentutils.GetPCSGReplicasFromPCSTemplateSpec(s.pcs)
@@ -180,9 +203,9 @@ func (s *syncSnapshot) computeDesiredReplicas(
 
 // inScopeStandalonePCLQsByComponent indexes the standalone PodCliques under a coherent update for one PCS
 // replica by component name, keeping only components in the update scope.
-func (s *syncSnapshot) inScopeStandalonePCLQsByComponent(pcsReplicaIndex int) map[string]grovecorev1alpha1.PodClique {
+func (s *syncSnapshot) inScopeStandalonePCLQsByComponent(pcsReplicaIndex int) map[string]grovecorev1beta1.PodClique {
 	pcsNameReplica := apicommon.ResourceNameReplica{Name: s.pcs.Name, Replica: pcsReplicaIndex}
-	pclqByComponent := make(map[string]grovecorev1alpha1.PodClique)
+	pclqByComponent := make(map[string]grovecorev1beta1.PodClique)
 	for _, pclq := range s.existingStandalonePCLQsByPCSReplicaIndex[pcsReplicaIndex] {
 		componentName := apicommon.ExtractPodCliqueNameFromStandalonePCLQFQN(pclq.Name, pcsNameReplica)
 		if _, inScope := s.mvuTemplate.standalonePCLQs[componentName]; inScope {
@@ -194,9 +217,9 @@ func (s *syncSnapshot) inScopeStandalonePCLQsByComponent(pcsReplicaIndex int) ma
 
 // inScopePCSGsByComponent indexes the PodCliqueScalingGroups under a coherent update for one PCS replica by
 // component name, keeping only components in the update scope.
-func (s *syncSnapshot) inScopePCSGsByComponent(pcsReplicaIndex int) (map[string]grovecorev1alpha1.PodCliqueScalingGroup, error) {
+func (s *syncSnapshot) inScopePCSGsByComponent(pcsReplicaIndex int) (map[string]grovecorev1beta1.PodCliqueScalingGroup, error) {
 	pcsNameReplica := apicommon.ResourceNameReplica{Name: s.pcs.Name, Replica: pcsReplicaIndex}
-	pcsgByComponent := make(map[string]grovecorev1alpha1.PodCliqueScalingGroup)
+	pcsgByComponent := make(map[string]grovecorev1beta1.PodCliqueScalingGroup)
 	for _, pcsg := range s.existingPCSGsByPCSReplicaIndex[pcsReplicaIndex] {
 		componentName, err := apicommon.ExtractScalingGroupNameFromPCSGFQN(pcsg.Name, pcsNameReplica)
 		if err != nil {
@@ -242,7 +265,7 @@ func (r _resource) canEmitNextSubStep(ctx context.Context, planner *subStepPlann
 // pass. When no current-hash entry exists yet the first sub-step has nothing to wait on, so it reports true.
 // Readiness is not required to advance because MaxUnavailable, checked separately, bounds availability
 // across both revisions.
-func (r _resource) currentBatchScheduled(ctx context.Context, pcs *grovecorev1alpha1.PodCliqueSet, pcsReplicaIndex int, entries []grovecorev1alpha1.PodGangEntry) (bool, error) {
+func (r _resource) currentBatchScheduled(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, pcsReplicaIndex int, entries []grovecorev1beta1.PodGangEntry) (bool, error) {
 	latestEntry, err := componentutils.LatestEntryForGenerationHash(entries, *pcs.Status.CurrentGenerationHash)
 	if err != nil {
 		return false, groveerr.WrapError(err, errCodeInvalidEpoch, component.OperationSync,
@@ -261,7 +284,7 @@ func (r _resource) currentBatchScheduled(ctx context.Context, pcs *grovecorev1al
 // anchor rather than getting their own PodGang, so their placement is tracked through the PodClique's
 // UpdatedScheduledReplicas rather than the anchor PodGang. PodCliqueScalingGroups are not checked here
 // because they roll through their own tail PodGangs, whose placement currentBatchScheduled covers.
-func subsumedPodsScheduled(standalonePCLQByComponent map[string]grovecorev1alpha1.PodClique, planPos planPosition) bool {
+func subsumedPodsScheduled(standalonePCLQByComponent map[string]grovecorev1beta1.PodClique, planPos planPosition) bool {
 	for componentName, pclq := range standalonePCLQByComponent {
 		scheduledAtCurrentHash := int32(0)
 		if pclq.Status.UpdateProgress != nil {
@@ -422,7 +445,7 @@ type standalonePCLQPodCounts struct {
 // If the cache is stale it can only show a dead Pod as still running, which lowers the missing old-version
 // count, never raises it, so a drain never exceeds budget. This holds because old anchors are delete-only
 // during the update, so their Pod set only shrinks and a creation can never be missed.
-func (r _resource) gatherStandalonePodCounts(ctx context.Context, pcs *grovecorev1alpha1.PodCliqueSet, pcsReplicaIndex int, entries []grovecorev1alpha1.PodGangEntry, standalonePCLQByComponent map[string]grovecorev1alpha1.PodClique) (standalonePCLQPodCounts, error) {
+func (r _resource) gatherStandalonePodCounts(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, pcsReplicaIndex int, entries []grovecorev1beta1.PodGangEntry, standalonePCLQByComponent map[string]grovecorev1beta1.PodClique) (standalonePCLQPodCounts, error) {
 	rnr := apicommon.ResourceNameReplica{Name: pcs.Name, Replica: pcsReplicaIndex}
 	epochByAnchorPodGangName := componentutils.EpochByAnchorPodGangName(entries, rnr)
 	currentHashAnchorEpochs := currentHashAnchorEpochSet(entries, *pcs.Status.CurrentGenerationHash)
@@ -472,10 +495,10 @@ func (r _resource) gatherStandalonePodCounts(ctx context.Context, pcs *grovecore
 
 // currentHashAnchorEpochSet returns the epochs of the current-hash anchor entries, the anchors that carry
 // new-revision content.
-func currentHashAnchorEpochSet(entries []grovecorev1alpha1.PodGangEntry, currentHash string) sets.Set[string] {
+func currentHashAnchorEpochSet(entries []grovecorev1beta1.PodGangEntry, currentHash string) sets.Set[string] {
 	epochs := sets.New[string]()
 	for i := range entries {
-		if entries[i].Role == grovecorev1alpha1.PodGangEntryRoleAnchor && entries[i].PodCliqueSetGenerationHash == currentHash {
+		if entries[i].Role == grovecorev1beta1.PodGangEntryRoleAnchor && entries[i].PodCliqueSetGenerationHash == currentHash {
 			epochs.Insert(entries[i].Epoch)
 		}
 	}
@@ -501,12 +524,11 @@ type pcsgReplicaInfo struct {
 // member PodCliques, or whose members are all terminating during a gang restart, is classified Pending by
 // ComputePCSGReplicaState rather than dropped. Dropping it would let the anchor open with fewer than
 // MinAvailable replicas. atCurrentHash is set when a current-hash entry commits the index.
-func (r _resource) gatherPCSGReplicaInfos(ctx context.Context, pcs *grovecorev1alpha1.PodCliqueSet, entries []grovecorev1alpha1.PodGangEntry, pcsgByComponent map[string]grovecorev1alpha1.PodCliqueScalingGroup) (map[string][]pcsgReplicaInfo, error) {
+func (r _resource) gatherPCSGReplicaInfos(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, entries []grovecorev1beta1.PodGangEntry, pcsgByComponent map[string]grovecorev1beta1.PodCliqueScalingGroup) (map[string][]pcsgReplicaInfo, error) {
 	currentHash := *pcs.Status.CurrentGenerationHash
 	infosByComponent := make(map[string][]pcsgReplicaInfo, len(pcsgByComponent))
 	for componentName, pcsg := range pcsgByComponent {
-		pcsgObjKey := client.ObjectKey{Namespace: pcs.Namespace, Name: pcsg.Name}
-		memberPCLQs, err := componentutils.GetPCLQsByOwner(ctx, r.client, constants.KindPodCliqueScalingGroup, pcsgObjKey,
+		memberPCLQs, err := componentutils.GetPCLQsByOwner(ctx, r.client, pcsg.ObjectMeta,
 			map[string]string{apicommon.LabelPodCliqueScalingGroup: pcsg.Name})
 		if err != nil {
 			return nil, groveerr.WrapError(err, errCodeListPods, component.OperationSync,
@@ -536,7 +558,7 @@ func (r _resource) gatherPCSGReplicaInfos(ctx context.Context, pcs *grovecorev1a
 // current-hash entries commit, meaning the plan has moved them to the current generation. Membership in a
 // current-hash entry is a commitment in the PodGangMap, not an assertion that the replica's Pods have rolled
 // or are Ready.
-func currentHashCommittedPCSGReplicaIndices(entries []grovecorev1alpha1.PodGangEntry, pcsgName, currentHash string) sets.Set[int] {
+func currentHashCommittedPCSGReplicaIndices(entries []grovecorev1beta1.PodGangEntry, pcsgName, currentHash string) sets.Set[int] {
 	indices := sets.New[int]()
 	for i := range entries {
 		if entries[i].PodCliqueSetGenerationHash != currentHash {
@@ -563,11 +585,11 @@ func currentHashCommittedPCSGReplicaIndices(entries []grovecorev1alpha1.PodGangE
 //
 // Example. An old-version anchor assigns 3 Pods to a clique but only 2 are running because 1 died. That
 // anchor contributes 1 missing old-version Pod. The counts are summed over all old-version anchors.
-func numMissingOldVersionPodsByStandalonePCLQ(entries []grovecorev1alpha1.PodGangEntry, currentHash string, counts standalonePCLQPodCounts) map[string]int32 {
+func numMissingOldVersionPodsByStandalonePCLQ(entries []grovecorev1beta1.PodGangEntry, currentHash string, counts standalonePCLQPodCounts) map[string]int32 {
 	missingOldVersionPodsByClique := make(map[string]int32)
 	for i := range entries {
 		entry := entries[i]
-		if entry.Role != grovecorev1alpha1.PodGangEntryRoleAnchor || entry.PodCliqueSetGenerationHash == currentHash {
+		if entry.Role != grovecorev1beta1.PodGangEntryRoleAnchor || entry.PodCliqueSetGenerationHash == currentHash {
 			continue
 		}
 		for cliqueName, committedPodCount := range entry.PodCliques {
