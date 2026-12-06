@@ -18,13 +18,12 @@ import (
 	"context"
 	"fmt"
 	"maps"
-	"slices"
 	"strconv"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/internal/controller/common/component"
-	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/components/sync"
+	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/sync"
 	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
 	"github.com/ai-dynamo/grove/operator/internal/resourceclaim"
 	"github.com/ai-dynamo/grove/operator/internal/utils"
@@ -39,8 +38,15 @@ import (
 )
 
 const (
-	errSyncPCSResourceClaim   grovecorev1beta1.ErrorCode = "ERR_SYNC_PCS_RESOURCE_CLAIM"
-	errDeletePCSResourceClaim grovecorev1beta1.ErrorCode = "ERR_DELETE_PCS_RESOURCE_CLAIM"
+	errCodeListResourceClaims   grovecorev1beta1.ErrorCode = "ERR_LIST_RESOURCE_CLAIMS"
+	errCodeDeleteResourceClaims grovecorev1beta1.ErrorCode = "ERR_DELETE_RESOURCE_CLAIMS"
+	errCodeGetPCSReplicaIndex   grovecorev1beta1.ErrorCode = "ERR_GET_PCS_REPLICA_INDEX"
+	errCodeEnsureResourceClaims grovecorev1beta1.ErrorCode = "ERR_ENSURE_RESOURCE_CLAIMS"
+)
+
+var (
+	_ component.Operator[grovecorev1beta1.PodCliqueSet, pcssync.State, pcssync.Result] = (*_resource)(nil)
+	_ component.PCSReplicaResourceObserver                                             = (*_resource)(nil)
 )
 
 type _resource struct {
@@ -65,7 +71,7 @@ func (r _resource) GetExistingResourceNames(ctx context.Context, logger logr.Log
 		client.MatchingLabels(resourceclaim.ResourceClaimLabels(pcsObjMeta.Name)),
 	); err != nil {
 		return nil, groveerr.WrapError(err,
-			errSyncPCSResourceClaim,
+			errCodeListResourceClaims,
 			component.OperationGetExistingResourceNames,
 			fmt.Sprintf("Error listing ResourceClaims for PCS: %s/%s", pcsObjMeta.Namespace, pcsObjMeta.Name),
 		)
@@ -75,127 +81,179 @@ func (r _resource) GetExistingResourceNames(ctx context.Context, logger logr.Log
 	return names, nil
 }
 
+// ReplicaIndicesWithRemainingResources returns the requested PCS replica indices
+// that still have PCS-owned per-replica ResourceClaims. Terminating claims count
+// as remaining. PCS-wide shared claims and claims owned by other controllers are
+// outside this scope.
+func (r _resource) ReplicaIndicesWithRemainingResources(
+	ctx context.Context,
+	pcs *grovecorev1beta1.PodCliqueSet,
+	pcsReplicaIndices []int,
+) ([]int, error) {
+	if len(pcsReplicaIndices) == 0 {
+		return nil, nil
+	}
+
+	resourceClaimsByPCSReplicaIndex, err := r.getResourceClaimsByPCSReplicaIndex(
+		ctx, pcs.ObjectMeta, component.OperationObservePCSReplicaResources,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	requestedPCSReplicaIndices := sets.New(pcsReplicaIndices...)
+	pcsReplicaIndicesWithRemainingResources := sets.New[int]()
+	for pcsReplicaIndex := range resourceClaimsByPCSReplicaIndex {
+		if requestedPCSReplicaIndices.Has(pcsReplicaIndex) {
+			pcsReplicaIndicesWithRemainingResources.Insert(pcsReplicaIndex)
+		}
+	}
+	return sets.List(pcsReplicaIndicesWithRemainingResources), nil
+}
+
 // Sync creates or patches PCS-level ResourceClaims and deletes claims for excess replica indices.
-func (r _resource) Sync(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, state *pcssync.State) (pcssync.Result, error) {
+func (r _resource) Sync(
+	ctx context.Context,
+	logger logr.Logger,
+	pcs *grovecorev1beta1.PodCliqueSet,
+	state *pcssync.State,
+) (pcssync.Result, error) {
 	if len(pcs.Spec.Template.ResourceSharing) == 0 {
 		return pcssync.Result{}, nil
 	}
 
-	resourceClaimsByPCSReplicaIndex, err := r.getResourceClaimsByPCSReplicaIndex(ctx, pcs)
+	resourceClaimsByPCSReplicaIndex, err := r.getResourceClaimsByPCSReplicaIndex(ctx, pcs.ObjectMeta, component.OperationSync)
 	if err != nil {
 		return pcssync.Result{}, err
 	}
-	replicaIndicesAwaitingResourceCleanup, err := r.triggerDeletionOfExcessResourceClaims(ctx, logger, pcs, resourceClaimsByPCSReplicaIndex, state)
-	if err != nil {
+	if err = r.triggerDeletionOfExcessResourceClaims(ctx, logger, pcs, resourceClaimsByPCSReplicaIndex, state.ExpectedReplicaIndices); err != nil {
 		return pcssync.Result{}, err
 	}
 	if err := r.createOrUpdateResourceClaims(ctx, logger, pcs, state.ExpectedReplicaIndices); err != nil {
 		return pcssync.Result{}, err
 	}
 
-	return pcssync.Result{
-		ScaleInReplicaIndicesAwaitingResourceCleanup: replicaIndicesAwaitingResourceCleanup,
-	}, nil
+	return pcssync.Result{}, nil
 }
 
-// getResourceClaimsByPCSReplicaIndex lists owned PCS-level per-replica ResourceClaims and groups them by replica index.
-func (r _resource) getResourceClaimsByPCSReplicaIndex(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet) (map[int][]resourcev1.ResourceClaim, error) {
+// getResourceClaimsByPCSReplicaIndex lists per-replica ResourceClaims controlled by
+// the PCS and groups them by PCS replica index. PCS-wide shared claims have no
+// replica-index label and are excluded.
+func (r _resource) getResourceClaimsByPCSReplicaIndex(
+	ctx context.Context,
+	pcsObjectMeta metav1.ObjectMeta,
+	operation string,
+) (map[int][]resourcev1.ResourceClaim, error) {
 	claimList := &resourcev1.ResourceClaimList{}
-	if err := r.client.List(ctx, claimList, client.InNamespace(pcs.Namespace), client.MatchingLabels(resourceclaim.ResourceClaimLabels(pcs.Name))); err != nil {
-		return nil, groveerr.WrapError(err,
-			errSyncPCSResourceClaim,
-			component.OperationSync,
-			fmt.Sprintf("Error listing ResourceClaims for PCS: %v", client.ObjectKeyFromObject(pcs)),
+	err := r.client.List(
+		ctx, claimList,
+		client.InNamespace(pcsObjectMeta.Namespace),
+		client.MatchingLabels(resourceclaim.ResourceClaimLabels(pcsObjectMeta.Name)),
+	)
+	if err != nil {
+		return nil, groveerr.WrapError(
+			err, errCodeListResourceClaims, operation,
+			fmt.Sprintf("failed to list ResourceClaims for PodCliqueSet %v", k8sutils.GetObjectKeyFromObjectMeta(pcsObjectMeta)),
 		)
 	}
 
 	resourceClaimsByPCSReplicaIndex := make(map[int][]resourcev1.ResourceClaim)
 	for _, claim := range claimList.Items {
-		if !metav1.IsControlledBy(&claim, pcs) {
+		if !metav1.IsControlledBy(&claim, &pcsObjectMeta) {
 			continue
 		}
-		replicaIndexValue, exists := claim.Labels[apicommon.LabelPodCliqueSetReplicaIndex]
+		pcsReplicaIndexValue, exists := claim.Labels[apicommon.LabelPodCliqueSetReplicaIndex]
 		if !exists {
 			continue
 		}
-		replicaIndex, err := strconv.Atoi(replicaIndexValue)
+		pcsReplicaIndex, err := strconv.Atoi(pcsReplicaIndexValue)
 		if err != nil {
-			return nil, groveerr.WrapError(err,
-				errSyncPCSResourceClaim,
-				component.OperationSync,
-				fmt.Sprintf("Invalid PCS replica index label on ResourceClaim: %v", client.ObjectKeyFromObject(&claim)),
+			return nil, groveerr.WrapError(
+				err, errCodeGetPCSReplicaIndex, operation,
+				fmt.Sprintf("invalid PCS replica index label on ResourceClaim %v", client.ObjectKeyFromObject(&claim)),
 			)
 		}
-		resourceClaimsByPCSReplicaIndex[replicaIndex] = append(resourceClaimsByPCSReplicaIndex[replicaIndex], claim)
+		resourceClaimsByPCSReplicaIndex[pcsReplicaIndex] = append(resourceClaimsByPCSReplicaIndex[pcsReplicaIndex], claim)
 	}
 	return resourceClaimsByPCSReplicaIndex, nil
 }
 
-// triggerDeletionOfExcessResourceClaims deletes per-replica claims outside the expected replica set and returns scale-in indices that still have claims.
-func (r _resource) triggerDeletionOfExcessResourceClaims(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, resourceClaimsByReplicaIndex map[int][]resourcev1.ResourceClaim, state *pcssync.State) ([]int, error) {
-	expectedReplicaIndices := sets.New(state.ExpectedReplicaIndices...)
-	scaleInReplicaIndices := sets.New(state.ScaleInReplicaIndices...)
-	var (
-		deleteTasks                           []utils.Task
-		replicaIndicesAwaitingResourceCleanup []int
-	)
-	for replicaIndex, claims := range resourceClaimsByReplicaIndex {
-		if scaleInReplicaIndices.Has(replicaIndex) && len(claims) > 0 {
-			replicaIndicesAwaitingResourceCleanup = append(replicaIndicesAwaitingResourceCleanup, replicaIndex)
-		}
-		if expectedReplicaIndices.Has(replicaIndex) {
+// triggerDeletionOfExcessResourceClaims deletes per-replica claims outside the
+// expected PCS replica-index set.
+func (r _resource) triggerDeletionOfExcessResourceClaims(
+	ctx context.Context,
+	logger logr.Logger,
+	pcs *grovecorev1beta1.PodCliqueSet,
+	resourceClaimsByPCSReplicaIndex map[int][]resourcev1.ResourceClaim,
+	expectedPCSReplicaIndices []int,
+) error {
+	expectedPCSReplicaIndexSet := sets.New(expectedPCSReplicaIndices...)
+	var deleteTasks []utils.Task
+	for pcsReplicaIndex, claims := range resourceClaimsByPCSReplicaIndex {
+		if expectedPCSReplicaIndexSet.Has(pcsReplicaIndex) {
 			continue
 		}
 		for _, claim := range claims {
-			claimName := claim.Name
+			claimObjectKey := client.ObjectKeyFromObject(&claim)
 			deleteTasks = append(deleteTasks, utils.Task{
-				Name: "DeletePCSPerReplicaResourceClaim-" + claimName,
+				Name: "DeletePCSPerReplicaResourceClaim-" + claimObjectKey.Name,
 				Fn: func(ctx context.Context) error {
-					return resourceclaim.DeleteResourceClaim(ctx, r.client, claimName, pcs.Namespace)
+					return resourceclaim.DeleteResourceClaim(ctx, r.client, claimObjectKey.Name, claimObjectKey.Namespace)
 				},
 			})
 		}
 	}
 
 	if runResult := utils.RunConcurrentlyAndWait(ctx, logger, deleteTasks); runResult.HasErrors() {
-		return nil, groveerr.WrapError(runResult.GetAggregatedError(),
-			errSyncPCSResourceClaim,
+		return groveerr.WrapError(runResult.GetAggregatedError(),
+			errCodeDeleteResourceClaims,
 			component.OperationSync,
-			fmt.Sprintf("Error deleting excess ResourceClaims for %s", client.ObjectKeyFromObject(pcs)),
+			fmt.Sprintf("failed to delete excess ResourceClaims for PodCliqueSet %v", client.ObjectKeyFromObject(pcs)),
 		)
 	}
-	slices.Sort(replicaIndicesAwaitingResourceCleanup)
-	return replicaIndicesAwaitingResourceCleanup, nil
+	return nil
 }
 
 // createOrUpdateResourceClaims creates or updates PCS-level ResourceClaims for the expected replica indices.
-func (r _resource) createOrUpdateResourceClaims(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, expectedReplicaIndices []int) error {
+func (r _resource) createOrUpdateResourceClaims(
+	ctx context.Context,
+	logger logr.Logger,
+	pcs *grovecorev1beta1.PodCliqueSet,
+	expectedPCSReplicaIndices []int,
+) error {
 	resourceSharers := resourceclaim.ResourceSharersFromPCS(pcs.Spec.Template.ResourceSharing)
-	labels := resourceclaim.ResourceClaimLabels(pcs.Name)
-	tasks := make([]utils.Task, 0, len(expectedReplicaIndices)+1)
+	claimLabels := resourceclaim.ResourceClaimLabels(pcs.Name)
+	tasks := make([]utils.Task, 0, len(expectedPCSReplicaIndices)+1)
 	tasks = append(tasks, utils.Task{
 		Name: "EnsurePCSAllReplicasRCs",
 		Fn: func(ctx context.Context) error {
-			return resourceclaim.EnsureResourceClaims(ctx, r.client, pcs.Name, pcs.Namespace, resourceSharers, pcs.Spec.Template.ResourceClaimTemplates, labels, pcs, r.scheme, nil)
+			return resourceclaim.EnsureResourceClaims(
+				ctx, r.client, pcs.Name, pcs.Namespace, resourceSharers,
+				pcs.Spec.Template.ResourceClaimTemplates, claimLabels, pcs, r.scheme, nil,
+			)
 		},
 	})
 
-	for _, replicaIndex := range expectedReplicaIndices {
-		replicaLabels := maps.Clone(labels)
-		replicaLabels[apicommon.LabelPodCliqueSetReplicaIndex] = strconv.Itoa(replicaIndex)
+	for _, pcsReplicaIndex := range expectedPCSReplicaIndices {
+		replicaLabels := maps.Clone(claimLabels)
+		replicaLabels[apicommon.LabelPodCliqueSetReplicaIndex] = strconv.Itoa(pcsReplicaIndex)
 		tasks = append(tasks, utils.Task{
-			Name: fmt.Sprintf("EnsurePCSPerReplicaRCs-rep-%d", replicaIndex),
+			Name: fmt.Sprintf("EnsurePCSPerReplicaRCs-rep-%d", pcsReplicaIndex),
 			Fn: func(ctx context.Context) error {
-				return resourceclaim.EnsureResourceClaims(ctx, r.client, pcs.Name, pcs.Namespace, resourceSharers, pcs.Spec.Template.ResourceClaimTemplates, replicaLabels, pcs, r.scheme, &replicaIndex)
+				return resourceclaim.EnsureResourceClaims(
+					ctx, r.client, pcs.Name, pcs.Namespace, resourceSharers,
+					pcs.Spec.Template.ResourceClaimTemplates, replicaLabels, pcs, r.scheme,
+					&pcsReplicaIndex,
+				)
 			},
 		})
 	}
 
 	if runResult := utils.RunConcurrentlyAndWait(ctx, logger, tasks); runResult.HasErrors() {
 		return groveerr.WrapError(runResult.GetAggregatedError(),
-			errSyncPCSResourceClaim,
+			errCodeEnsureResourceClaims,
 			component.OperationSync,
-			fmt.Sprintf("Error syncing PCS-level ResourceClaims for %s", client.ObjectKeyFromObject(pcs)),
+			fmt.Sprintf("failed to ensure PCS-level ResourceClaims for PodCliqueSet %v", client.ObjectKeyFromObject(pcs)),
 		)
 	}
 	logger.V(4).Info("Successfully synced PCS-level ResourceClaims")
@@ -211,7 +269,7 @@ func (r _resource) Delete(ctx context.Context, _ logr.Logger, pcsObjMeta metav1.
 		client.MatchingLabels(resourceclaim.ResourceClaimLabels(pcsObjMeta.Name)),
 	); err != nil {
 		return groveerr.WrapError(err,
-			errDeletePCSResourceClaim,
+			errCodeDeleteResourceClaims,
 			component.OperationDelete,
 			fmt.Sprintf("Error deleting ResourceClaims for %s/%s", pcsObjMeta.Namespace, pcsObjMeta.Name),
 		)

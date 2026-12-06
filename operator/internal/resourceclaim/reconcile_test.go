@@ -17,19 +17,26 @@ package resourceclaim
 import (
 	"context"
 	"fmt"
+	"maps"
 	"testing"
+	"time"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
+	apiconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
+	testutils "github.com/ai-dynamo/grove/operator/test/utils"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 // --- RCName ---
@@ -96,8 +103,9 @@ func TestFilterMatches(t *testing.T) {
 		ref := &grovecorev1beta1.PCSResourceSharingSpec{
 			Filter: &grovecorev1beta1.PCSResourceSharingFilter{ChildScalingGroupNames: []string{"sga", "sgb"}},
 		}
-		assert.True(t, ref.FilterMatches("sga"))
-		assert.False(t, ref.FilterMatches("sgc"))
+		assert.True(t, ref.FilterMatches("worker", "sga"))
+		assert.False(t, ref.FilterMatches("worker", "sgc"))
+		assert.False(t, ref.FilterMatches("sga"))
 	})
 
 	t.Run("PCS filter with mixed match", func(t *testing.T) {
@@ -108,7 +116,7 @@ func TestFilterMatches(t *testing.T) {
 			},
 		}
 		assert.True(t, ref.FilterMatches("worker"))
-		assert.True(t, ref.FilterMatches("sga"))
+		assert.True(t, ref.FilterMatches("other-worker", "sga"))
 		assert.False(t, ref.FilterMatches("unknown"))
 	})
 
@@ -325,8 +333,19 @@ func TestEnsureResourceClaim(t *testing.T) {
 	})
 
 	t.Run("updates only metadata on existing RC", func(t *testing.T) {
+		owner := testutils.NewPodCliqueSetBuilder("my-pcs", "default", "pcs-uid").Build()
 		existingRC := &resourcev1.ResourceClaim{
-			ObjectMeta: metav1.ObjectMeta{Name: "my-rc", Namespace: "default"},
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "my-rc",
+				Namespace: "default",
+				UID:       "claim-uid",
+				OwnerReferences: []metav1.OwnerReference{
+					*metav1.NewControllerRef(
+						owner,
+						grovecorev1beta1.SchemeGroupVersion.WithKind(apiconstants.KindPodCliqueSet),
+					),
+				},
+			},
 			Spec: resourcev1.ResourceClaimSpec{
 				Devices: resourcev1.DeviceClaim{
 					Requests: []resourcev1.DeviceRequest{{Name: "original-gpu"}},
@@ -334,9 +353,6 @@ func TestEnsureResourceClaim(t *testing.T) {
 			},
 		}
 		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(existingRC).Build()
-		owner := &grovecorev1beta1.PodCliqueSet{
-			ObjectMeta: metav1.ObjectMeta{Name: "my-pcs", Namespace: "default", UID: "pcs-uid"},
-		}
 		spec := &resourcev1.ResourceClaimTemplateSpec{
 			Spec: resourcev1.ResourceClaimSpec{
 				Devices: resourcev1.DeviceClaim{
@@ -352,11 +368,263 @@ func TestEnsureResourceClaim(t *testing.T) {
 		rc := &resourcev1.ResourceClaim{}
 		err = cl.Get(context.Background(), types.NamespacedName{Name: "my-rc", Namespace: "default"}, rc)
 		require.NoError(t, err)
+		assert.Equal(t, existingRC.UID, rc.UID)
+		assert.True(t, metav1.IsControlledBy(rc, owner))
 		assert.Equal(t, "original-gpu", rc.Spec.Devices.Requests[0].Name, "spec must not be mutated")
 		assert.Equal(t, apicommon.LabelComponentNameResourceClaim, rc.Labels[apicommon.LabelComponentKey])
 		require.Len(t, rc.OwnerReferences, 1)
 		assert.Equal(t, "my-pcs", rc.OwnerReferences[0].Name)
 	})
+}
+
+func TestEnsureResourceClaimChecksControllerOwnership(t *testing.T) {
+	t.Parallel()
+
+	owner := resourceClaimPCSGOwner()
+	currentController := *metav1.NewControllerRef(
+		owner,
+		grovecorev1beta1.SchemeGroupVersion.WithKind(apiconstants.KindPodCliqueScalingGroup),
+	)
+	previousController := currentController
+	previousController.UID = "previous-owner-uid"
+
+	nonController := currentController
+	nonController.Controller = new(false)
+	nonController.BlockOwnerDeletion = new(false)
+
+	unrelatedReference := nonController
+	unrelatedReference.Name = "unrelated"
+	unrelatedReference.UID = "unrelated-owner-uid"
+
+	testCases := []struct {
+		name            string
+		ownerReferences []metav1.OwnerReference
+		wantError       bool
+	}{
+		{
+			name:            "accepts the current controller",
+			ownerReferences: []metav1.OwnerReference{currentController},
+		},
+		{
+			name:            "accepts the current controller when its reference is not first",
+			ownerReferences: []metav1.OwnerReference{unrelatedReference, currentController},
+		},
+		{
+			name:            "rejects a previous same-name controller",
+			ownerReferences: []metav1.OwnerReference{previousController},
+			wantError:       true,
+		},
+		{
+			name:      "rejects an unowned claim",
+			wantError: true,
+		},
+		{
+			name:            "rejects a non-controller reference to the current owner",
+			ownerReferences: []metav1.OwnerReference{nonController},
+			wantError:       true,
+		},
+		{
+			name:            "does not use a non-controller reference to authorize reparenting",
+			ownerReferences: []metav1.OwnerReference{nonController, previousController},
+			wantError:       true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			scheme := newTestScheme()
+			claim := resourceClaimWithOwnerReferences(tc.ownerReferences, nil)
+			updateCalls := 0
+			cl := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(claim).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Update: func(ctx context.Context, delegate client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+						updateCalls++
+						return delegate.Update(ctx, obj, opts...)
+					},
+				}).
+				Build()
+
+			key := client.ObjectKeyFromObject(claim)
+			before := &resourcev1.ResourceClaim{}
+			require.NoError(t, cl.Get(t.Context(), key, before))
+			desiredLabels := ResourceClaimLabels("pcs")
+
+			err := EnsureResourceClaim(
+				t.Context(), cl, key.Name, key.Namespace,
+				&resourcev1.ResourceClaimTemplateSpec{}, desiredLabels, owner, scheme,
+			)
+
+			after := &resourcev1.ResourceClaim{}
+			require.NoError(t, cl.Get(t.Context(), key, after))
+			if tc.wantError {
+				require.Error(t, err)
+				assert.Zero(t, updateCalls)
+				assert.Equal(t, before, after)
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, 1, updateCalls)
+			expected := before.DeepCopy()
+			maps.Copy(expected.Labels, desiredLabels)
+			expected.ResourceVersion = after.ResourceVersion
+			assert.Equal(t, expected, after)
+		})
+	}
+}
+
+func TestEnsureResourceClaimRejectsTerminatingClaim(t *testing.T) {
+	t.Parallel()
+
+	owner := resourceClaimPCSGOwner()
+	controller := *metav1.NewControllerRef(
+		owner,
+		grovecorev1beta1.SchemeGroupVersion.WithKind(apiconstants.KindPodCliqueScalingGroup),
+	)
+	deletionTimestamp := metav1.NewTime(time.Unix(1, 0))
+	claim := resourceClaimWithOwnerReferences(
+		[]metav1.OwnerReference{controller}, &deletionTimestamp,
+	)
+	scheme := newTestScheme()
+	updateCalls := 0
+	cl := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(claim).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Update: func(ctx context.Context, delegate client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				updateCalls++
+				return delegate.Update(ctx, obj, opts...)
+			},
+		}).
+		Build()
+
+	key := client.ObjectKeyFromObject(claim)
+	before := &resourcev1.ResourceClaim{}
+	require.NoError(t, cl.Get(t.Context(), key, before))
+
+	err := EnsureResourceClaim(
+		t.Context(), cl, key.Name, key.Namespace,
+		&resourcev1.ResourceClaimTemplateSpec{}, ResourceClaimLabels("pcs"), owner, scheme,
+	)
+
+	require.Error(t, err)
+	assert.Zero(t, updateCalls)
+
+	after := &resourcev1.ResourceClaim{}
+	require.NoError(t, cl.Get(t.Context(), key, after))
+	assert.Equal(t, before, after)
+}
+
+func TestEnsureResourceClaimHandlesAlreadyExists(t *testing.T) {
+	t.Parallel()
+
+	owner := resourceClaimPCSGOwner()
+	deletionTimestamp := metav1.NewTime(time.Unix(1, 0))
+	testCases := []struct {
+		name              string
+		controllerUID     types.UID
+		deletionTimestamp *metav1.Time
+		wantError         bool
+	}{
+		{
+			name:          "updates a refetched claim controlled by the current owner",
+			controllerUID: owner.UID,
+		},
+		{
+			name:          "rejects a refetched claim controlled by the previous owner",
+			controllerUID: "previous-owner-uid",
+			wantError:     true,
+		},
+		{
+			name:              "rejects a refetched terminating claim",
+			controllerUID:     owner.UID,
+			deletionTimestamp: &deletionTimestamp,
+			wantError:         true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			controller := *metav1.NewControllerRef(
+				owner,
+				grovecorev1beta1.SchemeGroupVersion.WithKind(apiconstants.KindPodCliqueScalingGroup),
+			)
+			controller.UID = tc.controllerUID
+			claim := resourceClaimWithOwnerReferences(
+				[]metav1.OwnerReference{controller}, tc.deletionTimestamp,
+			)
+			scheme := newTestScheme()
+			baseClient := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(claim).
+				Build()
+
+			key := client.ObjectKeyFromObject(claim)
+			before := &resourcev1.ResourceClaim{}
+			require.NoError(t, baseClient.Get(t.Context(), key, before))
+
+			var (
+				getCalls                    int
+				createCalls                 int
+				updateCalls                 int
+				createReturnedAlreadyExists bool
+			)
+			cl := interceptor.NewClient(baseClient, interceptor.Funcs{
+				Get: func(ctx context.Context, delegate client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					getCalls++
+					if getCalls == 1 {
+						return apierrors.NewNotFound(
+							resourcev1.SchemeGroupVersion.WithResource("resourceclaims").GroupResource(),
+							key.Name,
+						)
+					}
+					return delegate.Get(ctx, key, obj, opts...)
+				},
+				Create: func(ctx context.Context, delegate client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					createCalls++
+					err := delegate.Create(ctx, obj, opts...)
+					createReturnedAlreadyExists = apierrors.IsAlreadyExists(err)
+					return err
+				},
+				Update: func(ctx context.Context, delegate client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					updateCalls++
+					return delegate.Update(ctx, obj, opts...)
+				},
+			})
+			desiredLabels := ResourceClaimLabels("pcs")
+
+			err := EnsureResourceClaim(
+				t.Context(), cl, key.Name, key.Namespace,
+				&resourcev1.ResourceClaimTemplateSpec{}, desiredLabels, owner, scheme,
+			)
+
+			assert.Equal(t, 2, getCalls)
+			assert.Equal(t, 1, createCalls)
+			assert.True(t, createReturnedAlreadyExists)
+
+			after := &resourcev1.ResourceClaim{}
+			require.NoError(t, baseClient.Get(t.Context(), key, after))
+			if tc.wantError {
+				require.Error(t, err)
+				assert.Zero(t, updateCalls)
+				assert.Equal(t, before, after)
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, 1, updateCalls)
+			expected := before.DeepCopy()
+			maps.Copy(expected.Labels, desiredLabels)
+			expected.ResourceVersion = after.ResourceVersion
+			assert.Equal(t, expected, after)
+		})
+	}
 }
 
 // --- EnsureResourceClaims ---
@@ -555,6 +823,36 @@ func TestCleanupStalePerReplicaRCs(t *testing.T) {
 		rc := &resourcev1.ResourceClaim{}
 		assert.NoError(t, cl.Get(context.Background(), types.NamespacedName{Name: "my-pcs-0-gpu", Namespace: "ns"}, rc))
 	})
+}
+
+func resourceClaimPCSGOwner() *grovecorev1beta1.PodCliqueScalingGroup {
+	return testutils.NewPodCliqueScalingGroupBuilder(
+		"pcs-2-workers", "default", "pcs", 2,
+	).WithOptions(func(pcsg *grovecorev1beta1.PodCliqueScalingGroup) {
+		pcsg.UID = "pcsg-uid"
+	}).Build()
+}
+
+func resourceClaimWithOwnerReferences(
+	ownerReferences []metav1.OwnerReference,
+	deletionTimestamp *metav1.Time,
+) *resourcev1.ResourceClaim {
+	return &resourcev1.ResourceClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "claim",
+			Namespace:         "default",
+			UID:               "claim-uid",
+			Labels:            map[string]string{"test.grove.io/preserve": "true"},
+			OwnerReferences:   ownerReferences,
+			Finalizers:        []string{"test.grove.io/hold"},
+			DeletionTimestamp: deletionTimestamp,
+		},
+		Spec: resourcev1.ResourceClaimSpec{
+			Devices: resourcev1.DeviceClaim{
+				Requests: []resourcev1.DeviceRequest{{Name: "original-gpu"}},
+			},
+		},
+	}
 }
 
 // Ensure ptr.To works for tests that need int pointer

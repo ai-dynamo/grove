@@ -41,6 +41,58 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
+// TestMutateCurrentGenerationRequiresGroupMaterialization verifies that the group generation advances only after its
+// resources materialize.
+func TestMutateCurrentGenerationRequiresGroupMaterialization(t *testing.T) {
+	cases := []struct {
+		name           string
+		marker         string
+		missingPCSHash bool
+		missingMember  bool
+		staleMember    bool
+		inFlight       bool
+		wantAdvance    bool
+	}{
+		{name: "fresh S1 group converges with S1 members", marker: "S1", wantAdvance: true},
+		{name: "S0 group cannot converge from S1 members", marker: "S0"},
+		{name: "unknown group cannot converge from S1 members"},
+		{name: "S1 group waits for missing member", marker: "S1", missingMember: true},
+		{name: "S1 group waits for stale member", marker: "S1", staleMember: true},
+		{name: "S1 group waits for active group update", marker: "S1", inFlight: true},
+		{name: "uninitialized PCS generation waits", marker: "S1", missingPCSHash: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			pcs := testutils.NewPodCliqueSetBuilder("pcs", "default", "uid").WithPodCliqueSetGenerationHash(new("S1")).WithScalingGroup("sg", []string{"worker"}).WithUpdateProgress(&grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: new(true)}).Build()
+			pcsg := testutils.NewPodCliqueScalingGroupBuilder("pcs-0-sg", "default", pcs.Name, 0).WithReplicas(1).WithCliqueNames([]string{"worker"}).Build()
+			pcsg.Labels[apicommon.LabelPodCliqueSetGenerationHash] = tc.marker
+			pcsg.Status.CurrentPodCliqueSetGenerationHash = new("S0")
+			pclq := markPCSGPCLQConverged(t, pcs, pcsg, testutils.NewPCSGPodCliqueBuilder("pcs-0-sg-0-worker", "default", pcs.Name, pcsg.Name, 0, 0).Build(), "S1")
+			members := []grovecorev1beta1.PodClique{*pclq}
+			if tc.missingMember {
+				members = nil
+			}
+			if tc.staleMember {
+				members[0].Status.CurrentPodCliqueSetGenerationHash = new("S0")
+			}
+			if tc.inFlight {
+				pcsg.Status.UpdateProgress = &grovecorev1beta1.PodCliqueScalingGroupUpdateProgress{}
+			}
+			if tc.missingPCSHash {
+				pcs.Status.CurrentGenerationHash = nil
+			}
+			before := pcsg.DeepCopy()
+			mutateCurrentPodCliqueSetGenerationHash(logr.Discard(), pcs, pcsg, members)
+			if tc.wantAdvance {
+				assert.Equal(t, new("S1"), pcsg.Status.CurrentPodCliqueSetGenerationHash)
+			} else {
+				assert.Equal(t, before.Status, pcsg.Status)
+			}
+		})
+	}
+}
+
 func TestComputeReplicaStatus(t *testing.T) {
 	tests := []struct {
 		name              string
@@ -355,42 +407,61 @@ func TestComputeMinAvailableBreachedConditionUpdateInProgress(t *testing.T) {
 }
 
 func TestGetPodCliquesPerPCSGReplica(t *testing.T) {
-	ctx := context.Background()
-
+	pcsgObjectMeta := metav1.ObjectMeta{Name: "test-pcsg", Namespace: "test-ns", UID: "current-pcsg-uid"}
 	tests := []struct {
-		name         string
-		objects      []client.Object
-		wantReplicas int
+		name                        string
+		objects                     []client.Object
+		wantNamesByPCSGReplicaIndex map[int][]string
 	}{
 		{
-			name: "find expected cliques",
+			name: "groups current-owner cliques by PCSG replica index",
 			objects: []client.Object{
 				testutils.NewPCSGPodCliqueBuilder("test-pcs-0-frontend-0", "test-ns", "test-pcs", "test-pcsg", 0, 0).
-					WithOwnerReference("PodCliqueScalingGroup", "test-pcsg", "").Build(),
+					WithOwnerReference(constants.KindPodCliqueScalingGroup, pcsgObjectMeta.Name, pcsgObjectMeta.UID).Build(),
 				testutils.NewPCSGPodCliqueBuilder("test-pcs-0-backend-0", "test-ns", "test-pcs", "test-pcsg", 0, 0).
-					WithOwnerReference("PodCliqueScalingGroup", "test-pcsg", "").Build(),
+					WithOwnerReference(constants.KindPodCliqueScalingGroup, pcsgObjectMeta.Name, pcsgObjectMeta.UID).Build(),
 				testutils.NewPCSGPodCliqueBuilder("test-pcs-0-frontend-1", "test-ns", "test-pcs", "test-pcsg", 0, 1).
-					WithOwnerReference("PodCliqueScalingGroup", "test-pcsg", "").Build(),
+					WithOwnerReference(constants.KindPodCliqueScalingGroup, pcsgObjectMeta.Name, pcsgObjectMeta.UID).Build(),
 			},
-			wantReplicas: 2,
+			wantNamesByPCSGReplicaIndex: map[int][]string{0: {"test-pcs-0-frontend-0", "test-pcs-0-backend-0"}, 1: {"test-pcs-0-frontend-1"}},
 		},
 		{
-			name:         "no cliques found",
-			objects:      []client.Object{},
-			wantReplicas: 0,
+			name: "excludes previous-owner cliques from the grouped inventory",
+			objects: []client.Object{
+				testutils.NewPCSGPodCliqueBuilder("old-member", "test-ns", "test-pcs", "test-pcsg", 0, 0).
+					WithOwnerReference(constants.KindPodCliqueScalingGroup, pcsgObjectMeta.Name, "previous-pcsg-uid").Build(),
+				testutils.NewPCSGPodCliqueBuilder("current-member", "test-ns", "test-pcs", "test-pcsg", 0, 1).
+					WithOwnerReference(constants.KindPodCliqueScalingGroup, pcsgObjectMeta.Name, pcsgObjectMeta.UID).Build(),
+			},
+			wantNamesByPCSGReplicaIndex: map[int][]string{1: {"current-member"}},
 		},
+		{
+			name: "does not parse replica labels of previous-owner cliques",
+			objects: []client.Object{
+				testutils.NewPCSGPodCliqueBuilder("old-member", "test-ns", "test-pcs", "test-pcsg", 0, 0).
+					WithOwnerReference(constants.KindPodCliqueScalingGroup, pcsgObjectMeta.Name, "previous-pcsg-uid").
+					WithLabels(map[string]string{apicommon.LabelPodCliqueScalingGroupReplicaIndex: "invalid"}).Build(),
+			},
+		},
+		{name: "returns no groups when no cliques exist"},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			fakeClient := testutils.SetupFakeClient(tt.objects...)
-			reconciler := &Reconciler{client: fakeClient}
-			objKey := client.ObjectKey{Name: "test-pcsg", Namespace: "test-ns"}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cl := testutils.SetupFakeClient(tc.objects...)
+			reconciler := &Reconciler{client: cl}
 
-			result, err := reconciler.getPodCliquesPerPCSGReplica(ctx, "test-pcs", objKey)
+			pclqsByPCSGReplicaIndex, err := reconciler.getPodCliquesPerPCSGReplica(t.Context(), "test-pcs", pcsgObjectMeta)
 
 			require.NoError(t, err)
-			assert.Len(t, result, tt.wantReplicas)
+			require.Len(t, pclqsByPCSGReplicaIndex, len(tc.wantNamesByPCSGReplicaIndex))
+			for pcsgReplicaIndex, wantNames := range tc.wantNamesByPCSGReplicaIndex {
+				var names []string
+				for _, pclq := range pclqsByPCSGReplicaIndex[pcsgReplicaIndex] {
+					names = append(names, pclq.Name)
+				}
+				assert.ElementsMatch(t, wantNames, names)
+			}
 		})
 	}
 }
@@ -413,7 +484,7 @@ func TestReconcileStatus(t *testing.T) {
 				pcsg := testutils.NewPodCliqueScalingGroupBuilder("test-pcsg", "test-ns", "test-pcs", 0).
 					WithReplicas(2).
 					WithCliqueNames([]string{"frontend", "backend"}).
-					WithOptions(testutils.WithPCSGObservedGeneration(1)).Build()
+					WithOptions(testutils.WithPCSGObservedGeneration(1), func(group *grovecorev1beta1.PodCliqueScalingGroup) { group.UID = "test-uid" }).Build()
 				pcs := testutils.NewPodCliqueSetBuilder("test-pcs", "test-ns", uuid.NewUUID()).
 					WithPodCliqueSetGenerationHash(&pcsGenerationHash).
 					WithScalingGroup("compute", []string{"frontend", "backend"}).
@@ -450,7 +521,7 @@ func TestReconcileStatus(t *testing.T) {
 					WithReplicas(3).
 					WithCliqueNames([]string{"worker"}).
 					WithMinAvailable(2).
-					WithOptions(testutils.WithPCSGObservedGeneration(1)).Build()
+					WithOptions(testutils.WithPCSGObservedGeneration(1), func(group *grovecorev1beta1.PodCliqueScalingGroup) { group.UID = "test-uid" }).Build()
 				pcs := testutils.NewPodCliqueSetBuilder("test-pcs", "test-ns", uuid.NewUUID()).
 					WithPodCliqueSetGenerationHash(&pcsGenerationHash).
 					WithScalingGroupConfig("compute", []string{"worker"}, 3, 2).
@@ -482,7 +553,7 @@ func TestReconcileStatus(t *testing.T) {
 				pcsg := testutils.NewPodCliqueScalingGroupBuilder("test-pcsg", "test-ns", "test-pcs", 0).
 					WithReplicas(2).
 					WithCliqueNames([]string{"frontend", "backend"}).
-					WithOptions(testutils.WithPCSGObservedGeneration(1)).Build()
+					WithOptions(testutils.WithPCSGObservedGeneration(1), func(group *grovecorev1beta1.PodCliqueScalingGroup) { group.UID = "test-uid" }).Build()
 				pcs := testutils.NewPodCliqueSetBuilder("test-pcs", "test-ns", uuid.NewUUID()).
 					WithPodCliqueSetGenerationHash(&pcsGenerationHash).
 					WithScalingGroup("compute", []string{"frontend", "backend"}).
@@ -536,6 +607,37 @@ func TestReconcileStatus(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReconcileStatusExcludesPreviousOwnerChildren(t *testing.T) {
+	pcsGenerationHash := "current-generation"
+	pcs := testutils.NewPodCliqueSetBuilder("test-pcs", "test-ns", "pcs-uid").
+		WithPodCliqueSetGenerationHash(&pcsGenerationHash).
+		WithScalingGroupConfig("compute", []string{"worker"}, 2, 1).Build()
+	pcsg := testutils.NewPodCliqueScalingGroupBuilder("test-pcs-0-compute", "test-ns", pcs.Name, 0).
+		WithReplicas(2).
+		WithCliqueNames([]string{"worker"}).
+		WithOwnerReference(constants.KindPodCliqueSet, pcs.Name, pcs.UID).
+		WithOptions(testutils.WithPCSGObservedGeneration(1), func(group *grovecorev1beta1.PodCliqueScalingGroup) { group.UID = "current-pcsg-uid" }).Build()
+	oldMember := testutils.NewPCSGPodCliqueBuilder(pcsg.Name+"-0-worker", pcsg.Namespace, pcs.Name, pcsg.Name, 0, 0).
+		WithOwnerReference(constants.KindPodCliqueScalingGroup, pcsg.Name, "previous-pcsg-uid").
+		WithOptions(testutils.WithPCLQScheduledAndAvailable()).Build()
+	currentMember := testutils.NewPCSGPodCliqueBuilder(pcsg.Name+"-1-worker", pcsg.Namespace, pcs.Name, pcsg.Name, 0, 1).
+		WithOwnerReference(constants.KindPodCliqueScalingGroup, pcsg.Name, pcsg.UID).
+		WithOptions(testutils.WithPCLQScheduledAndAvailable()).Build()
+	markPCSGPCLQConverged(t, pcs, pcsg, oldMember, pcsGenerationHash)
+	markPCSGPCLQConverged(t, pcs, pcsg, currentMember, pcsGenerationHash)
+	cl := testutils.SetupFakeClient(pcs, pcsg, oldMember, currentMember)
+	r := &Reconciler{client: cl}
+
+	result := r.reconcileStatus(t.Context(), logr.Discard(), client.ObjectKeyFromObject(pcsg))
+
+	require.False(t, result.HasErrors(), "%v", result.GetErrors())
+	require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(pcsg), pcsg))
+	assert.Equal(t, int32(2), pcsg.Status.Replicas)
+	assert.Equal(t, int32(1), pcsg.Status.ScheduledReplicas, "old-owner members must not contribute scheduled capacity")
+	assert.Equal(t, int32(1), pcsg.Status.AvailableReplicas, "old-owner members must not contribute available capacity")
+	assert.Equal(t, int32(1), pcsg.Status.UpdatedReplicas, "matching revision hashes do not establish ownership")
 }
 
 func TestReconcileStatus_EdgeCases(t *testing.T) {
@@ -865,7 +967,7 @@ func TestReconcileStatusBoundedDuringScaleDown(t *testing.T) {
 	pcsg := testutils.NewPodCliqueScalingGroupBuilder("test-pcsg", "test-ns", "test-pcs", 0).
 		WithReplicas(2).
 		WithCliqueNames([]string{"frontend", "backend"}).
-		WithOptions(testutils.WithPCSGObservedGeneration(1)).Build()
+		WithOptions(testutils.WithPCSGObservedGeneration(1), func(group *grovecorev1beta1.PodCliqueScalingGroup) { group.UID = "test-uid" }).Build()
 	pcsg.Status.UpdateProgress = &grovecorev1beta1.PodCliqueScalingGroupUpdateProgress{
 		UpdateStartedAt:            metav1.Now(),
 		PodCliqueSetGenerationHash: pcsHash,

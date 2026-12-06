@@ -104,11 +104,56 @@ type SchedulerProfile struct {
 	Config *runtime.RawExtension `json:"config,omitempty"`
 }
 
+// KaiSchedulerConfiguration defines the configuration for the kai-scheduler backend.
+//
+// The defaults match upstream KAI Scheduler. A distribution that bundles KAI under a different
+// scheduler name and label keys (for example NVIDIA Run:ai, which uses "runai-scheduler",
+// "runai/queue" and "runai/node-pool") must set the three options below to the values its KAI
+// Config uses; otherwise pods and PodGroups created by Grove are never picked up by that
+// scheduler. The profile name stays "kai-scheduler" either way, as it selects the backend.
+type KaiSchedulerConfiguration struct {
+	// SchedulerName is written to Pod.Spec.SchedulerName and is the name PodCliqueTemplateSpec
+	// podSpec.schedulerName must carry to select this backend. Defaults to "kai-scheduler".
+	// +optional
+	SchedulerName string `json:"schedulerName,omitempty"`
+
+	// QueueLabelKey is the label or annotation key on a PodCliqueSet or PodClique template that
+	// names the queue. Defaults to "kai.scheduler/queue".
+	// +optional
+	QueueLabelKey string `json:"queueLabelKey,omitempty"`
+
+	// NodePoolLabelKey is the label key KAI runtime components use to record a node pool on a
+	// PodGroup. Grove preserves it across updates. Defaults to "kai.scheduler/node-pool".
+	// +optional
+	NodePoolLabelKey string `json:"nodePoolLabelKey,omitempty"`
+}
+
 // KueueSchedulerConfiguration defines the configuration for the kueue backend.
 type KueueSchedulerConfiguration struct {
 	// UnderlyingSchedulerName is the schedulerName used after Kueue admits the Pods.
 	// +optional
 	UnderlyingSchedulerName string `json:"underlyingSchedulerName,omitempty"`
+	// EnablePodSetGroupTopology makes Kueue topology-aware scheduling pack each replica of a PodCliqueScalingGroup that
+	// has a pack constraint into one topology domain as a group, for example a leader and its workers into one rack.
+	// Grove does this by setting the same podSetGroupName on the Workload PodSets of each replica. Without it, each
+	// PodClique of the replica is packed into a domain of its own, so a leader and its workers can land in different
+	// racks. Each replica of the scaling group is its own group, so different replicas may land in different domains.
+	//
+	// Kueue can place a group only when (ai-dynamo/grove#867):
+	//   - the group has at most two PodCliques;
+	//   - if it has two, one of them has exactly one replica (the leader);
+	//   - every PodClique resolves the same constraint as the group, that is, none sets a constraint of its own that
+	//     differs from the scaling group's.
+	//
+	// When the option is enabled, a PodCliqueSet whose scaling group requires a domain (pack.required) but does not
+	// meet these conditions is rejected, so a required constraint is never silently weakened. A scaling group that
+	// only prefers a domain (pack.preferred) is admitted with a warning, and its PodCliques are placed independently.
+	// An existing PodCliqueSet admitted while the option was disabled can still be updated, with a warning, as long as
+	// the update does not introduce the violation. The PodCliqueSet-wide topology constraint is not affected: each
+	// PodClique it covers is placed independently.
+	//
+	// Defaults to false.
+	EnablePodSetGroupTopology *bool `json:"enablePodSetGroupTopology,omitempty"`
 }
 
 // KubeSchedulerConfig holds the configuration for the default scheduler.
