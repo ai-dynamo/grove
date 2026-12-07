@@ -41,8 +41,9 @@
   - [Monitoring](#monitoring)
   - [Dependencies](#dependencies)
   - [Test Plan](#test-plan)
+  - [Graduation Criteria](#graduation-criteria)
   - [Implementation Plan](#implementation-plan)
-    - [Phase 1: MinAvailable disaggregation and the <code>v1beta1</code> API (<em>Approved for implementation</em>)](#phase-1-minavailable-disaggregation-and-the-v1beta1-api-approved-for-implementation)
+    - [Phase 1: MinAvailable disaggregation and the <code>v1beta2</code> API (<em>Approved for implementation</em>)](#phase-1-minavailable-disaggregation-and-the-v1beta2-api-approved-for-implementation)
     - [Phase 2: Terminal states and restart policies (<em>Currently under review -- may undergo changes</em>)](#phase-2-terminal-states-and-restart-policies-currently-under-review----may-undergo-changes)
 - [Alternatives](#alternatives)
 - [Appendix](#appendix)
@@ -60,13 +61,13 @@ Grove today treats every workload as long-running: pods are always restarted, a 
 - it sets the size of the Minimum Viable Unit in a Coherent update;
 - it is the threshold for the `MinAvailableBreached` condition that drives gang termination.
 
-Because the field is immutable and shared, users cannot, for example, gang-schedule a full 8-pod tensor-parallel group while tolerating the loss of one pod at runtime, or roll updates in larger units than the availability floor.
+Because a single field is shared across all three roles, users cannot, for example, gang-schedule a full 8-pod tensor-parallel group while tolerating the loss of one pod at runtime, or roll updates in larger units than the availability floor.
 
 Termination and restart behaviour is likewise implicit and fixed:
 
-- **Pods can never complete.** The PodCliqueSet validating webhook forces `podSpec.restartPolicy` to `Always`, so Grove cannot run completion-aware workloads.
+- **Pods have no completion lifecycle.** Today's defaulting webhook sets an empty `podSpec.restartPolicy` to `Always`, while the validating webhook only emits a warning when a user sets another value; controllers assume every pod is long-running and do not drive completion-aware workflows.
 - **Gang termination is hard-wired.** A breached PodClique or PodCliqueScalingGroup (PCSG) recycles a PCSG replica or the whole PodCliqueSet (PCS) replica after a single global `terminationDelay` (default 4h). There is no way to opt out, cap the number of restarts, or choose which component failures matter.
-- **No Grove resource reports a terminal state.** The `PodGangFailed` and `PodGangSucceeded` phases exist in the API, but nothing drives them. Tools built on Grove (for example Dynamo, Kueue or a CI system) cannot tell whether a workload finished, failed permanently, or is still being retried.
+- **No Grove resource reports a terminal state.** The legacy `v1alpha1` `PodGangFailed` and `PodGangSucceeded` phases were never driven and were removed unused in `v1beta1`. Tools built on Grove (for example Dynamo, Kueue or a CI system) cannot tell whether a workload finished, failed permanently, or is still being retried.
 
 Kubernetes defines these semantics for containers (exit code), pods (`restartPolicy`) and Jobs (`successPolicy`, `podFailurePolicy`, `backoffLimit`), but none of them compose across Grove's three-level hierarchy of PCS → PCSG → PodClique → Pod.
 
@@ -80,9 +81,9 @@ Kubernetes defines these semantics for containers (exit code), pods (`restartPol
 - Split `MinAvailable` into `init.minReplicas` (gang scheduling), `rollingUpdate.minReplicas` (minimum update unit) and `termination.resource.availability.minReplicas` (availability floor).
 - Support completion-aware workloads by allowing `Never`/`OnFailure` pod restart policies.
 - Let one PodCliqueSet mix long-running and completion-aware resources, for example a model warm-up PodClique inside a long-running inference service.
-- Introduce the new fields in a `grove.io/v1beta1` API, and preserve today's behaviour for existing `v1alpha1` PodCliqueSets through conversion from the legacy fields.
-- Keep completed replicas and resources inspectable for a configurable `ttlAfterFinished`, then free their capacity.
-- Keep status size independent of the number of replicas.
+- Introduce the new fields in a `grove.io/v1beta2` API (building on the already-shipped `grove.io/v1beta1` API), and preserve today's behaviour for existing `v1alpha1` and `v1beta1` PodCliqueSets through conversion from the legacy fields.
+- Keep completed replicas and resources inspectable for a configurable `ttlAfterFinished`, then free their capacity without leaving permanently `Terminating` objects behind.
+- Keep resource status size independent of the number of replicas by storing per-replica runtime state in sharded RuntimeInfoShard resources.
 
 ### Non-Goals
 
@@ -90,8 +91,8 @@ Kubernetes defines these semantics for containers (exit code), pods (`restartPol
 - **Container-level restart policies or retry back-off inside a pod.** Kubernetes already handles these through the kubelet.
 - **Container-targeted PodClique replica rules.** A PodClique replica's terminal state follows its pod's phase (rule 5b); see [Alternatives](#alternatives).
 - **Suspend/resume, queueing and admission semantics.** These belong to the Kueue integration (GREP-704).
-- **Autoscaling of completion-aware resources.** Completion-aware resources reject `autoScalingConfig`/`scaleConfig` in this GREP.
-- **Deleting a completed resource itself.** `ttlAfterFinished` deletes a completed resource's children but keeps the resource object, so its terminal status stays observable. Deleting the PCS after completion is left to the user or to a higher-level controller.
+- **Scaling of completion-aware resources.** Completion-aware resources reject `autoScalingConfig`/`scaleConfig` and treat `spec.replicas` as immutable (rejecting both template edits and `/scale`) in this GREP.
+- **Deleting a completed resource itself.** `ttlAfterFinished` deletes a completed resource's children and managed objects (`PodGang`s, `PodGangMap`s, `HPA`s, `ResourceClaim`s) but keeps the resource object, so its terminal status stays observable. Deleting the PCS after completion is left to the user or to a higher-level controller.
 
 ## Abbreviations
 
@@ -141,7 +142,7 @@ Grove defines exactly two terminal states, `Succeeded` and `Failed`. A resource 
 
 `Succeeded` follows the Knative/Tekton convention for run-to-completion resources, where a single tri-state `Succeeded` condition is the terminal signal. Because a terminal resource may still be restarted, `Succeeded` alone does not say whether the outcome is final. `Completed` does: a client waits on `Completed=True` and then reads `Succeeded`. A long-running resource's `Succeeded` can only ever be `Unknown` or `False`.
 
-A replica has no status of its own. When a replica's restart limit is exhausted, Grove sets the **Completed annotation** `grove.io/completed: "true"` on all its children (rules 4c.ii, 5d.ii, 6d.ii and 7d.ii): on the pod of a PCLQ replica, on the member PCLQs of a PCSG replica, and on the standalone PCLQs and PCSGs of a PCS replica.
+A replica has no status field on its parent resource. Instead, per-replica restart counts, in-flight restart phases, and completed outcomes live in dedicated sharded RuntimeInfoShard resources (`PodCliqueSetRuntimeInfoShard`, `PodCliqueScalingGroupRuntimeInfoShard`, `PodCliqueRuntimeInfoShard`; see [Per-replica state](#per-replica-state)). While a completed replica's children are still alive during `ttlAfterFinished`, Grove also sets the **Completed annotation** `grove.io/completed: "true"` on all its immediate children (rules 4c.ii, 5d.ii, 6d.ii and 7d.ii) so descendant controllers can suppress restarts in O(1) without reading parent shards: on the pod of a PCLQ replica, on the member PCLQs of a PCSG replica, and on the standalone PCLQs and PCSGs of a PCS replica.
 
 Terminal states have two further properties:
 
@@ -164,7 +165,7 @@ Restart defaults depend on the mode:
 - An **LR** resource defaults both outcomes to `Always` at both scopes. Every failure is therefore handled where it occurs: a failed pod is recreated, and a PodClique that stays breached gang-restarts its own pods.
 - A **CA** resource defaults both outcomes to `{policy: Limit, limit: 0}`. Every terminal state completes at once, so by default a failure escalates level by level until it reaches a scope that allows a retry.
 
-Today's controllers instead recycle the PCSG replica when a member PodClique stays breached, and the PCS replica when a PCSG or standalone PodClique does. To keep that behaviour, a resource sets `resource.restart.onFailure: {policy: Limit}`, so that it completes and its parent replica restarts. Objects converted from `v1alpha1` get this setting (see [Migration from legacy fields](#migration-from-legacy-fields)). New `v1beta1` objects keep the `Always` defaults, and users configure the restart specs at each level for the escalation they want.
+Today's controllers instead recycle the PCSG replica when a member PodClique stays breached, and the PCS replica when a PCSG or standalone PodClique does. To keep that behaviour, a resource sets `resource.restart.onFailure: {policy: Limit}`, so that it completes and its parent replica restarts. Objects converted from `v1alpha1` or `v1beta1` get this setting (see [Migration from legacy fields](#migration-from-legacy-fields)). New `v1beta2` objects keep the `Always` defaults, and users configure the restart specs at each level for the escalation they want.
 
 ### Disaggregating MinAvailable
 
@@ -180,7 +181,7 @@ Defaults on PCSG and PCLQ:
 - `rollingUpdate.minReplicas` (standalone PCLQ and PCSG only, `Coherent` strategy only) defaults to `availability.minReplicas` when `availability` is set, and to `1` otherwise.
 - `availability.minReplicas` defaults to `1`.
 
-A PCS has no `init` or `rollingUpdate`, because every PCS replica is its own gang-scheduling and update unit, and its `availability.minReplicas` is fixed at `1`, because every PCS replica is its own availability unit; `updateStrategy` stays on `PodCliqueSetSpec` unchanged.
+A PCS has no `init` or `rollingUpdate`, because every PCS replica is its own gang-scheduling and update unit; `updateStrategy` stays on `PodCliqueSetSpec` unchanged. On a PCS, `availability.minReplicas` defaults to `1` and may be set to any value in `[1, spec.replicas]`, matching PCSG and PCLQ.
 
 ### Long-running and completion-aware resources
 
@@ -226,15 +227,15 @@ As an operator of a long-running inference service, I want each PCS replica to r
 
 | Risk | Mitigation |
 |---|---|
-| **LR defaults no longer escalate.** With `Always` at every level, a breached PodClique gang-restarts its own pods instead of recycling its PCSG replica as today. In a tensor-parallel group, that recreates the workers while the leader keeps running. | Objects converted from `v1alpha1`, and `v1beta1` objects created before Phase 2, get `resource.restart.onFailure: {policy: Limit}` on PCLQs and PCSGs, which keeps today's escalation. For new objects this is intended: the user guide shows how to configure restart specs for a typical disaggregated inference workload. |
+| **LR defaults no longer escalate.** With `Always` at every level, a breached PodClique gang-restarts its own pods instead of recycling its PCSG replica as today. In a tensor-parallel group, that recreates the workers while the leader keeps running. | Objects converted from `v1alpha1` or `v1beta1`, and `v1beta2` objects created before Phase 2, get `resource.restart.onFailure: {policy: Limit}` on PCLQs and PCSGs, which keeps today's escalation. For new objects this is intended: the user guide shows how to configure restart specs for a typical disaggregated inference workload. |
 | **Disruptions fail CA replicas.** An evicted, preempted or node-lost pod is externally deleted and makes its replica `Failed` (rule 5b.iii). With the CA default of no restarts, one eviction can fail a whole batch job. | This is the intended default. Users who expect disruptions set a replica `onFailure` limit, and the user guide recommends one. Not counting pods with the `DisruptionTarget` condition, as Kubernetes Job `podFailurePolicy` can, is a possible later extension. |
-| **Behaviour change for new LR objects.** A new `v1beta1` LR PodClique without `availability` never breaches, so it is never gang-terminated. Today `minAvailable` defaults to `1`, which also sets a breach threshold of one ready pod. Gang scheduling is unchanged: `init.minReplicas` defaults to `1`, as `minAvailable` does today. | This is intended: users declare the gang-scheduling and availability requirements of new objects. Objects converted from `v1alpha1` always have `availability` set (see [Migration from legacy fields](#migration-from-legacy-fields)). |
-| **Completed replicas keep holding capacity during `ttlAfterFinished`.** A completed replica's children are kept for the TTL, including the running pods of healthy siblings in a failed PCS replica. | The PCS-level default is `0s`. The TTL is best effort: a restart of an ancestor deletes the children early. |
+| **Behaviour change for new LR objects.** A new `v1beta2` LR PodClique without `availability` never breaches, so it is never gang-terminated. Today `minAvailable` defaults to `1`, which also sets a breach threshold of one ready pod. Gang scheduling is unchanged: `init.minReplicas` defaults to `1`, as `minAvailable` does today. | This is intended: users declare the gang-scheduling and availability requirements of new objects. Objects converted from `v1alpha1` or `v1beta1` always have `availability` set (see [Migration from legacy fields](#migration-from-legacy-fields)). |
+| **Completed replicas keep holding capacity during `ttlAfterFinished`.** A completed replica's children are kept for the TTL, including the running pods of healthy siblings in a failed PCS replica. | The PCS-level default is `0s`. The TTL is best effort: a restart of an ancestor, or a shorter parent `ttlAfterFinished`, deletes the children early. |
 | **Restart storms.** `Always` restarts can loop on a cluster that cannot place the gang. | Breach evaluation starts only after a PodClique's first schedule or a PCSG's or PCS's first availability (rule 3a.ii), so a gang that is never placed is never restarted. A resource-scope restart returns `MinAvailableBreached` to its awaiting state. `GangRestartInProgress` suppresses re-firing until recovery, and `Limit` gives a hard cap. |
-| **Mis-attributing Grove's own deletions as failures.** Restarts, TTL deletion, rolling updates and scale-in all delete pods, and an external deletion now fails a replica. | Grove marks the pods it deletes and excludes them from failure accounting (see [Pod deletion attribution](#pod-deletion-attribution)). |
-| **Status size and write amplification.** Per-replica state for PodCliques with thousands of pods would make status grow with replicas. | Status holds only O(1) aggregates and conditions, and per-replica transitions are reported as events. Restart counts and completion markers live on per-replica carrier objects, written only when needed (see [Per-replica state](#per-replica-state)). |
-| **Finalizers on carrier objects** can block deletion if the operator is unavailable. | The finalizer is removed during resource deletion, during an ancestor restart, and when the TTL deletes the children. Kubernetes Jobs make the same trade-off with `batch.kubernetes.io/job-tracking`. |
-| **Rollback after the `v1beta1` release.** Storage moves to `v1beta1` in the same release that introduces it, so a plain rollback to the previous release fails. | The release ships a downgrade procedure that moves storage back to `v1alpha1` first (Phase 1 step 8). It is tested end to end and documented in the release notes. Rollbacks from later releases to the `v1beta1` release are plain. |
+| **Mis-attributing Grove's own deletions as failures.** Restarts, TTL deletion, rolling updates and scale-in all delete pods, and an external deletion now fails a replica. | Grove marks the pods it deletes with `grove.io/deletion-reason` and tracks in-flight restarts and completed indices in `PodCliqueRuntimeInfoShard`, excluding them from failure accounting (see [Pod deletion attribution](#pod-deletion-attribution)). |
+| **Status size and write amplification.** Per-replica state for resources with thousands of replicas would bloat primary resource status and hit etcd's 1.5 MiB object limit. | Primary resource status holds only O(1) aggregates and conditions, and per-replica transitions are reported as events. Per-replica restart counts, in-flight restart phases and completed outcomes live in lazily created, fixed-range RuntimeInfoShard CRDs (10,000 replicas per shard), written sparsely only when state changes (see [Per-replica state](#per-replica-state)). |
+| **Additional API objects for RuntimeInfoShards.** Sharded per-replica resources add CRD objects and status writes. | Shards are created lazily only when a resource needs per-replica state (zero shards for default LR `Always` workloads), stay bounded to 1 shard per 10,000 replicas, carry controller `OwnerReference`s for automatic garbage collection, and require no finalizers on pods or child resources. |
+| **Rollback after the `v1beta2` release.** Storage moves from `v1beta1` to `v1beta2` in the same release that introduces it, so a plain rollback to a `v1beta1`-only release fails. | The release ships a downgrade procedure that moves storage back to `v1beta1` first (Phase 1 step 8). It is tested end to end and documented in the release notes. Rollbacks from later releases to the `v1beta2` release are plain. |
 | **API surface and cognitive load.** The termination spec is deep. | Every field is optional and defaulted. The user guide will lead with one example per mode. |
 
 ## Design Details
@@ -262,7 +263,7 @@ These rules are normative. The rest of this GREP refers to them by number, and [
 - **2k.** A resource or replica never moves from one terminal state to the other.
 - **2l.** A terminal resource or replica that has exhausted its restart limit is **completed**.
 - **2m.** A completed resource has the `Completed` condition set to `True`.
-- **2n.** A completed replica sets the annotation `grove.io/completed: "true"` on its immediate children (on the pod, for a PCLQ replica).
+- **2n.** A completed replica records its terminal state and completion time in its resource's RuntimeInfoShard and sets the annotation `grove.io/completed: "true"` on its live immediate children (on the pod, for a PCLQ replica) while they exist during `ttlAfterFinished`.
 
 **3. Resource terminal states**
 
@@ -284,7 +285,7 @@ A resource's terminal state is derived from the `MinAvailableBreached` and `MinS
 - **3e.** While the resource is not terminal, `MinSucceededAchieved` is `Unknown`.
 - **3f.** A terminal resource applies its resource restart policy.
   - **3f.i.** Restarting immediately recreates all its replicas.
-  - **3f.ii.** When its restart limit is exhausted, the resource's `Completed` condition is set to `True`, and Grove deletes all its replicas' children after `ttlAfterFinished`.
+  - **3f.ii.** When its restart limit is exhausted, the resource's `Completed` condition is set to `True`, and Grove deletes all its replicas' children and managed objects (`PodGang`s, `PodGangMap`s, `HPA`s, `ResourceClaim`s) after `ttlAfterFinished`. A shorter `ttlAfterFinished` on an ancestor supersedes a longer TTL on a child.
   - **3f.iii.** A terminal resource does not restart if any ancestor resource up to the PCS has `Completed=True` or the Completed annotation.
   - **3f.iv.** In every Grove resource, `spec.termination.resource.restart.onSuccess` and `spec.termination.resource.restart.onFailure` define the resource restart policy when the resource is in terminal state `Succeeded` or `Failed`, respectively.
 
@@ -298,7 +299,7 @@ A replica's terminal state is derived from the terminal states of its children.
 - **4b.** A terminal replica does not count as available.
 - **4c.** A terminal replica applies its replica restart policy.
   - **4c.i.** Restarting immediately recreates all its children.
-  - **4c.ii.** When its restart limit is exhausted, the Completed annotation is set on all its children, and Grove deletes them after `ttlAfterFinished`.
+  - **4c.ii.** When its restart limit is exhausted, the replica's terminal state and completion time are recorded in its resource's RuntimeInfoShard, the Completed annotation is set on all its live children, and Grove deletes those children after `ttlAfterFinished` (without leaving `Terminating` markers behind).
   - **4c.iii.** A terminal replica does not restart if any ancestor resource up to the PCS has `Completed=True` or the Completed annotation.
   - **4c.iv.** In every Grove resource, `spec.termination.replica.restart.onSuccess` and `spec.termination.replica.restart.onFailure` define the restart policy of a replica of the resource when the replica is in terminal state `Succeeded` or `Failed`, respectively.
 
@@ -312,7 +313,7 @@ A replica's terminal state is derived from the terminal states of its children.
 - **5c.** A terminal PCLQ replica does not count as available.
 - **5d.** A terminal PCLQ replica applies the PCLQ replica restart policy.
   - **5d.i.** Restarting deletes the pod, if it exists, and creates a new one.
-  - **5d.ii.** When the limit is exhausted, the Completed annotation is set on the pod, if it exists, and the pod is deleted after `ttlAfterFinished`. A restart of any ancestor deletes the pod earlier.
+  - **5d.ii.** When the limit is exhausted, the replica's terminal state and completion time are recorded in `PodCliqueRuntimeInfoShard`, the Completed annotation is set on the pod if it exists, and the pod is deleted cleanly after `ttlAfterFinished`. A restart of any ancestor deletes the pod earlier.
   - **5d.iii.** A standalone PCLQ replica does not recreate its pod if its PCLQ or the PCS has `Completed=True` or the Completed annotation.
   - **5d.iv.** A PCSG member PCLQ replica does not recreate its pod if its PCLQ, its PCSG or the PCS has `Completed=True` or the Completed annotation.
 - **5e.** A PCLQ's terminal state is derived from its `MinAvailableBreached` and `MinSucceededAchieved` conditions.
@@ -331,7 +332,7 @@ A replica's terminal state is derived from the terminal states of its children.
 - **6c.** A terminal PCSG replica does not count as available.
 - **6d.** A terminal PCSG replica applies the PCSG replica restart policy.
   - **6d.i.** Restarting immediately recreates all its member PCLQs.
-  - **6d.ii.** When the limit is exhausted, the Completed annotation is set on its member PCLQs, which are deleted after `ttlAfterFinished`. A restart of the PCSG, the PCS replica or the PCS deletes them earlier.
+  - **6d.ii.** When the limit is exhausted, the replica's terminal state and completion time are recorded in `PodCliqueScalingGroupRuntimeInfoShard`, the Completed annotation is set on its member PCLQs, and those member PCLQs are deleted cleanly after `ttlAfterFinished`. A restart of the PCSG, the PCS replica or the PCS deletes them earlier.
   - **6d.iii.** A PCSG replica does not restart if its PCSG or the PCS has `Completed=True` or the Completed annotation.
 - **6e.** A PCSG's terminal state is derived from its `MinAvailableBreached` and `MinSucceededAchieved` conditions.
 - **6f.** A terminal PCSG applies the PCSG resource restart policy.
@@ -348,12 +349,12 @@ A replica's terminal state is derived from the terminal states of its children.
 - **7c.** A terminal PCS replica does not count as available.
 - **7d.** A terminal PCS replica applies the PCS replica restart policy.
   - **7d.i.** Restarting immediately recreates all its standalone PCLQs and PCSGs.
-  - **7d.ii.** When the limit is exhausted, the Completed annotation is set on its standalone PCLQs and PCSGs, which are deleted after `ttlAfterFinished`. A restart of the PCS deletes them earlier.
+  - **7d.ii.** When the limit is exhausted, the replica's terminal state and completion time are recorded in `PodCliqueSetRuntimeInfoShard`, the Completed annotation is set on its standalone PCLQs and PCSGs, and those children (along with the replica's `PodGang`s, `PodGangMap`, and replica-scoped `ResourceClaim`s) are deleted cleanly after `ttlAfterFinished`. A restart of the PCS deletes them earlier.
   - **7d.iii.** A PCS replica does not restart if the PCS has `Completed=True`.
 - **7e.** A PCS's terminal state is derived from its `MinAvailableBreached` and `MinSucceededAchieved` conditions.
 - **7f.** A terminal PCS applies the PCS resource restart policy.
   - **7f.i.** Restarting immediately recreates all its replicas with their standalone PCLQs and PCSGs.
-  - **7f.ii.** When the limit is exhausted, the PCS's `Completed` condition is set to `True`, and the standalone PCLQs and PCSGs of all its replicas are deleted after `ttlAfterFinished`.
+  - **7f.ii.** When the limit is exhausted, the PCS's `Completed` condition is set to `True`, and the standalone PCLQs, PCSGs, `PodGang`s, `PodGangMap`s, `HPA`s, and `ResourceClaim`s of all its replicas are deleted after `ttlAfterFinished`.
 
 ### API changes
 
@@ -363,16 +364,23 @@ A new `termination` section is added at every level, and a new `init` section on
 - `PodCliqueScalingGroupConfig` in the PCS template, copied into `PodCliqueScalingGroupSpec`: `init` and `termination`
 - `PodCliqueSpec`, used inside `PodCliqueTemplateSpec` and copied into `PodClique`: `init` and `termination`
 
-Removed in `v1beta1`, and kept in `v1alpha1` as deprecated fields (see [Migration from legacy fields](#migration-from-legacy-fields)):
+Removed in `v1beta2`, and kept in `v1alpha1` and `v1beta1` as deprecated fields (see [Migration from legacy fields](#migration-from-legacy-fields)):
 
 - `minAvailable` on PodCliques and PCSGs, replaced by `init.minReplicas`, `rollingUpdate.minReplicas` and `availability.minReplicas`;
-- `template.terminationDelay` on the PCS, replaced by a per-component `availability.breachTolerance`;
-- the deprecated `topologyConstraint.packDomain`, at every level where it exists, replaced by `topologyConstraint.pack.required`, which is the only way to express the required domain in `v1beta1`.
+- `template.terminationDelay` on the PCS, replaced by a per-component `availability.breachTolerance`.
+
+(`topologyConstraint.packDomain` and `PodCliqueSetStatus.podGangStatuses` were already removed in `v1beta1`.)
+
+New sharded CRDs added in `v1beta2` (Phase 2) to store per-replica runtime state without growing primary resource status (see [Per-replica state](#per-replica-state)):
+
+- `PodCliqueSetRuntimeInfoShard`
+- `PodCliqueScalingGroupRuntimeInfoShard`
+- `PodCliqueRuntimeInfoShard`
 
 Update configuration stays where it is today:
 
 - `PodCliqueSetSpec.updateStrategy` is unchanged. It holds the single strategy (`RollingRecreate`, `Coherent` or `OnDelete`) for all components, and its default stays `RollingRecreate`.
-- The existing `RollingUpdateConfiguration` gains one field, `minReplicas`, the minimum update unit of a Coherent update, and its `maxUnavailable` becomes an int-or-percentage in `v1beta1`. `RollingUpdateConfiguration` is already carried by `PodCliqueTemplateSpec.rollingUpdate` (standalone PodCliques only) and `PodCliqueScalingGroupConfig.rollingUpdate`, so the change applies only to standalone PCLQs and PCSGs. A PCSG member PodClique is updated as part of its PCSG replica, as today.
+- The existing `RollingUpdateConfiguration` gains one field, `minReplicas`, the minimum update unit of a Coherent update, and its `maxUnavailable` becomes an int-or-percentage in `v1beta2`. `RollingUpdateConfiguration` is already carried by `PodCliqueTemplateSpec.rollingUpdate` (standalone PodCliques only) and `PodCliqueScalingGroupConfig.rollingUpdate`, so the change applies only to standalone PCLQs and PCSGs. A PCSG member PodClique is updated as part of its PCSG replica, as today.
 
 ```go
 // InitSpec configures the initial (and every re-) deployment of a resource's replicas.
@@ -444,8 +452,8 @@ type ResourceTerminationSpec struct {
 }
 
 type AvailabilityPolicy struct {
-	// MinReplicas is the minimum number of available replicas. Defaults to 1 on PCSG and PCLQ.
-	// On a PodCliqueSet the only allowed value is 1, since every PCS replica is a distinct availability unit.
+	// MinReplicas is the minimum number of available replicas. Defaults to 1 on PCS, PCSG and PCLQ,
+	// and must be in [1, spec.replicas].
 	// +optional
 	MinReplicas *int32 `json:"minReplicas,omitempty"`
 	// BreachTolerance is how long MinAvailableBreached may stay True before the resource is Failed.
@@ -455,8 +463,9 @@ type AvailabilityPolicy struct {
 }
 
 type CompletionPolicy struct {
-	// MinSucceeded is the number, or percentage of spec.replicas rounded up, of replicas that must have
-	// completed Succeeded for the resource to succeed. Defaults to spec.replicas.
+	// MinSucceeded is the number (in [1, spec.replicas]), or percentage of spec.replicas rounded up
+	// (in [1%, 100%]), of replicas that must have completed Succeeded for the resource to succeed.
+	// Defaults to spec.replicas.
 	// +optional
 	MinSucceeded *intstr.IntOrString `json:"minSucceeded,omitempty"`
 }
@@ -525,7 +534,7 @@ type TerminalRule struct {
 A completion-aware PCS for batch inference (Stories 2 and 3). The `model` PCSG holds the 10 instances, and its replica policies target its member clique `leader`. CA resources default to no restarts, so a failed `worker` or `leader` PodClique completes at once and fails its PCSG replica, which retries up to 3 times:
 
 ```yaml
-apiVersion: grove.io/v1beta1
+apiVersion: grove.io/v1beta2
 kind: PodCliqueSet
 metadata:
   name: batch-infer
@@ -552,10 +561,12 @@ spec:
     cliques:
       - name: leader
         spec:
+          roleName: leader
           replicas: 1
           podSpec: {restartPolicy: Never, containers: [...]}
       - name: worker
         spec:
+          roleName: worker
           replicas: 4
           podSpec: {restartPolicy: Never, containers: [...]}
 ```
@@ -602,6 +613,11 @@ Reasons:
 | `Completed` | `True` | `RestartLimitExhausted` |
 | `Completed` | `False` | `InProgress`, `Restarting`, `AncestorCompleted` |
 | `MinAvailableBreached` | `Unknown` | `AwaitingInitialSchedule` (PodClique), `AwaitingInitialAvailability` (PCSG, PCS), `UpdateInProgress` |
+| `MinSucceededAchieved` | `True` | `MinSucceededAchieved` |
+| `MinSucceededAchieved` | `False` | `MinSucceededBreached` |
+| `MinSucceededAchieved` | `Unknown` | `InProgress`, `NotConfigured` |
+| `GangRestartInProgress` | `True` | `GangRestarting` |
+| `GangRestartInProgress` | `False` | `NotInProgress` |
 
 The condition messages carry the counts, for example "8/10 replicas succeeded (minSucceeded 8)".
 
@@ -609,58 +625,116 @@ The condition messages carry the counts, for example "8/10 replicas succeeded (m
 
 Each controller already lists a replica's objects through its informer cache in every reconcile. Most per-replica state can therefore be **recomputed** rather than stored:
 
-- A replica's state (pending, running, `Succeeded`, `Failed`) follows from its children's states and the replica policies.
-- The aggregate counts in status are recomputed from those states on every reconcile.
+- A replica's live state (pending, running, `Succeeded`, `Failed`) follows from its children's states and the replica policies.
+- The aggregate counts in primary resource status (`succeededReplicas`, `failedReplicas`, `heldReplicas`, `replicaRestarts`) are recomputed on every reconcile.
 
-Only two facts must survive a reconcile and cannot be recomputed:
+Only a small set of facts must survive across reconciles and crashes and cannot be recomputed from live children alone:
 
-- **Restart count**, needed only when the replica restart policy is `Limit`.
-- **Completion**, which records that a replica has exhausted its restart limit, with which outcome, and that it must not be recreated.
+- **Restart count**, needed when the replica restart policy is `Limit`.
+- **In-flight restart phase**, needed to drive delete-and-recreate idempotently across crashes without stamping incarnation annotations on children or losing restart counts.
+- **Completion (`terminalState` and `completedAt`)**, which records that a replica has exhausted its restart limit, its outcome, when its `ttlAfterFinished` timer started, and that its index must not be recreated after its children are deleted.
 
-Both are stored on the replica's own **carrier objects** as labels and annotations, so the cost of storing them is spread across objects that already exist:
+To store these facts without growing primary resource status, without hitting etcd's 1.5 MiB per-object limit, and without leaving finalizer-pinned `Terminating` Pods or PodCliques behind, Grove introduces three sharded per-level CRDs in `grove.io/v1beta2` (Phase 2):
 
-| Replica of | Carrier objects | Existing index label |
+| Owning resource | Shard CRD | Deterministic shard name |
 |---|---|---|
-| PCLQ | The replica's pod | `grove.io/podclique-pod-index` |
-| PCSG | Every member PCLQ of the replica | `grove.io/podcliquescalinggroup-replica-index` |
-| PCS | The replica's standalone PCLQs and PCSGs, and its PodGangMap (already one per PCS replica) | `grove.io/podcliqueset-replica-index` |
+| PodCliqueSet | `PodCliqueSetRuntimeInfoShard` | `<pcs-name>-runtime-shard-<shard-no>` |
+| PodCliqueScalingGroup | `PodCliqueScalingGroupRuntimeInfoShard` | `<pcsg-name>-runtime-shard-<shard-no>` |
+| PodClique | `PodCliqueRuntimeInfoShard` | `<pclq-name>-runtime-shard-<shard-no>` |
 
-Carriers use the following keys:
+**Sharding and lazy creation.** Each shard covers a fixed, contiguous range of `10000` replica indices (`shard-0` covers `[0, 9999]`, `shard-1` covers `[10000, 19999]`, and in general `shardNo = index / 10000`), sized from `maxReplicasPerShard * runtimeInfoEntrySize` to stay well under etcd's 1.5 MiB object limit. Because the shard name is deterministic from the owning resource's name and `shardNo`, controllers look up a shard directly with `Get`. Every shard carries a controller `OwnerReference` back to its owning resource for automatic garbage collection. Shards are created **lazily** only when a resource has replica state to persist (for example, when a `Limit` restart policy applies or a replica enters a restart or completes), so default long-running workloads with `Always` policies create zero shards and incur zero extra writes.
 
-- `grove.io/replica-restart-count` (annotation) holds the restart count.
-- `grove.io/completed: "true"` (annotation) is the Completed annotation of the rules. It is set only on completed replicas, and every descendant controller reads it when checking its ancestors.
-- `grove.io/replica-terminal-state` (label, `Succeeded` or `Failed`) is set together with the Completed annotation and records the outcome, which the resource counts in `succeededReplicas` and `failedReplicas`. As a label it can be selected, so `kubectl get pods -l grove.io/replica-terminal-state=Failed` lists the completed, failed PodClique replicas.
+**Shard API shape.** All three Kinds follow the same structure (illustrated for `PodCliqueSetRuntimeInfoShard`; `PodCliqueScalingGroupRuntimeInfoShard` and `PodCliqueRuntimeInfoShard` use the same `Status` schema and level-appropriate `Spec`):
 
-When several carriers of one replica disagree after a partial write, Grove uses the highest restart count and treats the replica as completed if any carrier is marked.
+```go
+type PodCliqueSetRuntimeInfoShard struct {
+	metav1.TypeMeta   `json:",inline"`
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+	// Spec holds desired per-replica runtime metadata (extensible for future use cases such as
+	// ControllerRevision pinning and per-replica deletionCost during scale-in).
+	// +optional
+	Spec PodCliqueSetRuntimeInfoShardSpec `json:"spec,omitempty"`
+	// Status holds controller-maintained per-replica restart and completion state.
+	// +optional
+	Status PodCliqueSetRuntimeInfoShardStatus `json:"status,omitempty"`
+}
 
-**Carrying state across a restart.** A replica restart deletes the carriers and creates new ones. A crash between the deletion and the creation would lose the restart count, so the restart is done in four steps:
+type PodCliqueSetRuntimeInfoShardSpec struct {
+	// ReplicaRuntimeInfos carries optional desired runtime metadata keyed by replica index.
+	// Reserved for companion features (revision pinning, deletion cost); not populated by GREP-0877.
+	// +listType=map
+	// +listMapKey=index
+	// +optional
+	ReplicaRuntimeInfos []PodCliqueSetReplicaRuntimeInfo `json:"replicaRuntimeInfos,omitempty"`
+}
 
-1. Grove adds the `grove.io/replica-accounting` finalizer to carriers when they are created.
-2. To restart, Grove deletes the old carriers. The finalizer keeps them visible in the `Terminating` state with their annotations intact.
-3. Grove creates the new carriers stamped with `restart-count + 1`, reading the count from any carrier still `Terminating` at the same index.
-4. Grove removes the finalizer from the old carriers.
+type PodCliqueSetReplicaRuntimeInfo struct {
+	Index        int32  `json:"index"`
+	Revision     string `json:"revision,omitempty"`
+	DeletionCost *int32 `json:"deletionCost,omitempty"`
+}
 
-Each step is idempotent. Kubernetes Jobs use the same pattern: their per-index failure counter lives in a pod annotation (`batch.kubernetes.io/job-index-failure-count`), protected by the `batch.kubernetes.io/job-tracking` finalizer.
+// RuntimeInfoShardStatus is shared across PodCliqueSetRuntimeInfoShard,
+// PodCliqueScalingGroupRuntimeInfoShard and PodCliqueRuntimeInfoShard.
+type PodCliqueSetRuntimeInfoShardStatus struct {
+	// ReplicaStates is a sparse list keyed by replica index. Only replicas with a non-zero
+	// restart count, an in-flight restart, or a completed terminal state have an entry.
+	// +listType=map
+	// +listMapKey=index
+	// +optional
+	ReplicaStates []ReplicaRuntimeState `json:"replicaStates,omitempty"`
+}
 
-**Keeping completed replicas completed.** When the TTL deletes a completed replica's children, the Completed annotation would go with them, and the index would look missing, so Grove would recreate it. The carriers therefore survive as markers:
+// +kubebuilder:validation:Enum={Deleting,Creating}
+type ReplicaRestartPhase string
 
-- **PCLQ replica:** the pod is deleted, and the finalizer keeps the pod object `Terminating` with its annotation and label.
-- **PCSG replica:** the member PCLQs are deleted and their pods deleted explicitly. The finalizer keeps the PCLQ objects `Terminating`.
-- **PCS replica:** the PodGangMap is not a child of the replica, so it keeps the annotation and label while the replica's PCSGs and standalone PCLQs are deleted.
+const (
+	ReplicaRestartPhaseDeleting ReplicaRestartPhase = "Deleting"
+	ReplicaRestartPhaseCreating ReplicaRestartPhase = "Creating"
+)
 
-The markers hold no capacity. Grove removes their finalizers when an ancestor is restarted, when the resource's own TTL deletes everything, or when it is deleted.
+// +kubebuilder:validation:Enum={Succeeded,Failed}
+type ReplicaTerminalState string
 
-**Ancestor restarts reset the counters.** A gang restart of the resource, or a restart of any ancestor, deletes all carriers and recreates the replicas once the old objects are gone. Objects with deterministic names (member PCLQs, PCSGs, PodGangMaps and PodGangs) cannot be recreated before then. The new carriers start with no restart count and no Completed annotation.
+type ReplicaRuntimeState struct {
+	// Index is the replica index within the owning resource.
+	Index int32 `json:"index"`
+	// RestartCount is the number of replica restarts performed for this index.
+	// +optional
+	RestartCount int32 `json:"restartCount,omitempty"`
+	// RestartPhase tracks an in-flight replica restart across delete and recreate (Deleting -> Creating -> "").
+	// Omitted when no restart is in progress.
+	// +optional
+	RestartPhase ReplicaRestartPhase `json:"restartPhase,omitempty"`
+	// TerminalState records that this replica has exhausted its restart limit (Succeeded or Failed)
+	// and must not be recreated.
+	// +optional
+	TerminalState ReplicaTerminalState `json:"terminalState,omitempty"`
+	// CompletedAt is when TerminalState was recorded; per-replica ttlAfterFinished is measured from it.
+	// +optional
+	CompletedAt *metav1.Time `json:"completedAt,omitempty"`
+}
+```
 
-**PodGangMap as the PCS carrier.** Today's gang termination deletes the PodGangMap so the replica is rebuilt from scratch. With this GREP, a PCS replica restart instead resets the PodGangMap's entries in place and increments its annotation. The object keeps its name and identity.
+**Crash-safe replica restarts (no finalizers, no child annotations).** Because member PodCliques, standalone PodCliques, and PCSGs have deterministic names, old and new objects at the same index cannot coexist in the API server. Using `restartPhase` in the shard `Status` makes replica restarts uniform and crash-safe at all three levels (Pods, PCSG replicas, and PCS replicas) without adding incarnation annotations to children or finalizers to carriers:
 
-**Finalizer cost.** The finalizer and annotations are only written when they carry information, so the default long-running configuration adds no extra writes per pod. Grove adds them to a resource's carriers only when its replica restart policy for an outcome that can occur is `Limit`. LR replicas never succeed (LR pods use `restartPolicy: Always`, and validation forbids success through CA children alone), so only `onFailure` matters for them.
+1. **Enter restart:** before deleting any child, Grove increments `restartCount` and sets `restartPhase: Deleting` in the replica's shard `Status`.
+2. **`Deleting` phase:** Grove deletes all children of that replica (for Pods, stamping `grove.io/deletion-reason: Restart` first; for a PCS replica, also resetting/recreating its `PodGangMap`). If the controller crashes mid-delete, the next reconcile sees `restartPhase: Deleting`, finishes deleting any remaining children, and does not double-increment `restartCount`. Once zero children exist for that index, Grove transitions `restartPhase` to `Creating`.
+3. **`Creating` phase:** Grove creates all expected children for that index. If the controller crashes after creating some or all new children and before clearing `restartPhase`, the next reconcile sees `restartPhase: Creating`, creates only any still-missing children (never deleting the newly created ones), and clears `restartPhase` once all expected children exist.
+
+**Clean completion and TTL cleanup (no zombie `Terminating` objects).** When a replica exhausts its restart limit:
+
+1. Grove records `terminalState` (`Succeeded` or `Failed`) and `completedAt: now` in the replica's shard `Status`, and sets the Completed annotation `grove.io/completed: "true"` on its live immediate children so descendant controllers continue to suppress restarts in O(1) without reading parent shards.
+2. While `now < completedAt + ttlAfterFinished`, Grove keeps the children inspectable and requeues for the remaining TTL.
+3. Once `now >= completedAt + ttlAfterFinished`, if any live children remain for that index, Grove deletes them normally — with no `grove.io/replica-accounting` finalizer — so Pods, member PodCliques, standalone PodCliques, PCSGs, and owned resources such as `ResourceClaim`s are garbage-collected cleanly and zero permanently `Terminating` objects remain. Because the shard durably records `terminalState` for that index, the owning controller never recreates it, and once no live children remain the TTL step is a no-op (no separate `childrenDeleted` boolean is needed).
+
+**Ancestor and gang restarts reset the shards.** A resource gang restart or a restart of any ancestor deletes or clears the affected shards alongside the old children. The new incarnation starts with empty shards and zero restart counts. `PodGangMap` is no longer overloaded to store PCS replica restart counts.
 
 ### Pod deletion attribution
 
-Rule 5b.iii makes an externally deleted pod a `Failed` PodClique replica, so Grove has to tell its own deletions apart from external ones. Before Grove deletes a pod (replica or gang restart, TTL, scale-in or rolling update), it sets the annotation `grove.io/deletion-reason: <Restart|TTL|ScaleIn|Update>` on the pod. When a pod of a non-terminal replica disappears, or becomes `Terminating`, without that annotation, the replica becomes `Failed` and its `onFailure` policy decides whether a new pod is created. Grove's own deletions never make a replica terminal.
+Rule 5b.iii makes an externally deleted pod a `Failed` PodClique replica, so Grove has to tell its own deletions apart from external ones. Before Grove deletes a pod (replica or gang restart, TTL, scale-in or rolling update), it sets the annotation `grove.io/deletion-reason: <Restart|TTL|ScaleIn|Update>` on the pod. When a pod of a non-terminal replica becomes `Terminating` without that annotation, or an expected non-completed index has no live pod and is not in an active `restartPhase` (`Deleting` or `Creating`) in `PodCliqueRuntimeInfoShard`, the replica becomes `Failed` and its `onFailure` policy decides whether a new pod is created. Grove's own deletions never make a replica terminal.
 
-A pod can vanish without a trace, for example through force deletion or garbage collection while the operator is down. Grove then treats the index as externally deleted. This is safe with the LR default (`onFailure: Always` recreates the pod) and conservative under `Limit`, because the `grove.io/replica-accounting` finalizer is present whenever a `Limit` applies, so the pod stays visible until Grove has read it.
+If a pod vanishes without a trace — for example through force deletion (`--grace-period=0`) or garbage collection while the operator is down — the index is missing while its shard entry has neither `terminalState` nor an active `restartPhase`. Grove treats the index as externally deleted: under the LR default (`onFailure: Always`) the pod is recreated immediately; under `Limit` a restart is consumed (or the replica completes `Failed` if the limit is exhausted). Because `restartPhase` is persisted in `PodCliqueRuntimeInfoShard` *before* Grove deletes a restarting pod, a crash between deleting the old pod and creating its replacement is never mis-attributed as an external deletion.
 
 ### Semantics clarified by this GREP
 
@@ -670,7 +744,10 @@ Applying the rules to the current controllers exposes several details the rules 
 2. **Checking the ancestors.** A controller reads at most three objects from its informer cache to check rules 3f.iii and 4c.iii: the resource itself (its `Completed` condition and Completed annotation), its PCSG for a member PCLQ, and its PCS. A completed PCS replica is visible below it through the Completed annotation on its PCSGs and standalone PCLQs, and a completed PCSG replica through the annotation on its member PCLQs. No controller needs to write to objects it does not own, except for the annotation on direct children.
 3. **External pod deletion is a replica failure.** Rule 5b.iii makes the PodClique replica `Failed`, and its `onFailure` policy decides whether the pod is recreated and whether a restart is consumed. This covers eviction, preemption and node loss. Grove's own deletions are excluded (see [Pod deletion attribution](#pod-deletion-attribution)). Deleting the pod of a replica that is already terminal or completed does not change its state.
 4. **PodClique replicas follow the pod phase only.** Rule 5b maps pod phases directly to replica states, so `replica.success` and `replica.failure` are rejected on a PodClique. A pod that ends in phase `Failed`, for example after an out-of-memory kill with `restartPolicy: Never`, makes the replica `Failed`.
-5. **A CA child never reduces its LR parent's availability.** A child resource counts as available unless it is `Failed`, or its `MinAvailableBreached` is `True` or still awaiting its first schedule or availability (clarification 15). `Unknown` because of an update still counts as available. A `Succeeded` CA child therefore stays available after its pods complete. See [Mixed-mode resources](#mixed-mode-resources).
+5. **Unified child availability (LR and CA children).** A child resource's availability to its parent is defined uniformly by its mode:
+   - **CA child:** counts as available unless it has completed `Failed`. A running or `Succeeded` CA child — including after `ttlAfterFinished` deletes its pods — therefore never reduces its LR parent's availability (see [Mixed-mode resources](#mixed-mode-resources)).
+   - **LR child with `availability` set:** counts as available for `MinAvailableBreached` unless it is `Failed`, or its `MinAvailableBreached` is `True` or still in an awaiting state (clarification 15); `Unknown (UpdateInProgress)` still counts as available. For parent `availableReplicas` status counts and PCSG replica ready checks, the child must have at least `availability.minReplicas` ready replicas (while a PodClique's own `MinAvailableBreached` continues to count `readyOrStartingPods`, as today).
+   - **LR child with `availability: nil`:** its own `MinAvailableBreached` is permanently `False`, while its parent evaluates both availability and `availableReplicas` against a ready threshold of `init.minReplicas`, so a child with zero ready pods does not falsely report as available.
 6. **`MinAvailableBreached` during updates.** A non-terminal resource may have `MinAvailableBreached=True` for up to `breachTolerance` (rule 3a.i). As today, the condition is `Unknown` with reason `UpdateInProgress` while an update is in progress, which suspends the tolerance timer. A resource that has not left its awaiting state (clarification 15) keeps its awaiting reason during an update, so the update does not count as its first availability.
 7. **Rule combination.** Combining operators work at two levels:
    - within a rule, `operator` combines the targets and defaults to `And`;
@@ -681,9 +758,9 @@ Applying the rules to the current controllers exposes several details the rules 
 9. **Restart limits are per replica index** for replica restarts and per resource for gang restarts. Counters reset when an ancestor restarts.
 10. **A gang restart supersedes replica restarts.** If a resource gang-restarts, replica restarts pending in the same reconcile are dropped and no replica restart is counted. Likewise, a child whose parent replica is being recreated is deleted, and its own restart is moot.
 11. **A completed resource or replica stops managing what is below it.** Its terminal descendants are held, and its non-terminal descendants keep running, without restarts, until an ancestor restart recreates them or the TTL deletes them. This is what Story 4 needs.
-12. **The update strategy stays on the PCS, and the minimum update unit lives in `rollingUpdate`.** A Coherent update coordinates all components of a PCS replica, so `updateStrategy` remains a single PCS-level setting. `rollingUpdate.minReplicas` exists only where `rollingUpdate` does, on standalone PodCliques and PCSGs, and is only allowed when `updateStrategy.type` is `Coherent`. It is rejected under `RollingRecreate` and `OnDelete`. A PCSG member PodClique has no `rollingUpdate`. When a PCSG replica is rolled, the per-member threshold in the replica's updated and ready checks keeps today's behaviour: it is the member's legacy `minAvailable`. `v1beta1` carries that value as the member's `init.minReplicas`, which conversion sets to `minAvailable` and which defaults the same way for new objects.
-13. **TTL is inherited at defaulting time.** The defaulting webhook materializes the effective `ttlAfterFinished` into every PCSG and PCLQ from its parent, so the stored object shows it.
-14. **The ready threshold falls back to `init.minReplicas`.** A PodClique or PCSG counts as available in its parent's status (PCSG and PCS `availableReplicas`, and the PCSG replica ready check) once it has at least its ready threshold of ready replicas. The threshold is `availability.minReplicas` when `availability` is set, which equals the legacy `minAvailable` for converted objects, so status is unchanged. When `availability` is nil, the threshold is `init.minReplicas`: the resource counts as available once its gang-scheduled minimum is ready. This is the same per-member threshold that clarification 12 uses for the PCSG replica updated and ready checks.
+12. **The update strategy stays on the PCS, and the minimum update unit lives in `rollingUpdate`.** A Coherent update coordinates all components of a PCS replica, so `updateStrategy` remains a single PCS-level setting. `rollingUpdate.minReplicas` exists only where `rollingUpdate` does, on standalone PodCliques and PCSGs, and is only allowed when `updateStrategy.type` is `Coherent`. It is rejected under `RollingRecreate` and `OnDelete`. A PCSG member PodClique has no `rollingUpdate`. When a PCSG replica is rolled, the per-member threshold in the replica's updated and ready checks keeps today's behaviour: it is the member's legacy `minAvailable`. `v1beta2` carries that value as the member's `init.minReplicas`, which conversion sets to `minAvailable` and which defaults the same way for new objects.
+13. **TTL is inherited at defaulting time.** The defaulting webhook materializes the effective `ttlAfterFinished` into every PCSG and PCLQ from its parent, so the stored object shows it. A parent resource's shorter `ttlAfterFinished` supersedes a child's longer TTL when the parent completes first.
+14. **Ready threshold fallback to `init.minReplicas`.** Under the unified child availability rule of clarification 5, an LR PodClique or PCSG's ready threshold is `availability.minReplicas` when `availability` is set (matching legacy `minAvailable` for converted objects) and falls back to `init.minReplicas` when `availability` is nil. This is the same per-member threshold that clarification 12 uses for the PCSG replica updated and ready checks, and does not apply to CA children (which stay available unless `Failed`).
 15. **`MinAvailableBreached` records whether breach evaluation has started.** Rule 3a.ii is tracked in the condition itself, with no extra status field. It replaces today's `WasPCLQEverScheduled` check and `WasPCSGEverHealthy` heuristic, and applies only when `availability` is set, since otherwise the condition is permanently `False`.
     - A PodClique leaves `AwaitingInitialSchedule` once at least `init.minReplicas` of its pods are scheduled, which is today's gate. A clique that is scheduled but never becomes ready therefore still breaches and fails after `breachTolerance`. The tolerance is measured from that first schedule, while today it runs from about creation, so such a clique fails later by its scheduling wait, never earlier.
     - A PCSG or PCS leaves `AwaitingInitialAvailability` the first time it has at least `availability.minReplicas` available replicas. Unlike the 5-second grace heuristic in `WasPCSGEverHealthy`, an `Unknown` to `True` transition no longer counts as having been healthy.
@@ -697,28 +774,28 @@ Defaulting materializes explicit values into the stored object, so `kubectl get 
 
 | Field | LR resource | CA resource |
 |---|---|---|
-| `podSpec.restartPolicy` (PCLQ) | `Always` (only value allowed) | `Never` (`Never` or `OnFailure` allowed) |
-| `availability` | nil (always set on objects converted from `v1alpha1`) | nil (required) |
-| `availability.minReplicas`, `breachTolerance` | `1`, `4h` | — |
+| `podSpec.restartPolicy` (PCLQ) | `Always` (only value allowed on new `v1beta2` objects) | `Never` (`Never` or `OnFailure` allowed) |
+| `availability` | nil (always set on objects converted from `v1alpha1` or `v1beta1`) | nil (required) |
+| `availability.minReplicas`, `breachTolerance` | `1` (on PCS, PCSG and PCLQ), `4h` | — |
 | `completion` | nil (it is what makes the resource LR) | `{minSucceeded: spec.replicas}`; also filled in on every descendant of a CA resource that omits it |
 | `init.minReplicas` (PCSG and PCLQ only) | `availability.minReplicas` if set, else `1` | `spec.replicas` |
 | `rollingUpdate.minReplicas` (standalone PCLQ and PCSG only) | Under `Coherent`: `availability.minReplicas` if set, else `1`. Not allowed under other strategies | Under `Coherent`: `1` |
-| `rollingUpdate.maxUnavailable` (standalone PCLQ and PCSG only) | `rollingUpdate.minReplicas` under `Coherent`, `1` under `RollingRecreate` (as today); always an integer | Same as LR |
+| `rollingUpdate.maxUnavailable` (standalone PCLQ and PCSG only) | Resolved at runtime when nil: `rollingUpdate.minReplicas` under `Coherent`, `1` under `RollingRecreate` (as in PR #1017) | Same as LR |
 | `updateStrategy.type` (PCS only) | `RollingRecreate` (unchanged) | `RollingRecreate` (unchanged) |
-| `autoScalingConfig.minReplicas` (standalone PCLQ and PCSG, when `autoScalingConfig` is set) | `availability.minReplicas` if set, else `1`. Requests made through `v1alpha1` keep today's default of `replicas` | — (CA resources reject `autoScalingConfig`) |
+| `autoScalingConfig.minReplicas` (standalone PCLQ and PCSG, when `autoScalingConfig` is set) | `availability.minReplicas` if set, else `1` (matches `v0.2.0-beta1` defaulting to `minAvailable` in `v1alpha1` and `v1beta1`) | — (CA resources reject `autoScalingConfig`) |
 | `resource.restart`, `replica.restart` | `{onSuccess: Always, onFailure: Always}` | `{onSuccess: {Limit, 0}, onFailure: {Limit, 0}}` |
 | `RestartPolicy.limit` | `0` | `0` |
 | `ttlAfterFinished` | Inherited from the parent; `0s` on PCS | Inherited from the parent; `0s` on PCS |
 
 ### Validation
 
-- `1 ≤ availability.minReplicas ≤ init.minReplicas ≤ replicas`, and `1 ≤ rollingUpdate.minReplicas ≤ min(init.minReplicas, replicas)`. `replicas` is the template's, and these rules hold on every write. A live PodClique or PCSG can still be scaled below `init.minReplicas` through `/scale`, down to the scale guard's floor.
+- `1 ≤ availability.minReplicas ≤ init.minReplicas ≤ replicas`, and `1 ≤ rollingUpdate.minReplicas ≤ min(init.minReplicas, replicas)` on PCSG and PCLQ. On a PCS, `1 ≤ availability.minReplicas ≤ spec.replicas`. `replicas` is the template's, and these rules hold on every write. A live LR PodClique or PCSG can still be scaled below `init.minReplicas` or `rollingUpdate.minReplicas` through `/scale`, down to the scale guard's floor.
 - `autoScalingConfig.minReplicas ≥ availability.minReplicas`, or `≥ 1` when `availability` is nil (today it is `≥ minAvailable`).
-- On a PCS, `availability.minReplicas` must be `1`.
+- `completion.minSucceeded` must be an integer in `[1, spec.replicas]` or a percentage in `[1%, 100%]`.
 - The existing `RollingUpdateConfiguration` rules stay, with `minReplicas` taking the place of `minAvailable`:
   - `rollingUpdate` is rejected on a PodClique template that is a member of a PCSG.
   - `rollingUpdate.maxUnavailable` must be an integer `≥ 1` or a percentage in `[1%, 100%]`. There is no upper bound against `replicas` ([#884](https://github.com/ai-dynamo/grove/pull/884)): the live PodClique or PCSG is scaled independently of the template through `/scale`, and the controllers already cap disruption at the replicas that remain.
-  - Under `Coherent`, the resolved `rollingUpdate.maxUnavailable` must be at least `rollingUpdate.minReplicas`. This is today's `maxUnavailable ≥ minAvailable` rule. Because a percentage changes with scaling, the controllers also use `max(resolved maxUnavailable, minReplicas)` at run time.
+  - Under `Coherent`, the resolved `rollingUpdate.maxUnavailable` must be at least `rollingUpdate.minReplicas`. Admission resolves a percentage against the template's `spec.replicas`. Because a percentage changes with scaling, the controllers resolve it against the live `spec.replicas` and use `max(resolved maxUnavailable, effectiveMinReplicas)` at run time.
   - `rollingUpdate.minReplicas` is only allowed when `updateStrategy.type` is `Coherent`. It is rejected under `RollingRecreate` and under `OnDelete`, where all of `rollingUpdate` is rejected, as today.
 - `RestartPolicy.limit` is only allowed with `policy: Limit`, and must be `≥ 0`. `ttlAfterFinished` must be `≥ 0`.
 - `replica.success` and `replica.failure` are rejected on a PodClique.
@@ -728,17 +805,18 @@ Defaulting materializes explicit values into the stored object, so `kubectl get 
 - **A CA resource:**
   - rejects `availability`;
   - rejects `autoScalingConfig`/`scaleConfig`;
+  - makes `spec.replicas` immutable after creation (both PCS template edits and `/scale` subresource writes on CA PCS, PCSG and PCLQ are rejected, so `minSucceeded` thresholds and shard ranges cannot drift mid-run);
   - rejects `podSpec.restartPolicy: Always`.
-- **An LR PodClique** rejects `podSpec.restartPolicy` other than `Always`.
+- **An LR PodClique** rejects `podSpec.restartPolicy` other than `Always` on new `v1beta2` creates. Because pre-Phase-2 admission only warned and preserved explicit non-`Always` values on `v1alpha1`/`v1beta1`, existing objects converted from `v1alpha1`/`v1beta1` normalize or warn on update rather than breaking upgrades.
 - **Warnings:** a CA PCS whose resolved `resource.restart.onSuccess` is `Always` gets an admission warning that it will never complete. A CA child of an LR parent with `onSuccess: Always` at either scope gets a warning that it re-runs for as long as its parent runs.
-- **Mutable minimum fields.** `init.minReplicas`, `availability.minReplicas` and `rollingUpdate.minReplicas` can be changed in `v1beta1`. Each change is validated again against the rules above. So lowering `init.minReplicas` below `rollingUpdate.minReplicas` must lower the unit in the same edit. When `autoScalingConfig` is set, raising `availability.minReplicas` above its `minReplicas` must raise that too. When `autoScalingConfig` is nil, `availability.minReplicas` can change on its own.
-  - **`init.minReplicas`** fixes the gang shape: the PodGang minimums, the PodGangMap layout and the startup dependency counts in the pods. These cannot change in place. A change to a clique template or a PCSG config therefore recreates each PCS replica, one at a time, and starts the next only once the recreated replica is available again. This applies under every update strategy, including `OnDelete`, and is disruptive by design. Gang termination is suspended while it runs, and a recreated replica comes up at the newest pod templates.
+- **Mutable minimum fields.** `init.minReplicas`, `availability.minReplicas` and `rollingUpdate.minReplicas` can be changed independently in `v1beta2`. Each change is validated again against the rules above. So lowering `init.minReplicas` below `rollingUpdate.minReplicas` must lower the unit in the same edit. When `autoScalingConfig` is set, raising `availability.minReplicas` above its `minReplicas` must raise that too. When `autoScalingConfig` is nil, `availability.minReplicas` can change on its own.
+  - **`init.minReplicas`** fixes the gang shape: the PodGang minimums, the PodGangMap layout and the startup dependency counts in the pods. These cannot change in place. A change to a clique template or a PCSG config therefore recreates each PCS replica, one at a time, reusing the structural PCS replica recreation orchestrator introduced for mutable `minAvailable` in PR #1017, and starts the next only once the recreated replica is available again. This applies under every update strategy, including `OnDelete`, and is disruptive by design. Gang termination is suspended while it runs, and a recreated replica comes up at the newest pod templates.
   - **`availability.minReplicas`** is updated in place on every PodClique and PCSG of the template, including replicas that a `Coherent` update has not reached yet. No pod is restarted. `MinAvailableBreached` is evaluated against the new floor: raising it above what is available sets the condition `True`, and gang termination follows after `breachTolerance`. Lowering it can clear a breach.
   - **`rollingUpdate.minReplicas`** takes effect at the next `Coherent` update and is not part of any pod-template or generation hash, so changing it rolls no pods. It cannot be changed while a `Coherent` update is in progress, so that one update always uses one unit. For the same reason, `updateStrategy.type` cannot be changed away from `Coherent` while such an update is in progress.
-  - Requests made through `v1alpha1` cannot change these values, so `minAvailable` stays immutable for `v1alpha1` clients, as today.
-- **Immutable fields:** `completion` is immutable. Adding or removing `availability` is rejected, because it switches gang termination on or off for the resource. Because `rollingUpdate.minReplicas` is only allowed under `Coherent`, a request that changes `updateStrategy.type` to `Coherent` may add it (otherwise the defaulting webhook fills it in), and a request that changes it away from `Coherent` must remove it.
-- **Mutable fields:** restart specs, `breachTolerance` and `ttlAfterFinished`. `rollingUpdate.maxUnavailable` and `rollingUpdate.progressDeadline` stay mutable, as in `v1alpha1`.
-- **Scale guard:** `spec.replicas` must be `0` or `≥ availability.minReplicas` (today it is `≥ minAvailable`). When `availability` is nil, the floor is `1`, as for `autoScalingConfig.minReplicas`. The anchor `PodGroup.minReplicas` is clamped to `min(init.minReplicas, replicas)`, as non-base anchors already are.
+  - Requests made through `v1alpha1` or `v1beta1` continue to expose only `minAvailable`; changing `minAvailable` updates all three fields together through conversion and triggers PCS replica recreation as in PR #1017.
+- **Immutable fields:** `completion` is immutable, and `spec.replicas` is immutable on CA resources. Adding or removing `availability` is rejected, because it switches gang termination on or off for the resource. Because `rollingUpdate.minReplicas` is only allowed under `Coherent`, a request that changes `updateStrategy.type` to `Coherent` may add it (otherwise the defaulting webhook fills it in), and a request that changes it away from `Coherent` must remove it.
+- **Mutable fields:** restart specs, `breachTolerance` and `ttlAfterFinished`. `rollingUpdate.maxUnavailable` and `rollingUpdate.progressDeadline` stay mutable, as in `v1beta1`.
+- **Scale guard:** on LR resources, `spec.replicas` must be `0` or `≥ availability.minReplicas` (today it is `≥ minAvailable`); when `availability` is nil, the floor is `1`, as for `autoScalingConfig.minReplicas`. On CA resources, `/scale` changes are rejected. When an LR resource is scaled below `init.minReplicas`, the anchor `PodGroup.minReplicas` is clamped to `min(init.minReplicas, replicas)`, base-anchor PCSG replica indices in `PodGangMap` are drained (and re-added on scale-out), and `startsAfter` dependency counts are clamped to live gang pod counts. When an LR component is scaled below `rollingUpdate.minReplicas`, a `Coherent` update clamps its effective MVU unit to `min(rollingUpdate.minReplicas, liveReplicas)` (see [Interaction with existing features](#interaction-with-existing-features)).
 
 ### Replica state machine
 
@@ -748,6 +826,8 @@ Applies to a PCLQ replica (pod), a PCSG replica and a PCS replica.
 stateDiagram-v2
   [*] --> Pending
   Pending --> Running : ready
+  Pending --> Succeeded : success
+  Pending --> Failed : failure
   Running --> Succeeded : success
   Running --> Failed : failure
   Succeeded --> Recreating : restart
@@ -765,13 +845,13 @@ stateDiagram-v2
 |---|---|
 | created → `Pending` | The replica's children are created. Pods are schedule-gated until the PodGang exists. |
 | `Pending` → `Running` (ready) | The replica's children are available. |
-| `Running` → `Succeeded` (success) | The success policy is satisfied by children that have completed `Succeeded`. For a PCLQ replica: the pod is in phase `Succeeded`. |
-| `Running` → `Failed` (failure) | The failure policy is satisfied by children that have completed `Failed`; it takes precedence over the success policy. For a PCLQ replica: the pod is in phase `Failed`, or was deleted outside Grove. |
-| → `Recreating` (restart) | `onSuccess` or `onFailure` permits a restart and no ancestor is completed. The restart count is incremented. |
-| `Recreating` → `Pending` | The new children have been created. |
-| → `Completed` (limit exhausted) | No restart is left. The Completed annotation is set on the children. |
+| `Pending` / `Running` → `Succeeded` (success) | The success policy is satisfied by children that have completed `Succeeded` (including when the replica was never ready, such as a fast batch pod exiting 0 or a leader succeeding early). For a PCLQ replica: the pod is in phase `Succeeded`. |
+| `Pending` / `Running` → `Failed` (failure) | The failure policy is satisfied by children that have completed `Failed` (including before the replica ever became ready, such as an init failure, a startup crash with `restartPolicy: Never`, an external pod deletion while pending, or a `warmup` failure); it takes precedence over the success policy. For a PCLQ replica: the pod is in phase `Failed`, or was deleted outside Grove. |
+| → `Recreating` (restart) | `onSuccess` or `onFailure` permits a restart and no ancestor is completed. The shard records `restartCount++` and `restartPhase: Deleting`, deletes the old children, transitions to `Creating`, and creates the new children. |
+| `Recreating` → `Pending` | All new children exist and `restartPhase` is cleared in the shard. |
+| → `Completed` (limit exhausted) | No restart is left. The shard records `terminalState` and `completedAt`, and the Completed annotation is set on live children. |
 | → `Held` (ancestor completed) | An ancestor has `Completed=True` or the Completed annotation, so no restart happens. |
-| `Completed` → end (TTL) | The children are deleted after `ttlAfterFinished`; a marker is kept. |
+| `Completed` → end (TTL) | Live children are deleted cleanly after `completedAt + ttlAfterFinished` (no `Terminating` markers); the shard entry prevents recreation. |
 | `Held` → end | An ancestor restart recreates the replica, or an ancestor's TTL deletes it. |
 
 `Succeeded`, `Failed`, `Held`, `Recreating` and `Completed` are all terminal and count as unavailable (rule 4b). `Recreating` lasts only until the new children exist, after which the replica is non-terminal again (rule 2j). There is no transition between `Succeeded` and `Failed` (rule 2k). Only `Completed` replicas count towards `MinSucceededAchieved` (clarification 1).
@@ -816,7 +896,7 @@ stateDiagram-v2
 
 | State | `Succeeded` | `Completed` | `MinAvailableBreached` | `MinSucceededAchieved` | `GangRestartInProgress` |
 |---|---|---|---|---|---|
-| InProgress | `Unknown` | `False` (`InProgress`) | `False` | `Unknown` | `False` |
+| InProgress | `Unknown` | `False` (`InProgress`) | `Unknown` (`AwaitingInitialSchedule` / `AwaitingInitialAvailability` before first availability, or `UpdateInProgress` during updates), or `False` once available / when `availability` is nil | `Unknown` | `False` |
 | Breached (LR) | `Unknown` | `False` (`InProgress`) | `True` | `Unknown` | `False` |
 | Held | `True`/`False` | `False` (`AncestorCompleted`) | frozen | frozen | `False` |
 | GangRestarting | `True`/`False` | `False` (`Restarting`) | frozen | frozen | `True` |
@@ -867,32 +947,75 @@ Per reconcile, for each resource:
 
 ```text
 held = this resource, or any ancestor, has Completed=True or the grove.io/completed annotation
-if Completed:
-    if now >= CompletedAt + ttlAfterFinished: delete all replica children (once)
+
+if GangRestartInProgress=True:
+    delete all replicas' children and RuntimeInfoShards
+    if any old children or shards still exist: return (requeue until gone)
+    recreate all replicas; clear GangRestartInProgress=False
+    reset Succeeded=Unknown, MinSucceededAchieved=Unknown, and MinAvailableBreached to awaiting (if availability set)
     return
-for each replica r that is not completed:
-    if r is non-terminal:
-        r.terminal = failurePolicy(completed children) ? Failed
-                   : successPolicy(completed children) ? Succeeded : none
+
+if Completed=True:
+    if now >= CompletedAt + ttlAfterFinished:
+        if any replica children or managed objects still exist: delete them cleanly
+        return
+    # Within TTL window: keep HeldReplicas and RestartSuppressed events current for remaining replicas
+    for each replica r that is not completed in its shard:
+        if r's completed children satisfy failurePolicy or successPolicy:
+            count r in HeldReplicas; emit RestartSuppressed (if newly held)
+    requeue at CompletedAt + ttlAfterFinished
+    return
+
+for each replica r:
+    if r is completed in its shard (terminalState set):
+        if live children exist and now >= r.completedAt + ttlAfterFinished:
+            delete r's children cleanly
+        elif live children exist:
+            requeue at r.completedAt + ttlAfterFinished
+        continue
+    if r.restartPhase == Deleting:
+        delete r's children (stamping grove.io/deletion-reason: Restart on Pods)
+        if no children remain for r: set r.restartPhase = Creating
+        continue
+    if r.restartPhase == Creating:
+        create any missing children for r
+        if all expected children exist: clear r.restartPhase
+        continue
+    r.terminal = failurePolicy(completed children) ? Failed
+               : successPolicy(completed children) ? Succeeded : none
     if r.terminal:
-        if held:                          r is held (no restart)
+        if held:
+            count r in HeldReplicas; emit RestartSuppressed (no restart)
         elif restartPermitted(replica.restart, r.terminal, r.restartCount):
-                                          recreate r's children now; r.restartCount++
-        else:                             mark r's children completed; delete them after ttlAfterFinished
+            persist r.restartCount++ and r.restartPhase = Deleting in shard Status
+            delete r's children
+        else:
+            persist r.terminalState = r.terminal and r.completedAt = now in shard Status
+            set grove.io/completed: "true" on r's live children
+            if ttlAfterFinished == 0: delete r's children cleanly
+            else: requeue at r.completedAt + ttlAfterFinished
+
 availability: MinAvailableBreached from available (non-terminal, ready) replicas
-completion:   MinSucceededAchieved from completed replicas
+completion:   MinSucceededAchieved from completed replicas in shards
 resource.terminal = Failed    if MinAvailableBreached > breachTolerance or MinSucceededAchieved=False
                     Succeeded if MinSucceededAchieved=True
 if resource.terminal:
-    if held:                              Completed=False(AncestorCompleted)
-    elif restartPermitted(resource.restart):
-                                          delete and recreate all replicas; RestartCount++
-    else:                                 Completed=True; CompletedAt=now
+    if held:
+        Completed=False(AncestorCompleted)
+    elif restartPermitted(resource.restart, resource.terminal, RestartCount):
+        set GangRestartInProgress=True; RestartCount++   # incremented once on entry
+        delete all replicas' children and RuntimeInfoShards
+    else:
+        Completed=True; CompletedAt=now
+        if ttlAfterFinished == 0: delete all replicas' children and managed objects cleanly
+        else: requeue at CompletedAt + ttlAfterFinished
 ```
+
+Because deleting deterministic-named children (member PCLQs, standalone PCLQs and PCSGs) spans multiple reconciles, `GangRestartInProgress=True` acts as the multi-reconcile barrier: `RestartCount` is incremented once on entry, deletion runs until all old children and shards are gone, all replicas are recreated, and only then is `GangRestartInProgress` cleared and `MinAvailableBreached` returned to its awaiting state.
 
 ### Long-running lifecycle
 
-A disaggregated inference PCS with a standalone `frontend` and a `prefill` PCSG of `{pleader, pworker}`, all with `availability` set. Below the PCS, each resource sets `resource.restart.onFailure: {policy: Limit}`, which keeps today's escalation and is what objects converted from `v1alpha1` get:
+A disaggregated inference PCS with a standalone `frontend` and a `prefill` PCSG of `{pleader, pworker}`, all with `availability` set. Below the PCS, each resource sets `resource.restart.onFailure: {policy: Limit}`, which keeps today's escalation and is what objects converted from `v1alpha1` or `v1beta1` get:
 
 ```yaml
 cliques:
@@ -956,16 +1079,18 @@ flowchart TD
 An LR PCS for Story 5, with a CA `warmup` PodClique beside two LR serving cliques:
 
 ```yaml
-apiVersion: grove.io/v1beta1
+apiVersion: grove.io/v1beta2
 kind: PodCliqueSet
 metadata:
   name: serve
 spec:
   replicas: 2
   template:
+    cliqueStartupType: CliqueStartupTypeExplicit
     cliques:
       - name: warmup
         spec:
+          roleName: warmup
           replicas: 1
           termination:
             resource:
@@ -976,12 +1101,14 @@ spec:
           podSpec: {restartPolicy: Never, containers: [...]}
       - name: prefill
         spec:
+          roleName: prefill
           replicas: 4
           startsAfter: [warmup]
           termination: {resource: {availability: {minReplicas: 3}}}
           podSpec: {containers: [...]}
       - name: decode
         spec:
+          roleName: decode
           replicas: 4
           startsAfter: [warmup]
           termination: {resource: {availability: {minReplicas: 3}}}
@@ -990,12 +1117,12 @@ spec:
 
 A CA child inside an LR parent follows these rules:
 
-- **Availability.** A CA child counts as available unless it is `Failed`, so a completed warm-up does not trip the parent's `MinAvailableBreached`.
+- **Availability.** A CA child counts as available unless it has completed `Failed`, so a completed warm-up does not trip the parent's `MinAvailableBreached`.
 - **Terminal states.** A CA child that completes `Failed` fails the parent replica under the default failure policy, and the parent replica's restart takes over. A CA child that completes `Succeeded` never completes the parent replica, because validation forbids an LR replica from succeeding through CA children alone.
 - **No re-runs while the parent runs.** The CA default `onSuccess: {policy: Limit, limit: 0}` completes a succeeded warm-up at once. If a user sets `onSuccess: Always` on a CA child of an LR parent, the child re-runs in a loop, because its parent replica never becomes terminal. Validation warns about this.
 - **Lifetime.** A completed CA child stays completed for the life of its parent replica, and runs again when the parent replica restarts, because the new PodClique starts without the Completed condition.
-- **Startup dependencies.** A `startsAfter` dependency on a CA PodClique is met when that PodClique's `Succeeded` condition is `True`, not when its pods are ready. Its pods end as `Succeeded`, which is never ready. If the CA PodClique ends `Failed`, its dependents never start, and the parent replica fails and restarts.
-- **TTL.** The CA child's children (its pods) are deleted after its inherited `ttlAfterFinished`, while the parent keeps running. The PodClique object stays, so its `Succeeded` and `Completed` conditions remain visible.
+- **Startup dependencies.** A `startsAfter` dependency (`CliqueStartupTypeExplicit`) or preceding clique under `CliqueStartupTypeInOrder` on a CA PodClique is met when that PodClique's `Succeeded` condition is `True`, not when its pods are ready. Its pods end as `Succeeded`, which is never ready. If the CA PodClique ends `Failed`, its dependents never start, and the parent replica fails and restarts.
+- **TTL.** The CA child's children (its pods) are deleted cleanly after its inherited `ttlAfterFinished`, while the parent keeps running. The PodClique object stays, so its `Succeeded` and `Completed` conditions remain visible.
 
 For `serve`:
 
@@ -1006,36 +1133,42 @@ For `serve`:
 
 ### Interaction with existing features
 
-- **Gang scheduling:** `init.minReplicas` replaces `MinAvailable` in PodGang construction (`podgang/syncflow.go`), the bootstrap Anchor/Tail split (`podgangmap/steadystate.go`) and startup-dependency thresholds (`initcontainer.go`, `GenerateDependencyNamesForBasePodGang`). It also replaces `MinAvailable` in the Kueue scheduler backend ([#707](https://github.com/ai-dynamo/grove/pull/707)): the partial-gang rejection and the base PodGang PodGroup count (`scheduler/kueue/backend.go`). Every restart rebuilds the affected PodGangMap entries, as gang termination does today. When a CA child of an LR replica completes, Grove lowers its PodGroup's `minReplicas` in the PodGang to `0`, so replacement pods of LR siblings are not held back waiting for pods that will never return.
-- **Startup dependencies:** the init container (`operator/initc`) counts ready pods of each parent PodClique. For a CA parent it instead watches the PodClique's `Succeeded` condition, which needs `get`/`watch` on PodCliques in the init container's RBAC.
-- **Updates:** `rollingUpdate.minReplicas` replaces `MinAvailable` in `computeMVUTemplate`, `CoherentMinAvailableByComponent` and `EffectiveMaxUnavailable`, and a member's `init.minReplicas` (its legacy `minAvailable`) replaces its `MinAvailable` in the PCSG replica updated and ready checks. `EffectiveMaxUnavailable` resolves a percentage `maxUnavailable` against the live PodClique's or PCSG's `spec.replicas`. The value is resolved again on every reconcile and is not frozen for the duration of an update, so scaling during an update changes the budget, as with Deployments. Rolling updates skip completed replicas, which pick up the new revision only if they are restarted. The exception is a completed CA child of an LR replica: when an update replaces that replica and the CA child's template changed, Grove recreates the CA child at the new revision, so a warm-up runs again for a new model. This does not count as a restart.
-- **Availability status:** `MinAvailableBreached` computation in the PCLQ and PCSG status reconcilers switches from `MinAvailable` to `availability.minReplicas`, and gains the PCS level. The PCSG and PCS `availableReplicas` counts switch to the ready threshold of clarification 14.
+- **Gang scheduling:** `init.minReplicas` replaces `MinAvailable` in PodGang construction (`podgang/syncflow.go`), the bootstrap Anchor/Tail split (`podgangmap/steadystate.go`) and startup-dependency thresholds (`initcontainer.go`, `GenerateDependencyNamesForBasePodGang`). It also replaces `MinAvailable` in the Kueue scheduler backend ([#707](https://github.com/ai-dynamo/grove/pull/707)): the partial-gang rejection and the base PodGang PodGroup count (`scheduler/kueue/backend.go`). Every restart rebuilds the affected PodGangMap entries, as gang termination does today.
+  - **Scaling below `init.minReplicas`:** because the scale guard floor is `availability.minReplicas` (which may be below `init.minReplicas`), `podgangmap/steadystate.go` must support draining base-anchor PCSG replica indices when a PCSG scales below `init.minReplicas` and re-adding them on scale-out. Anchor `PodGroup.minReplicas` is clamped to `min(init.minReplicas, replicas)`, and `startsAfter` init-container thresholds are clamped to the live gang pod counts so downstream pods do not deadlock when an upstream standalone clique scales below `init.minReplicas`.
+  - **Completed CA child removal from `PodGang`:** when a CA child of an LR replica completes `Succeeded`, Grove **removes that CA child's `PodGroup` from the owning `PodGang`** (and removes its name from any `TopologyConstraintGroupConfig.PodGroupNames`, dropping empty groups) rather than setting `minReplicas: 0` (which Kueue rejects as outside `[1, count]` and Volcano clamps back to `1`). Once removed, `arePodGangMinReplicasScheduled` and `arePodGangMinReplicasReady` in `podgang/syncflow.go` automatically stop waiting on the completed CA child, and each scheduler backend updates its representation accordingly:
+    - **KAI (`scheduler/kai/backend.go`):** update the KAI `PodGroup` in place to drop the removed `SubGroup`, recompute `MinMember`, and adjust `MinSubGroup` on any parent topology subgroup.
+    - **Volcano (`scheduler/volcano/backend.go`):** update `MinMember` and remove the completed subgroup from `SubGroupPolicy`.
+    - **Kueue (`scheduler/kueue/backend.go`):** because Kueue prebuilt `Workload` `PodSet`s are immutable once admitted and dropping a `PodSet` would mark the Workload `OutOfSync`, mixed-mode workloads using the Kueue backend either schedule CA children in a separate `PodGang`/Workload from their LR siblings or rebuild the Workload when `PodGroup` membership changes (rejecting in-place `PodSet` removal on an admitted LR Workload).
+- **Startup dependencies:** the init container (`operator/initc`) counts ready pods of each parent PodClique. For a CA parent — under either `startsAfter` (`CliqueStartupTypeExplicit`) or `CliqueStartupTypeInOrder` — it instead watches the PodClique's `Succeeded` condition. `operator/internal/controller/podcliqueset/components/role/role.go` must reconcile updates to existing `Role` objects (not return early when the Role already exists) and grant `get`, `list`, and `watch` on `podcliques` in API group `grove.io`.
+- **Updates:** `rollingUpdate.minReplicas` replaces `MinAvailable` in `computeMVUTemplate`, `CoherentMinAvailableByComponent` and `EffectiveMaxUnavailable`, and a member's `init.minReplicas` (its legacy `minAvailable`) replaces its `MinAvailable` in the PCSG replica updated and ready checks. When a live component is scaled below `rollingUpdate.minReplicas` via `/scale`, `substepplanner.go` clamps its effective MVU unit to `min(rollingUpdate.minReplicas, liveReplicas)` so `numAnchorBearingSteps` does not collapse to `0`. `EffectiveMaxUnavailable` resolves a percentage `maxUnavailable` against the live PodClique's or PCSG's `spec.replicas` on every reconcile (not frozen for the duration of an update, so scaling during an update changes the budget, as with Deployments), floored at `effectiveMinReplicas` under `Coherent`. Rolling updates skip completed replicas, which pick up the new revision only if they are restarted. The exception is a completed CA child of an LR replica: when an update replaces that replica and the CA child's template changed, Grove recreates the CA child at the new revision, so a warm-up runs again for a new model. This does not count as a restart.
+- **Availability status:** `MinAvailableBreached` computation in the PCLQ and PCSG status reconcilers switches from `MinAvailable` to `availability.minReplicas`, and gains the PCS level. The PCSG and PCS `availableReplicas` counts follow the unified child availability rule of clarifications 5 and 14.
 - **Gang termination:** `gangterminate.go` and the PCSG-replica recycle in `podcliquescalinggroup/components/podclique/sync.go` become the replica-restart executors at PCS and PCSG level. They are driven by a child's `Completed` condition and the restart policies instead of firing unconditionally on a breach.
-- **External pod deletion:** the PCLQ controller already recreates missing pods. This GREP routes that through the replica's `onFailure` policy (clarification 3), so the LR default keeps today's behaviour. Grove's own deletions are excluded by the deletion-reason annotation, and completion markers stop recreation for completed replicas.
-- **TTL:** a requeue at `CompletedAt + ttlAfterFinished` for resources, and at the replica's completion time plus the TTL for replicas, deletes the children. The resource object is kept, so its terminal status stays observable.
+- **External pod deletion:** the PCLQ controller already recreates missing pods. This GREP routes that through the replica's `onFailure` policy (clarification 3), so the LR default keeps today's behaviour. Grove's own deletions are excluded by the deletion-reason annotation and `restartPhase` in `PodCliqueRuntimeInfoShard`, and `terminalState` entries in `PodCliqueRuntimeInfoShard` stop recreation for completed replicas without leaving `Terminating` pods behind.
+- **TTL:** a requeue at `CompletedAt + ttlAfterFinished` for resources, and at each completed replica's `completedAt + ttlAfterFinished` (recorded in its RuntimeInfoShard) for replicas, deletes the children cleanly. For completed resources, TTL cleanup also deletes managed objects (`PodGang`s, `PodGangMap`s, `HPA`s, and `ResourceClaim`s) so scheduler objects (KAI `PodGroup`s, Kueue `Workload`s, Volcano `PodGroup`s) are not leaked, while keeping the completed resource object itself so its terminal status stays observable. A shorter `ttlAfterFinished` on a parent resource supersedes a longer TTL on its children.
 
 ### Migration from legacy fields
 
-The new fields exist only in `grove.io/v1beta1`, and the legacy fields exist only in `grove.io/v1alpha1`, which stays served and is marked deprecated (see [Implementation Plan](#implementation-plan)). There is no object in which both sets coexist. A conversion webhook translates between the versions, so existing `v1alpha1` objects, manifests and Go clients keep working, and the operator only ever reads `v1beta1`.
+`grove.io/v1beta1` already shipped in `v0.2.0-beta1` (PR #946) as the storage version with `minAvailable`, `terminationDelay`, and integer `rollingUpdate.maxUnavailable` intact (having already removed `topologyConstraint.packDomain` and `PodCliqueSetStatus.podGangStatuses`). To avoid breaking the shipped `v1beta1` API, all new fields and breaking schema changes in this GREP are introduced in **`grove.io/v1beta2`**, while the legacy fields remain in `v1alpha1` and `v1beta1`, both of which stay served and marked deprecated (see [Implementation Plan](#implementation-plan)). There is no object in which both sets coexist. A conversion webhook translates between `v1alpha1`, `v1beta1`, and the `v1beta2` hub, so existing `v1alpha1` and `v1beta1` objects, manifests and Go clients keep working, and the operator only ever reads `v1beta2`.
 
-Converting `v1alpha1` to `v1beta1` reproduces what the API server stores today. In particular, an omitted `minAvailable` is `1`, its schema default, and a converted object always has `availability` set, so gang termination keeps firing:
+Converting `v1alpha1` or `v1beta1` to `v1beta2` reproduces what the API server stores today. In particular, an omitted `minAvailable` is `1`, its schema default, and a converted object always has `availability` set, so gang termination keeps firing:
 
-| `v1alpha1` field | `v1beta1` fields |
+| `v1alpha1` / `v1beta1` field | `v1beta2` fields |
 |---|---|
 | Standalone PCLQ `minAvailable: N` (default `1`) | `init.minReplicas: N`, `availability: {minReplicas: N}`, and `rollingUpdate.minReplicas: N` when `updateStrategy.type` is `Coherent` |
 | PCSG member PCLQ `minAvailable: N` (default `1`) | `init.minReplicas: N`, `availability: {minReplicas: N}` (members have no `rollingUpdate`) |
 | PCSG `minAvailable: N` (default `1`) | Same as a standalone PCLQ, on the PCSG |
-| `template.terminationDelay: D` (default 4h) | `availability.breachTolerance: D` on every PCLQ and PCSG in the PCS template. A `v1alpha1` PodClique or PCSG object has no `terminationDelay` of its own, so its `breachTolerance` also comes from its owning PCS's `terminationDelay`. Conversion is pure and cannot read the owning PCS, so converting the child leaves `breachTolerance` unset (unless the round-trip annotation holds it). The operator resolves the unset value from the owning PCS template, and the PCS controller writes it into the child's spec. |
+| `template.terminationDelay: D` (default 4h) | `availability.breachTolerance: D` on every PCLQ and PCSG in the PCS template. A `v1alpha1` or `v1beta1` PodClique or PCSG object has no `terminationDelay` of its own, so its `breachTolerance` also comes from its owning PCS's `terminationDelay`. Conversion is pure and cannot read the owning PCS, so converting the child leaves `breachTolerance` unset (unless the round-trip annotation holds it). The operator resolves the unset value from the owning PCS template, and the PCS controller writes it into the child's spec. |
 | `rollingUpdate.maxUnavailable: N` (`int32`) | `rollingUpdate.maxUnavailable: N` (integer form of int-or-percentage) |
-| `topologyConstraint.packDomain: X` (PCS template, clique templates and PCSG configs) | `topologyConstraint.pack.required: X`, creating `pack` if needed. The `v1alpha1` schema already forbids setting both. Converting back writes `pack.required`; the round-trip annotation restores the `packDomain` form for `v1alpha1` readers that used it. |
 | `updateStrategy`, `rollingUpdate.progressDeadline` | Unchanged |
 | (implicit gang termination) | `resource.restart.onFailure: {policy: Limit, limit: 0}` on every PCLQ and PCSG (Phase 2) |
 
-The last row makes a breached PodClique or PCSG complete and hand the failure to its parent replica, whose default `Always` restart recycles it, which reproduces today's gang termination (see [Long-running lifecycle](#long-running-lifecycle)). Converted objects are always LR, because `v1alpha1` pods are forced to `restartPolicy: Always`.
+(`v1alpha1` `topologyConstraint.packDomain` continues to convert to `topologyConstraint.pack.required`, as implemented in `v0.2.0-beta1`.)
 
-Converting `v1beta1` to `v1alpha1` is lossy, because `v1alpha1` cannot express, for example, distinct init and availability values, `availability: nil` or per-component tolerances. Grove writes the closest `v1alpha1` form, with `minAvailable` set to `init.minReplicas` and a percentage `maxUnavailable` resolved to an integer against the current `spec.replicas`, and keeps the original `v1beta1` values in the annotation `grove.io/v1beta1-conversion-data`. Converting back restores them wherever the `v1alpha1` client did not change the corresponding field.
+The last row makes a breached PodClique or PCSG complete and hand the failure to its parent replica, whose default `Always` restart recycles it, which reproduces today's gang termination (see [Long-running lifecycle](#long-running-lifecycle)). Converted objects are always LR. If a pre-existing `v1alpha1` or `v1beta1` object explicitly carried a non-`Always` `podSpec.restartPolicy` (which pre-Phase-2 admission warned on rather than rejected), conversion and Phase 2 update validation preserve upgrade compatibility rather than rejecting updates to the existing object.
 
-**Objects created at `v1beta1` before Phase 2.** Phase 1 serves `v1beta1` without restart specs, and its controllers still gang-terminate a breached PodClique or PCSG as today. Phase 2 must not change that for objects that already exist, so it gives them the same `resource.restart.onFailure: {policy: Limit, limit: 0}` that conversion gives `v1alpha1` objects. Phase 2 defaulting materializes restart specs into every object it admits, so an LR PodClique or PCSG whose `resource.restart` is unset can only predate Phase 2:
+Converting `v1beta2` to `v1beta1` or `v1alpha1` is lossy, because neither older version can express, for example, distinct init and availability values, `availability: nil`, percentage `maxUnavailable`, or per-component tolerances. Grove writes the closest `v1beta1`/`v1alpha1` form, with `minAvailable` set to `init.minReplicas` and a percentage `maxUnavailable` resolved to an integer against the current `spec.replicas`, and keeps the original `v1beta2` values in the annotation `grove.io/v1beta2-conversion-data`. Converting back restores them wherever the older-version client did not change the corresponding field.
+
+**Objects created at `v1beta2` before Phase 2.** Phase 1 serves `v1beta2` without restart specs, and its controllers still gang-terminate a breached PodClique or PCSG as today. Phase 2 must not change that for objects that already exist, so it gives them the same `resource.restart.onFailure: {policy: Limit, limit: 0}` that conversion gives `v1alpha1` and `v1beta1` objects. Phase 2 defaulting materializes restart specs into every object it admits, so an LR PodClique or PCSG whose `resource.restart` is unset can only predate Phase 2:
 
 - **Controllers** treat an unset `resource.restart` on an LR PodClique or PCSG as `{onFailure: {policy: Limit, limit: 0}}`. Today's escalation is therefore kept from the first reconcile after the upgrade.
 - **The defaulting webhook** fills in the LR default `Always` only on create. On update, if the stored object has no `resource.restart` at that level, it fills in `onFailure: {policy: Limit, limit: 0}`, so that a later edit by the user does not change the behaviour.
@@ -1043,13 +1176,13 @@ Converting `v1beta1` to `v1alpha1` is lossy, because `v1alpha1` cannot express, 
 
 Replica-scope restarts keep their LR default `Always` for these objects, which matches today's pod recreation and replica recycling.
 
-`v1beta1` becomes the storage version in the same release that introduces it. `v1alpha1` is served for two more releases after that, and removed in the third through the GREP-436 CRD upgrader (see [Implementation Plan](#implementation-plan)).
+`v1beta2` becomes the storage version in the same release that introduces it. `v1alpha1` remains served and deprecated on its existing retirement schedule, and `v1beta1` is marked deprecated, served for two more releases after the `v1beta2` storage migration, and removed in the third through the GREP-436 CRD upgrader (see [Implementation Plan](#implementation-plan)).
 
 ### Update policy defaults
 
-- **Default policy.** `PodCliqueSetSpec.updateStrategy` is not changed by this GREP. `updateStrategy.type` keeps its `RollingRecreate` default (GREP-393) and its `Coherent` and `OnDelete` (GREP-291) values, in both `v1alpha1` and `v1beta1`.
+- **Default policy.** `PodCliqueSetSpec.updateStrategy` is not changed by this GREP. `updateStrategy.type` keeps its `RollingRecreate` default (GREP-393) and its `Coherent` and `OnDelete` (GREP-291) values, in `v1alpha1`, `v1beta1`, and `v1beta2`.
 - **Minimum update unit.** `rollingUpdate.minReplicas` is only allowed when `updateStrategy.type` is `Coherent`, where it sizes each component's share of the Minimum Viable Unit. It is rejected under `RollingRecreate` and `OnDelete` (see [Validation](#validation)).
-- **Disruption budget.** `rollingUpdate.maxUnavailable` accepts an integer or a percentage of the live component's `spec.replicas` in `v1beta1`. Its defaults are unchanged.
+- **Disruption budget.** `rollingUpdate.maxUnavailable` accepts an integer or a percentage of the live component's `spec.replicas` in `v1beta2`. Its runtime defaults (nil resolved to `rollingUpdate.minReplicas` under `Coherent` and `1` under `RollingRecreate`, as in PR #1017) are unchanged.
 
 ### Open Questions
 
@@ -1066,7 +1199,7 @@ Replica-scope restarts keep their LR default `Always` for these objects, which m
 
 A client waits for the outcome with `kubectl wait pcs/batch-infer --for=condition=Completed`, then reads `Succeeded`.
 
-**Per-replica inspection:** completed replicas are selectable by the `grove.io/replica-terminal-state` label on their carrier objects. For example, `kubectl get pclq -l grove.io/podcliquescalinggroup=batch-infer-0-model,grove.io/replica-terminal-state=Failed` lists the member PodCliques of the `model` replicas that completed `Failed`. Restart counts are read from the `grove.io/replica-restart-count` annotation.
+**Per-replica inspection:** completed replicas, their `completedAt` timestamps, in-flight `restartPhase`, and restart counts are inspected directly on the resource's RuntimeInfoShard objects (`PodCliqueSetRuntimeInfoShard`, `PodCliqueScalingGroupRuntimeInfoShard`, `PodCliqueRuntimeInfoShard`). For example, `kubectl get podcliquescalinggroupruntimeinfoshards batch-infer-0-model-runtime-shard-0 -o yaml` shows the sparse `status.replicaStates` entries for replicas of `batch-infer-0-model` that have restarted or completed.
 
 **Events** on the owning resource:
 
@@ -1088,161 +1221,183 @@ A client waits for the outcome with `kubectl wait pcs/batch-infer --for=conditio
 - `grove_replica_restarts_total{kind,terminal_state}` (counter)
 - `grove_gang_restarts_total{kind}` (counter)
 - `grove_restarts_suppressed_total{kind}` (counter)
-- `grove_min_available_breached{kind,namespace,name}` (gauge)
+- `grove_min_available_breached{kind,namespace,name}` (gauge; emitted only for LR resources with `availability` configured, and its label series is deleted when the resource is deleted to bound Prometheus cardinality)
 - `grove_time_to_completed_seconds{kind,terminal_state}` (histogram, measured from creation or last restart)
 
 ### Dependencies
 
 - GREP-393 (Coherent rolling updates) for the MVU and PodGangMap machinery that `rollingUpdate.minReplicas` and `init.minReplicas` plug into.
-- GREP-436 (CRD upgrader) for removing `v1alpha1`, and with it the legacy fields, after the deprecation window.
+- GREP-436 (CRD upgrader) for removing deprecated versions (`v1alpha1`, and later `v1beta1`) after their deprecation windows.
 
 ### Test Plan
 
 **Unit tests:**
 
 - Defaults, including TTL inheritance and the PCS-level values.
-- `v1alpha1` ↔ `v1beta1` conversion: one case per row of the conversion table, including omitted fields (`minAvailable` → `1`, `terminationDelay` → `4h`), and round-trip fuzzing with the conversion annotation.
+- `v1alpha1` ↔ `v1beta2` and `v1beta1` ↔ `v1beta2` conversion: one case per row of the conversion table, including omitted fields (`minAvailable` → `1`, `terminationDelay` → `4h`), and round-trip fuzzing with `grove.io/v1beta2-conversion-data`.
 - Every validation rule listed above, including:
   - mode inheritance, the CA ban on `availability`, and the check that an LR replica cannot succeed through CA children alone;
+  - `completion.minSucceeded` bounds (`[1, spec.replicas]` and `[1%, 100%]`) and `spec.replicas` immutability on CA resources;
   - rejection of replica policies on a PodClique;
-  - the PCS-level value of `1` for `availability.minReplicas`;
+  - PCS-level `availability.minReplicas` in `[1, spec.replicas]`;
   - immutability;
-  - scale-guard changes.
+  - scale-guard changes (including CA `/scale` rejection and LR scaling below `init.minReplicas` / `rollingUpdate.minReplicas`).
 - The rule evaluator: And/Or targets, And/Or across rules (including the `Or` default), failure precedence, scaled-to-zero children, and only completed children counted.
 - `MinSucceededAchieved` arithmetic with integer and percentage values, counting only completed replicas, including early failure.
-- Restart suppression: a terminal resource or replica is held when any ancestor has `Completed=True` or the Completed annotation, at every depth.
-- `Succeeded` and `Completed` transitions, sticky terminal states, and frozen conditions while terminal.
-- Restart permission and counter accounting (per index, reset on ancestor restart), and a gang restart superseding replica restarts.
-- Completion markers prevent a replica from being recreated, and are released on an ancestor restart or TTL deletion.
-- External pod deletion fails the replica and consumes a restart under `Limit`; Grove's own deletions (restart, TTL, scale-in, update) do not.
+- Restart suppression: a terminal resource or replica is held when any ancestor has `Completed=True` or the Completed annotation, at every depth, including `HeldReplicas` updates while a completed resource is within its TTL window.
+- `Succeeded`, `Completed`, and `GangRestartInProgress` transitions (including multi-reconcile gang restarts and `Pending` → `Failed`/`Succeeded` replica transitions), sticky terminal states, and frozen conditions while terminal.
+- RuntimeInfoShard accounting: shard index calculation (`index / 10000`), lazy shard creation, 2-phase `restartPhase` (`Deleting` → `Creating` → idle) crash recovery across Pods and deterministic-named member PCLQs / standalone PCLQs / PCSGs, counter reset on gang/ancestor restart, and clean TTL deletion with zero `Terminating` objects.
+- External pod deletion fails the replica and consumes a restart under `Limit`; Grove's own deletions (restart, TTL, scale-in, update) and pods in an active `restartPhase` do not.
+- Removal of completed CA child `PodGroup`s from `PodGang` (and `TopologyConstraintGroupConfig`), plus KAI, Volcano and Kueue backend handling.
 
 **Envtest:** propagation of `Completed` upwards and of restart suppression downwards across the PCLQ → PCSG → PCS reconcilers, without a scheduler.
 
 **E2E** (extending `operator/e2e/tests`):
 
-- **Equivalence:** `gang_termination_test.go` and `scaleguard_test.go` pass unchanged with `v1alpha1` manifests, and again with the equivalent `v1beta1` manifests.
+- **Equivalence:** `gang_termination_test.go` and `scaleguard_test.go` pass unchanged with `v1alpha1` and `v1beta1` manifests, and again with the equivalent `v1beta2` manifests.
 - **Long-running:**
   - pod eviction fails the PodClique replica and is replaced through the default `onFailure: Always`;
   - a sustained PCLQ breach with `resource.restart.onFailure: {policy: Limit}` leads to a PCSG replica restart;
   - a sustained PCLQ breach with the default `Always` gang-restarts only that PCLQ;
   - a sustained PCSG breach with `Limit` leads to a PCS replica restart;
-  - `replica.restart.onFailure: {policy: Limit, limit: 0}` with `ttlAfterFinished: 4h` keeps a failed PCS replica in place, with no restarts inside it, then deletes it, without recreating it;
+  - a multi-replica PCS with `availability.minReplicas > 1` breaches and completes `Failed` when too many PCS replicas fail;
+  - `replica.restart.onFailure: {policy: Limit, limit: 0}` with `ttlAfterFinished: 4h` keeps a failed PCS replica in place, with no restarts inside it, then deletes it cleanly (no `Terminating` leftovers), without recreating it;
   - startup gating is respected;
   - the PCS `Succeeded` condition stays `Unknown`.
 - **Completion-aware:**
   - success with `minSucceeded` below 100%;
   - early failure;
   - a leader-only success rule;
-  - the default of no restarts, and `Limit` exhaustion;
+  - the default of no restarts, and `Limit` exhaustion (verifying restart counts and terminal states in the RuntimeInfoShards and clean deletion after TTL with zero `Terminating` Pods/PCLQs);
   - an evicted pod fails its replica under the default;
   - resource `onSuccess: Always` re-runs the workload;
-  - `ttlAfterFinished` of `0s` and of a non-zero value, and early deletion when an ancestor restarts within the window;
+  - `ttlAfterFinished` of `0s` and of a non-zero value (verifying `PodGang`s, `PodGangMap`s, `HPA`s and `ResourceClaim`s are also cleaned up), and early deletion when an ancestor restarts within the window;
   - `kubectl wait --for=condition=Completed`.
 - **Mixed mode:**
-  - LR cliques start only after a CA warm-up clique succeeds;
+  - LR cliques start only after a CA warm-up clique succeeds (tested with both `CliqueStartupTypeExplicit` / `startsAfter` and `CliqueStartupTypeInOrder`);
   - a completed warm-up does not change the replica's availability;
   - a failed warm-up fails and recreates the PCS replica;
   - a PCS replica restart re-runs the warm-up;
-  - LR pod replacements are scheduled after the warm-up's pods are deleted.
-- **Updates:** Coherent updates use `rollingUpdate.minReplicas` while availability uses a lower `availability.minReplicas`; percentage `maxUnavailable` is resolved and rounded correctly, including after scaling and after scaling during an update; `rollingUpdate.minReplicas` is rejected under `RollingRecreate` and `OnDelete`, is filled in when switching to `Coherent`, and must be removed when switching away from it; completed replicas are skipped.
-- **Mutable minimum fields:** changing `init.minReplicas` recreates PCS replicas one at a time under every strategy, and the new PodGangs and startup dependency counts use the new value; changing `availability.minReplicas` restarts no pod, and raising it above the ready pods gang-terminates after `breachTolerance`; changing `rollingUpdate.minReplicas` rolls no pods, applies to the next `Coherent` update, and is rejected while one is in progress; `v1alpha1` requests cannot change any of them; the upgrade recreates no replica.
+  - after the warm-up completes and its `PodGroup` is removed from the `PodGang`, LR pod replacements schedule cleanly across supported scheduler backends.
+- **Updates and scaling:** Coherent updates use `rollingUpdate.minReplicas` while availability uses a lower `availability.minReplicas`; scaling an LR PCSG or standalone PCLQ below `init.minReplicas` or `rollingUpdate.minReplicas` drains base-anchor indices and clamps MVU/dependency counts cleanly; percentage `maxUnavailable` is resolved and rounded correctly, including after scaling and after scaling during an update; `rollingUpdate.minReplicas` is rejected under `RollingRecreate` and `OnDelete`, is filled in when switching to `Coherent`, and must be removed when switching away from it; completed replicas are skipped.
+- **Mutable minimum fields:** changing `init.minReplicas` recreates PCS replicas one at a time under every strategy, and the new PodGangs and startup dependency counts use the new value; changing `availability.minReplicas` restarts no pod, and raising it above the ready pods gang-terminates after `breachTolerance`; changing `rollingUpdate.minReplicas` rolls no pods, applies to the next `Coherent` update, and is rejected while one is in progress; `v1alpha1` and `v1beta1` `minAvailable` updates continue to map cleanly through conversion; the upgrade recreates no replica.
 
 A dedicated sub-issue of [#877](https://github.com/ai-dynamo/grove/issues/877) will track the detailed e2e scenario matrix.
 
+### Graduation Criteria
+
+- **Alpha (Phase 1 `v1beta2` release + initial Phase 2 behind feature implementation):**
+  - `grove.io/v1beta2` API (Phase 1 `MinAvailable` disaggregation) served and stored alongside deprecated `v1alpha1` and `v1beta1`, with full conversion, upgrade, and downgrade-to-`v1beta1` e2e coverage.
+  - Phase 2 termination policies, restart policies, and the three sharded RuntimeInfoShard CRDs implemented with unit, envtest, and e2e coverage for LR, CA, and mixed-mode lifecycles.
+- **Beta (`grove.io/v1beta2` feature-complete):**
+  - Phase 1 and Phase 2 API schemas stable with no breaking field changes across at least two releases.
+  - Mixed-mode `PodGroup` removal verified across supported scheduler backends (default, KAI, Volcano, Kueue).
+  - User guides, API reference, monitoring dashboards/alerts, and migration guides published; `v1alpha1` retired on schedule and `v1beta1` deprecation warning active.
+- **GA (`grove.io/v1`):**
+  - Validated in production deployments for both long-running disaggregated inference and completion-aware batch workloads, including large-scale clusters exercising sharded RuntimeInfoShards.
+  - At least two releases between Beta feature-completeness and GA with no unresolved critical lifecycle or scalability issues.
+  - `v1beta1` retired via GREP-436 CRD upgrader after its deprecation window.
+
 ### Implementation Plan
 
-The GREP is delivered in two phases. Phase 1 changes no behaviour for existing workloads. Phase 2 adds fields to the `v1beta1` API that Phase 1 introduces, without breaking it.
+The GREP is delivered in two phases. Phase 1 changes no behaviour for existing workloads. Phase 2 adds optional fields and the RuntimeInfoShard CRDs to the `v1beta2` API that Phase 1 introduces, without breaking it.
 
-#### Phase 1: MinAvailable disaggregation and the `v1beta1` API (_Approved for implementation_)
+#### Phase 1: MinAvailable disaggregation and the `v1beta2` API (_Approved for implementation_)
 
-Phase 1 ships in a single release. Steps 1–8 and 10 may land as one PR whose commits follow the step order below, provided that each commit builds and passes the unit tests on its own. Keeping the steps as separate commits keeps the mechanical import switch (step 3) apart from the semantic changes, so the PR can be reviewed and bisected step by step. The release is cut once the PR merges.
+Phase 1 ships in a single release, building on `grove.io/v1beta1` (PR #946 / `v0.2.0-beta1`) and structural PCS replica recreation for mutable `minAvailable` (PR #1017). Steps 1–8 and 10 may land as one PR whose commits follow the step order below, provided that each commit builds and passes the unit tests on its own. Keeping the steps as separate commits keeps the mechanical import switch (step 3) apart from the semantic changes, so the PR can be reviewed and bisected step by step. The release is cut once the PR merges.
 
-1. **Accessor layer.** Route every read of `MinAvailable` and `terminationDelay` in the operator through purpose-named helpers for gang scheduling, update unit, availability threshold and breach tolerance. On `v1alpha1` they return today's values, so behaviour is unchanged, and every call site is classified by purpose.
-2. **`grove.io/v1beta1` plumbing.**
-   - Add a `v1beta1` package for all `grove.io` kinds (PodCliqueSet, PodClique, PodCliqueScalingGroup, PodGangMap and ClusterTopologyBinding), initially identical to `v1alpha1`, with `v1beta1` as the conversion hub.
-   - Serve both versions from multi-version CRDs, with storage still at `v1alpha1`.
+1. **Accessor layer.** Route every read of `MinAvailable` and `terminationDelay` in the operator through purpose-named helpers for gang scheduling, update unit, availability threshold and breach tolerance. On `v1beta1` they return today's values, so behaviour is unchanged, and every call site is classified by purpose.
+2. **`grove.io/v1beta2` plumbing.**
+   - Add a `v1beta2` package for all `grove.io` kinds (PodCliqueSet, PodClique, PodCliqueScalingGroup, PodGangMap and ClusterTopologyBinding), initially identical to `v1beta1`, with `v1beta2` as the conversion hub.
+   - Serve `v1alpha1`, `v1beta1`, and `v1beta2` from multi-version CRDs, with storage still at `v1beta1` in the shipped manifests (keeping `v1alpha1` deprecated and marking `v1beta1` deprecated).
    - Serve `/convert` from the operator's webhook server, with `caBundle` injection in both certificate modes and the RBAC that needs.
-   - Only the PodCliqueSet, PodClique and PodCliqueScalingGroup CRDs use webhook conversion, because their schemas differ between versions. All CRDs stay in the chart's `crds/` directory, as in GREP-436, which cannot be templated with the release namespace. So the three CRDs ship with a fail-closed `spec.conversion`: the `Webhook` strategy, addressed at the operator Service of the default install, without a `caBundle`. Until it is corrected, conversion requests fail instead of silently pruning fields, as `strategy: None` would.
-   - The `crdInstaller`, when enabled, points the address at the operator's namespace as it applies the CRDs. The operator does the same on startup, before its manager starts, and re-applies it periodically, so that re-applying the CRD manifests does not leave conversion broken. It refuses to start if a CRD does not serve `v1beta1`. cert-controller injects the `caBundle` in `auto` mode, and the operator copies the provided CA into the CRDs in `manual` mode.
+   - Only the PodCliqueSet, PodClique and PodCliqueScalingGroup CRDs use webhook conversion, because their schemas differ between `v1beta1`/`v1alpha1` and `v1beta2` (expanding webhook conversion beyond `PodCliqueSet`-only in `v0.2.0-beta1`). All CRDs stay in the chart's `crds/` directory, as in GREP-436, which cannot be templated with the release namespace. So the three CRDs ship with a fail-closed `spec.conversion`: the `Webhook` strategy, addressed at the operator Service of the default install, without a `caBundle`. Until it is corrected, conversion requests fail instead of silently pruning fields, as `strategy: None` would.
+   - The `crdInstaller`, when enabled, points the address at the operator's namespace as it applies the CRDs. The operator does the same on startup, before its manager starts, and re-applies it periodically, so that re-applying the CRD manifests does not leave conversion broken. It refuses to start if a CRD does not serve `v1beta2`. cert-controller injects the `caBundle` in `auto` mode, and the operator copies the provided CA into the CRDs in `manual` mode.
    - Helm never upgrades `crds/`. Without the `crdInstaller`, users apply the release's CRDs before upgrading the chart, as GREP-436 already requires.
-   - PodGangMap and ClusterTopologyBinding have identical schemas in both versions and use `conversion.strategy: None`, so they never call the webhook.
-   - Switch every Grove admission and authorizer webhook rule to `v1beta1` with `matchPolicy: Equivalent`. This lands in the same change that first serves `v1beta1`, so that `v1beta1` writes never bypass validation or the authorizer.
-3. **Import switch.** Move the operator's Go code to the `v1beta1` types as one mechanical rename, kept separate from semantic changes.
-4. **`v1beta1` schema.**
+   - PodGangMap and ClusterTopologyBinding have identical schemas across `v1alpha1`, `v1beta1` and `v1beta2` and use `conversion.strategy: None`, so they never call the webhook.
+   - Switch every Grove admission and authorizer webhook rule to `v1beta2` with `matchPolicy: Equivalent`. This lands in the same change that first serves `v1beta2`, so that `v1beta2` writes never bypass validation or the authorizer.
+3. **Import switch.** Move the operator's Go code from `v1beta1` to the `v1beta2` types as one mechanical rename, kept separate from semantic changes.
+4. **`v1beta2` schema.**
    - Add `init.minReplicas` and `termination.resource.availability.{minReplicas, breachTolerance}`, and add `minReplicas` to the existing `RollingUpdateConfiguration`.
-   - Change `rollingUpdate.maxUnavailable` from `int32` to int-or-percentage.
-   - Remove `minAvailable`, `terminationDelay` and the deprecated `topologyConstraint.packDomain` from `v1beta1`. They stay in `v1alpha1`, marked deprecated.
+   - Change `rollingUpdate.maxUnavailable` from `*int32` to `*intstr.IntOrString`.
+   - Remove `minAvailable` and `terminationDelay` from `v1beta2`. They stay in `v1alpha1` and `v1beta1`, marked deprecated. (`topologyConstraint.packDomain` and `PodCliqueSetStatus.podGangStatuses` were already removed in `v1beta1`.)
    - Keep `PodCliqueSetSpec.updateStrategy` and `rollingUpdate.progressDeadline` unchanged.
-5. **Conversion.** Hand-written `v1alpha1` ↔ `v1beta1` conversion that follows [Migration from legacy fields](#migration-from-legacy-fields). Values that `v1alpha1` cannot express are kept in a round-trip annotation, so `v1alpha1` clients do not drop them.
+5. **Conversion.** Hand-written `v1alpha1` ↔ `v1beta2` and `v1beta1` ↔ `v1beta2` conversion that follows [Migration from legacy fields](#migration-from-legacy-fields). Values that `v1alpha1` and `v1beta1` cannot express are kept in `grove.io/v1beta2-conversion-data`, so older clients do not drop them.
 6. **Operator semantics.**
    - Re-implement the accessors on the new fields.
    - Port defaulting and validation, including the scale guard and immutability rules, to the new fields.
-   - Make the minimum fields mutable (see [Validation](#validation)): recreate PCS replicas one at a time when `init.minReplicas` changes, push `availability.minReplicas` to every child in place, and freeze `rollingUpdate.minReplicas` during a `Coherent` update. Existing objects must not be recreated by the upgrade.
+   - Support independent mutability of the minimum fields (see [Validation](#validation)): reuse PR #1017's structural PCS replica recreation orchestrator when `init.minReplicas` changes, push `availability.minReplicas` to every child in place, and freeze `rollingUpdate.minReplicas` during a `Coherent` update. Existing objects must not be recreated by the upgrade.
+   - Support scaling below `init.minReplicas` and `rollingUpdate.minReplicas` (base-anchor PCSG draining in `PodGangMap`, `startsAfter` dependency clamping, and Coherent effective MVU clamping).
    - Use each component's own `breachTolerance` in gang termination.
    - Track the start of breach evaluation in `MinAvailableBreached` with the awaiting reasons, including the upgrade carry-over (clarification 15).
    - Replace the `MinAvail` printer columns.
-7. **Docs and release.** API reference, user guide and samples on `v1beta1`, a migration guide and release notes, including the downgrade procedure of step 8. The `v1beta1` schema of Phase 1 must be final before this release is cut.
-8. **Storage migration (same release).** `v1beta1` becomes the storage version in the release that introduces it, so there is no extra release before it is the stored form.
-   - **Staged switch.** The release's CRD manifests keep storage at `v1alpha1`, so applying them is harmless to the previous operator, which still reads and writes `v1alpha1` during the rollout. Once the new operator serves `/convert` and the CRD `caBundle` is injected, it switches the CRDs to `v1beta1` storage itself. A storage migrator then rewrites every stored object and sets `status.storedVersions` to `["v1beta1"]`. This way no write needs conversion before something serves it.
+7. **Docs and release.** API reference, user guide and samples on `v1beta2`, a migration guide and release notes, including the downgrade-to-`v1beta1` procedure of step 8. The `v1beta2` schema of Phase 1 must be final before this release is cut.
+8. **Storage migration (same release).** `v1beta2` becomes the storage version in the release that introduces it, so there is no extra release before it is the stored form.
+   - **Staged switch.** The release's CRD manifests keep storage at `v1beta1`, so applying them is harmless to the previous `v1beta1` operator, which still reads and writes `v1beta1` during the rollout. Once the new operator serves `/convert` and the CRD `caBundle` is injected, it switches the CRDs to `v1beta2` storage itself. A storage migrator then rewrites every stored object and updates `status.storedVersions` to `["v1beta2"]`. This way no write needs conversion before something serves it.
    - **Sticky storage.** Nothing reverts the storage version within the release. The `crdInstaller` keeps the live value, Helm never upgrades `crds/`, and the operator switches it back if a manual apply reverts it.
-   - **Downgrade procedure.** Once `storedVersions` contains `v1beta1`, the API server rejects the previous release's `v1alpha1`-only CRDs, and that operator does not serve `/convert`, so a plain rollback fails. The release therefore ships a downgrade command, run while it is still installed. The command moves storage back to `v1alpha1`, rewrites every object (values `v1alpha1` cannot express stay in the round-trip annotation) and sets `storedVersions` to `["v1alpha1"]`. After that, the previous release can be installed. Rolling back from any later release to this one is a plain rollback.
-9. **Retiring `v1alpha1` (later releases).** `v1alpha1` stays served, and deprecated, for the two releases that follow the storage migration. The third release stops serving it and removes it through the GREP-436 CRD upgrader. The `deprecationWarning` and the release notes name that release from the first release onward, so consumers such as Dynamo can plan for it. Upgrades into any later release must pass through the `v1beta1` release, because only that release switches storage, migrates the stored objects and carries over the `MinAvailableBreached` state of existing PCSGs (clarification 15). A cluster that skipped it would still hold `v1alpha1`-stored objects when `v1alpha1` is removed.
+   - **Downgrade procedure.** Once `storedVersions` contains `v1beta2`, the API server rejects the previous release's `v1beta1` CRDs, and that operator does not serve `v1beta2` conversion, so a plain rollback fails. The release therefore ships a downgrade command, run while it is still installed. The command moves storage back to `v1beta1`, rewrites every object (values `v1beta1` cannot express stay in `grove.io/v1beta2-conversion-data`) and sets `storedVersions` to `["v1beta1"]`. After that, the previous `v1beta1` release can be installed. Rolling back from any later release to this one is a plain rollback.
+9. **Retiring `v1alpha1` and `v1beta1` (later releases).** `v1alpha1` continues on its existing deprecation schedule and is removed through the GREP-436 CRD upgrader once its window closes. `v1beta1` stays served, and deprecated, for the two releases that follow the `v1beta2` storage migration, and is removed in the third release through the GREP-436 CRD upgrader. The `deprecationWarning` and release notes name the removal release from the first `v1beta2` release onward, so consumers such as Dynamo can plan for it. Upgrades into any later release must pass through the `v1beta2` release, because only that release switches storage, migrates stored objects, and carries over the `MinAvailableBreached` state of existing PCSGs (clarification 15).
 10. **Tests.**
-    - Round-trip fuzz tests for every kind.
+    - Round-trip fuzz tests for every kind across `v1alpha1`, `v1beta1`, and `v1beta2`.
     - Conversion table tests.
-    - Envtest coverage of reads, writes and `/scale` at both versions.
-    - Upgrade e2e tests that assert no pod is recreated, run while clients keep writing `v1alpha1` objects, and checking that storage switches only after `/convert` is serving.
-    - Downgrade e2e tests that run the downgrade procedure, install the previous release, and upgrade again without losing `v1beta1`-only values.
-    - The equivalence suites run once with `v1alpha1` manifests and once with `v1beta1` manifests.
+    - Envtest coverage of reads, writes and `/scale` at all three versions.
+    - Upgrade e2e tests from the `v1beta1` release that assert no pod is recreated, run while clients keep writing `v1alpha1` and `v1beta1` objects, and check that storage switches only after `/convert` is serving.
+    - Downgrade e2e tests that run the downgrade procedure back to `v1beta1`, install the previous release, and upgrade again without losing `v1beta2`-only values.
+    - The equivalence suites run with `v1alpha1`, `v1beta1`, and `v1beta2` manifests.
     - Story 1 (`init.minReplicas: 8`, `availability.minReplicas: 6`).
 
-**Exit criteria:** every existing `v1alpha1` workload behaves exactly as before: gang scheduling, gang termination, rolling updates and the scale guard, with no pod recreated by the upgrade. The one intended difference is that breach tolerance is measured from a PodClique's first schedule (clarification 15). New behaviour appears only through fields that `v1alpha1` cannot express.
+**Exit criteria:** every existing `v1alpha1` and `v1beta1` workload behaves exactly as before: gang scheduling, gang termination, rolling updates and the scale guard, with no pod recreated by the upgrade. The one intended difference is that breach tolerance is measured from a PodClique's first schedule (clarification 15). New behaviour appears only through fields that `v1alpha1` and `v1beta1` cannot express.
 
 #### Phase 2: Terminal states and restart policies (_Currently under review -- may undergo changes_)
 
-1. **API.** Add to `v1beta1`:
+1. **API.** Add to `v1beta2`:
    - `termination.resource.completion`;
    - `termination.resource.restart` and `termination.replica.restart`;
    - `termination.replica.success` and `termination.replica.failure`;
    - `termination.ttlAfterFinished`;
-   - the PCS-level `termination` section.
+   - the PCS-level `termination` section;
+   - the three sharded runtime-info CRDs: `PodCliqueSetRuntimeInfoShard`, `PodCliqueScalingGroupRuntimeInfoShard`, and `PodCliqueRuntimeInfoShard`.
 
-   Allow `podSpec.restartPolicy: Never` and `OnFailure` on CA PodCliques. All additions are optional, so `v1beta1` objects from Phase 1 are unaffected.
+   Allow `podSpec.restartPolicy: Never` and `OnFailure` on CA PodCliques. All additions are optional, so `v1beta2` objects from Phase 1 are unaffected.
 2. **Defaulting and validation.** Implement [Defaults](#defaults) and [Validation](#validation):
    - per-mode restart defaults;
    - `completion` filled in on descendants of a CA resource, and `ttlAfterFinished` inherited by descendants;
-   - mode inheritance, and the CA ban on `availability`;
+   - mode inheritance, the CA ban on `availability`, `completion.minSucceeded` bounds (`[1, spec.replicas]` and `[1%, 100%]`), and `spec.replicas` immutability on CA resources (including `/scale` rejection);
    - the check that an LR replica cannot succeed through CA children alone;
-   - the PCS-level `availability.minReplicas` fixed at `1`;
+   - PCS-level `availability.minReplicas` in `[1, spec.replicas]`;
+   - backward-compatible handling of pre-existing `v1alpha1`/`v1beta1` non-`Always` `podSpec.restartPolicy` on LR objects;
    - the admission warnings.
 3. **Status.** Add the `Succeeded`, `Completed`, `MinSucceededAchieved` and `GangRestartInProgress` conditions with their reasons, the O(1) counters and `completedAt`, and the printer columns.
 4. **Per-replica state.**
-   - Carrier annotations and labels: `grove.io/replica-restart-count`, `grove.io/completed` and `grove.io/replica-terminal-state`.
-   - The `grove.io/replica-accounting` finalizer, completion markers that survive TTL deletion, and counter reset on ancestor restarts.
-   - Pod deletion attribution through `grove.io/deletion-reason`.
+   - Implement lazy creation, lookup (`shardNo = index / 10000`), status persistence, and reset/deletion for `PodCliqueSetRuntimeInfoShard`, `PodCliqueScalingGroupRuntimeInfoShard`, and `PodCliqueRuntimeInfoShard`.
+   - Implement the 2-phase `restartPhase` (`Deleting` → `Creating` → idle) replica restart protocol with no incarnation annotations on children and no finalizers.
+   - Record `terminalState` and `completedAt` in shard `Status`, stamp `grove.io/completed: "true"` on live direct children during TTL, and delete children cleanly on TTL expiry with zero `Terminating` leftovers.
+   - Implement pod deletion attribution through `grove.io/deletion-reason` and `PodCliqueRuntimeInfoShard`.
 5. **Terminal-state evaluation.**
-   - PodClique replicas follow the pod phase, and an external deletion fails the replica.
+   - PodClique replicas follow the pod phase (including `Pending` → `Failed`/`Succeeded`), and an external deletion fails the replica.
    - The replica rule evaluator (`And`/`Or`, failure precedence) runs over completed children only.
-   - `MinAvailableBreached` and breach tolerance at every level, including the PCS.
-   - `MinSucceededAchieved` counts only completed replicas.
+   - `MinAvailableBreached` and breach tolerance at every level, including the PCS, using the unified child availability rule (clarifications 5 and 14).
+   - `MinSucceededAchieved` counts only completed replicas; `HeldReplicas` stays current during a completed resource's TTL window.
 6. **Long-running restarts.**
-   - Replica and resource restart executors that replace today's hard-wired gang termination (`gangterminate.go`) and the PCSG-replica recycle.
+   - Replica and resource restart executors (with multi-reconcile `GangRestartInProgress`) that replace today's hard-wired gang termination (`gangterminate.go`) and the PCSG-replica recycle.
    - The executors are driven by restart policies and a child's `Completed` condition, with restart suppression by completed ancestors.
-   - Objects converted from `v1alpha1`, and `v1beta1` objects created before Phase 2, get `resource.restart.onFailure: {policy: Limit, limit: 0}` below the PCS, so today's escalation is preserved. For the latter, this uses the controller fallback, the update-time defaulting and the one-time migrator described in [Migration from legacy fields](#migration-from-legacy-fields).
-7. **Completion-aware workloads.** End-to-end completion for CA PodCliques, PCSGs and PodCliqueSets: `Limit` restarts, `Completed`, and `ttlAfterFinished` deletion of children while the resource object is kept.
+   - Objects converted from `v1alpha1` or `v1beta1`, and `v1beta2` objects created before Phase 2, get `resource.restart.onFailure: {policy: Limit, limit: 0}` below the PCS, so today's escalation is preserved. For the latter, this uses the controller fallback, the update-time defaulting and the one-time migrator described in [Migration from legacy fields](#migration-from-legacy-fields).
+7. **Completion-aware workloads.** End-to-end completion for CA PodCliques, PCSGs and PodCliqueSets: `Limit` restarts, `Completed`, and `ttlAfterFinished` clean deletion of children and managed objects (`PodGang`s, `PodGangMap`s, `HPA`s, `ResourceClaim`s) while the completed resource object is kept.
 8. **Mixed mode.**
    - CA children inside LR parents.
-   - `startsAfter` on a CA PodClique waits for its `Succeeded` condition, which needs PodClique `get`/`watch` RBAC for the init container.
-   - A completed CA child's PodGroup `minReplicas` is lowered to `0`.
+   - `startsAfter` (`CliqueStartupTypeExplicit`) and `CliqueStartupTypeInOrder` on a CA PodClique wait for its `Succeeded` condition; update `operator/internal/controller/podcliqueset/components/role/role.go` to reconcile existing `Role` objects and grant `get`/`list`/`watch` on `grove.io` `podcliques`.
+   - Remove a completed CA child's `PodGroup` (and `TopologyConstraintGroupConfig` membership) from the owning `PodGang`, updating the KAI, Volcano, and Kueue scheduler backends accordingly.
    - Rolling updates skip completed replicas and re-run a CA child whose template changed.
-9. **Monitoring.** The events and metrics in [Monitoring](#monitoring).
+9. **Monitoring.** The events and metrics in [Monitoring](#monitoring), including label-series cleanup for `grove_min_available_breached`.
 10. **Tests and docs.** The unit, envtest and e2e scenarios in [Test Plan](#test-plan). User guide pages for LR, CA and mixed-mode workloads, including how to configure restart specs for a typical disaggregated inference service.
 
-**Exit criteria:** the long-running, completion-aware and mixed-mode lifecycles described in this GREP work end to end. The Phase 1 equivalence suites still pass, both for `v1alpha1` objects and for `v1beta1` objects created under Phase 1 and upgraded to Phase 2.
+**Exit criteria:** the long-running, completion-aware and mixed-mode lifecycles described in this GREP work end to end. The Phase 1 equivalence suites still pass, for `v1alpha1`, `v1beta1`, and `v1beta2` objects created under Phase 1 and upgraded to Phase 2.
 
 ## Alternatives
 
-- **Keep `MinAvailable` and add separate update and termination overrides.** This keeps one field with implicit fallbacks, which is the root of today's coupling, and it makes defaulting order-dependent. It was rejected in favour of three explicit fields.
+- **Keep `MinAvailable` and add separate update and termination overrides.** This keeps one field with implicit fallbacks, which is the root of today's coupling, and it makes defaulting order-dependent. It was rejected in favour of three explicit fields in `v1beta2`.
+- **Store per-replica restart counts and completion markers on carrier objects (Pods, member PCLQs, PodGangMaps) with a `grove.io/replica-accounting` finalizer.** An earlier draft kept deleted carriers `Terminating` via a finalizer to carry restart counts across restarts and prevent recreating TTL-deleted replicas. That protocol deadlocks for PCSG member PodCliques (which have deterministic names and cannot be recreated while the old object is still `Terminating`), leaves zombie `Terminating` Pods and PodCliques in etcd for the parent's lifetime, and blocks Kubernetes garbage collection of owned resources such as `ResourceClaim`s. It was replaced by the three sharded RuntimeInfoShard CRDs (`PodCliqueSetRuntimeInfoShard`, `PodCliqueScalingGroupRuntimeInfoShard`, `PodCliqueRuntimeInfoShard`).
+- **Lower a completed CA child's `PodGroup.minReplicas` to `0` instead of removing the `PodGroup` from `PodGang`.** Kueue rejects `minReplicas <= 0` and Volcano clamps `0` back to `1`, which would block LR sibling replacement pods. Removing the completed `PodGroup` from the `PodGang` avoids zero-sized groups entirely.
 - **A `phase` status field instead of conditions.** Kubernetes API conventions discourage new phase fields, because adding a phase value later breaks clients that switch on the set of known values. It was rejected in favour of the `Succeeded` and `Completed` conditions.
 - **A single `Succeeded` condition that turns `True`/`False` only when the outcome is final.** This would hide a restarting resource's terminal state from users and events. It was rejected in favour of a separate `Completed` condition.
 - **Parent precedence** (an earlier draft): a terminal child waits for its parent replica to decide whether the parent restarts instead. With uniform `Always` defaults this reproduces today's escalation, but it needs a restart-approval handshake between controllers and adds a parent reconcile to every restart. It was replaced by restart suppression through `Completed`, where escalation is chosen through restart limits.
