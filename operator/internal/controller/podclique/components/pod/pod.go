@@ -21,8 +21,9 @@ import (
 	"strconv"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
-	"github.com/ai-dynamo/grove/operator/api/common/constants"
-	grovecorev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	apiconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
+	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
+	"github.com/ai-dynamo/grove/operator/internal/constants"
 	"github.com/ai-dynamo/grove/operator/internal/controller/common/component"
 	"github.com/ai-dynamo/grove/operator/internal/controller/podclique/expectations"
 	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
@@ -37,6 +38,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -44,34 +46,41 @@ import (
 
 // constants for error codes
 const (
-	errCodeGetPod                              grovecorev1alpha1.ErrorCode = "ERR_GET_POD"
-	errCodeDeletePod                           grovecorev1alpha1.ErrorCode = "ERR_DELETE_POD"
-	errCodeGetAvailablePodHostNameIndices      grovecorev1alpha1.ErrorCode = "ERR_GET_AVAILABLE_POD_HOSTNAME_INDICES"
-	errCodeGetPodGang                          grovecorev1alpha1.ErrorCode = "ERR_GET_PODGANG"
-	errCodeGetPodGangMap                       grovecorev1alpha1.ErrorCode = "ERR_GET_PODGANGMAP"
-	errCodePodGangMapNotFound                  grovecorev1alpha1.ErrorCode = "ERR_PODGANGMAP_NOT_FOUND"
-	errCodeGetPodCliqueSet                     grovecorev1alpha1.ErrorCode = "ERR_GET_PODCLIQUESET"
-	errCodeListPod                             grovecorev1alpha1.ErrorCode = "ERR_LIST_POD"
-	errCodeRemovePodSchedulingGate             grovecorev1alpha1.ErrorCode = "ERR_REMOVE_POD_SCHEDULING_GATE"
-	errCodeCreatePod                           grovecorev1alpha1.ErrorCode = "ERR_CREATE_POD"
-	errCodeMissingPodGangLabelOnPCLQ           grovecorev1alpha1.ErrorCode = "ERR_MISSING_PODGANG_LABEL_ON_PODCLIQUE"
-	errCodeInitContainerImageEnvVarMissing     grovecorev1alpha1.ErrorCode = "ERR_INITCONTAINER_ENVIRONMENT_VARIABLE_MISSING"
-	errCodeCreatePodCliqueExpectationsStoreKey grovecorev1alpha1.ErrorCode = "ERR_CREATE_PODCLIQUE_EXPECTATIONS_STORE_KEY"
-	errCodeDeletePodCliqueExpectations         grovecorev1alpha1.ErrorCode = "ERR_DELETE_PODCLIQUE_EXPECTATIONS_STORE_KEY"
-	errCodeGetPodCliqueSetReplicaIndex         grovecorev1alpha1.ErrorCode = "ERR_GET_PODCLIQUESET_REPLICA_INDEX"
-	errCodeSetControllerReference              grovecorev1alpha1.ErrorCode = "ERR_SET_CONTROLLER_REFERENCE"
-	errCodeBuildPodResource                    grovecorev1alpha1.ErrorCode = "ERR_BUILD_POD_RESOURCE"
-	errCodeMissingPodCliqueTemplate            grovecorev1alpha1.ErrorCode = "ERR_MISSING_PODCLIQUE_TEMPLATE"
-	errCodeGetPodCliqueTemplate                grovecorev1alpha1.ErrorCode = "ERR_GET_PODCLIQUE_TEMPLATE"
-	errCodeGetPCSGPodIndex                     grovecorev1alpha1.ErrorCode = "ERR_GET_PCSG_POD_INDEX"
-	errCodeUpdatePCSGPodIndexLabel             grovecorev1alpha1.ErrorCode = "ERR_UPDATE_PCSG_POD_INDEX_LABEL"
-	errCodeUpdatePodCliqueStatus               grovecorev1alpha1.ErrorCode = "ERR_UPDATE_PODCLIQUE_STATUS"
-	errCodeLabelPod                            grovecorev1alpha1.ErrorCode = "ERR_LABEL_POD"
-	errCodeRegisterExpectationsIndexers        grovecorev1alpha1.ErrorCode = "ERR_REGISTER_EXPECTATIONS_INDEXERS"
+	errCodeGetPod                              grovecorev1beta1.ErrorCode = "ERR_GET_POD"
+	errCodeDeletePod                           grovecorev1beta1.ErrorCode = "ERR_DELETE_POD"
+	errCodeGetAvailablePodHostNameIndices      grovecorev1beta1.ErrorCode = "ERR_GET_AVAILABLE_POD_HOSTNAME_INDICES"
+	errCodeGetPodGang                          grovecorev1beta1.ErrorCode = "ERR_GET_PODGANG"
+	errCodeGetPodGangMap                       grovecorev1beta1.ErrorCode = "ERR_GET_PODGANGMAP"
+	errCodePodGangMapNotFound                  grovecorev1beta1.ErrorCode = "ERR_PODGANGMAP_NOT_FOUND"
+	errCodeGetPodCliqueSet                     grovecorev1beta1.ErrorCode = "ERR_GET_PODCLIQUESET"
+	errCodeListPod                             grovecorev1beta1.ErrorCode = "ERR_LIST_POD"
+	errCodeRemovePodSchedulingGate             grovecorev1beta1.ErrorCode = "ERR_REMOVE_POD_SCHEDULING_GATE"
+	errCodeRemovePodFinalizers                 grovecorev1beta1.ErrorCode = "ERR_REMOVE_POD_FINALIZERS"
+	errCodeCreatePod                           grovecorev1beta1.ErrorCode = "ERR_CREATE_POD"
+	errCodeMissingPodGangLabelOnPCLQ           grovecorev1beta1.ErrorCode = "ERR_MISSING_PODGANG_LABEL_ON_PODCLIQUE"
+	errCodeInitContainerImageEnvVarMissing     grovecorev1beta1.ErrorCode = "ERR_INITCONTAINER_ENVIRONMENT_VARIABLE_MISSING"
+	errCodeCreatePodCliqueExpectationsStoreKey grovecorev1beta1.ErrorCode = "ERR_CREATE_PODCLIQUE_EXPECTATIONS_STORE_KEY"
+	errCodeDeletePodCliqueExpectations         grovecorev1beta1.ErrorCode = "ERR_DELETE_PODCLIQUE_EXPECTATIONS_STORE_KEY"
+	errCodeGetPodCliqueSetReplicaIndex         grovecorev1beta1.ErrorCode = "ERR_GET_PODCLIQUESET_REPLICA_INDEX"
+	errCodeSetControllerReference              grovecorev1beta1.ErrorCode = "ERR_SET_CONTROLLER_REFERENCE"
+	errCodeBuildPodResource                    grovecorev1beta1.ErrorCode = "ERR_BUILD_POD_RESOURCE"
+	errCodeMissingPodCliqueTemplate            grovecorev1beta1.ErrorCode = "ERR_MISSING_PODCLIQUE_TEMPLATE"
+	errCodeGetPodCliqueTemplate                grovecorev1beta1.ErrorCode = "ERR_GET_PODCLIQUE_TEMPLATE"
+	errCodeGetPCSGPodIndex                     grovecorev1beta1.ErrorCode = "ERR_GET_PCSG_POD_INDEX"
+	errCodeUpdatePCSGPodIndexLabel             grovecorev1beta1.ErrorCode = "ERR_UPDATE_PCSG_POD_INDEX_LABEL"
+	errCodeUpdatePodCliqueStatus               grovecorev1beta1.ErrorCode = "ERR_UPDATE_PODCLIQUE_STATUS"
+	errCodeLabelPod                            grovecorev1beta1.ErrorCode = "ERR_LABEL_POD"
+	errCodeRegisterExpectationsIndexers        grovecorev1beta1.ErrorCode = "ERR_REGISTER_EXPECTATIONS_INDEXERS"
+	errCodeResolveStartupDependencies          grovecorev1beta1.ErrorCode = "ERR_RESOLVE_STARTUP_DEPS"
 )
 
 const (
 	podGangSchedulingGate = "grove.io/podgang-pending-creation"
+)
+
+var (
+	_ component.Operator[grovecorev1beta1.PodClique, component.EmptyState, component.NoResult] = (*_resource)(nil)
+	_ component.PCSReplicaResourceObserver                                                     = (*_resource)(nil)
 )
 
 type _resource struct {
@@ -87,7 +96,7 @@ func New(client client.Client,
 	scheme *runtime.Scheme,
 	eventRecorder record.EventRecorder,
 	expectationsStore *expect.ExpectationsStore,
-	schedRegistry scheduler.Registry) (component.Operator[grovecorev1alpha1.PodClique], error) {
+	schedRegistry scheduler.Registry) (component.Operator[grovecorev1beta1.PodClique, component.EmptyState, component.NoResult], error) {
 	// The pod component groups its create and delete expectations by owning PodClique so it can clear
 	// them per PodClique in one call regardless of how many PodGangs a PodClique's pods span.
 	if err := expectationsStore.AddIndexers(expectations.PodCliqueExpectationsIndexers()); err != nil {
@@ -126,30 +135,89 @@ func (r _resource) GetExistingResourceNames(ctx context.Context, _ logr.Logger, 
 	return k8sutils.FilterMapOwnedResourceNames(pclqObjMeta, podList.Items), nil
 }
 
+// ReplicaIndicesWithRemainingResources returns requested PCS replica indices with
+// remaining Grove PCLQ-controlled Pods, including terminating Pods.
+// It uses a cached list and does not require the parent PodCliques to exist.
+// Association uses the PCS name and replica-index label, conservatively counting
+// Pods whose PCS incarnation cannot be established.
+func (r _resource) ReplicaIndicesWithRemainingResources(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, pcsReplicaIndices []int) ([]int, error) {
+	if len(pcsReplicaIndices) == 0 {
+		return nil, nil
+	}
+
+	podList := &corev1.PodList{}
+	if err := r.client.List(ctx, podList,
+		client.InNamespace(pcs.Namespace),
+		client.MatchingLabels(apicommon.GetDefaultLabelsForPodCliqueSetManagedResources(pcs.Name)),
+	); err != nil {
+		return nil, groveerr.WrapError(
+			err,
+			errCodeListPod,
+			component.OperationObservePCSReplicaResources,
+			fmt.Sprintf("failed to list Pods for PodCliqueSet %v", client.ObjectKeyFromObject(pcs)),
+		)
+	}
+
+	return componentutils.CollectPCSReplicaIndicesWithRemainingResources(
+		pcsReplicaIndices,
+		podList.Items,
+		getPCSReplicaIndexForPCLQControlledPod,
+	)
+}
+
+// getPCSReplicaIndexForPCLQControlledPod resolves the PCS replica index only for
+// Pods controlled by a Grove PodClique. Namespace and PCS-label filtering happen
+// during listing. With a nil error, inScope is true for such Pods and false for
+// other Pods; it does not indicate whether the PCS replica index was requested.
+// Missing or malformed PCS replica-index labels on in-scope Pods return an error.
+func getPCSReplicaIndexForPCLQControlledPod(pod *corev1.Pod) (pcsReplicaIndex int, inScope bool, err error) {
+	controller := metav1.GetControllerOf(pod)
+	if controller == nil || controller.Kind != apiconstants.KindPodClique {
+		return 0, false, nil
+	}
+
+	groupVersion, err := schema.ParseGroupVersion(controller.APIVersion)
+	if err != nil || groupVersion.Group != grovecorev1beta1.SchemeGroupVersion.Group {
+		return 0, false, nil //nolint:nilerr // Malformed controller API versions put the Pod outside this observer's scope.
+	}
+
+	pcsReplicaIndex, err = k8sutils.GetPodCliqueSetReplicaIndex(pod.ObjectMeta)
+	if err != nil {
+		return 0, false, groveerr.WrapError(
+			err,
+			errCodeGetPodCliqueSetReplicaIndex,
+			component.OperationObservePCSReplicaResources,
+			fmt.Sprintf("failed to get PCS replica index from Pod %v", client.ObjectKeyFromObject(pod)),
+		)
+	}
+	return pcsReplicaIndex, true, nil
+}
+
 // Sync ensures that the desired number of Pods exist for the PodClique with the correct configuration
-func (r _resource) Sync(ctx context.Context, logger logr.Logger, pclq *grovecorev1alpha1.PodClique) error {
+func (r _resource) Sync(ctx context.Context, logger logr.Logger, pclq *grovecorev1beta1.PodClique, _ *component.EmptyState) (component.NoResult, error) {
 	sc, err := r.prepareSyncFlow(ctx, logger, pclq)
 	if err != nil {
-		return err
+		return component.NoResult{}, err
 	}
 	if err = r.syncPCSGPodIndexLabels(ctx, sc); err != nil {
-		return err
+		return component.NoResult{}, err
 	}
 	result := r.runSyncFlow(ctx, logger, sc)
 	if result.hasErrors() {
-		return result.getAggregatedError()
+		return component.NoResult{}, result.getAggregatedError()
 	}
 	if result.hasPendingScheduleGatedPods() {
-		return groveerr.New(groveerr.ErrCodeRequeueAfter,
+		return component.NoResult{}, groveerr.NewRequeueAfter(
 			component.OperationSync,
 			"some pods are still schedule gated. requeuing request to retry removal of scheduling gates",
+			constants.ComponentSyncRetryInterval,
 		)
 	}
-	return nil
+	return component.NoResult{}, nil
 }
 
 // buildResource constructs a Pod resource from PodClique specifications, setting up metadata, labels, scheduling gates, and dependencies
-func (r _resource) buildResource(pcs *grovecorev1alpha1.PodCliqueSet, pclq *grovecorev1alpha1.PodClique, podGangName string, pod *corev1.Pod, podIndex int) error {
+func (r _resource) buildResource(pcs *grovecorev1beta1.PodCliqueSet, pclq *grovecorev1beta1.PodClique, podGangName string, pod *corev1.Pod, podIndex int, pgm *grovecorev1beta1.PodGangMap) error {
 	// Extract PCS replica index from PodClique FQN
 	pcsName := componentutils.GetPodCliqueSetName(pclq.ObjectMeta)
 	pcsReplicaIndex, err := componentutils.GetPodCliqueSetReplicaIndexFromPodCliqueFQN(pcsName, pclq.Name)
@@ -172,7 +240,7 @@ func (r _resource) buildResource(pcs *grovecorev1alpha1.PodCliqueSet, pclq *grov
 
 	labels := getLabels(pclq.ObjectMeta, pcsName, podGangName, pcsReplicaIndex, podIndex, pcsgPodIndex)
 	annotations := maps.Clone(pclq.Annotations)
-	delete(annotations, constants.AnnotationPodCliqueScalingGroupPodIndexOffset)
+	delete(annotations, apiconstants.AnnotationPodCliqueScalingGroupPodIndexOffset)
 	pod.ObjectMeta = metav1.ObjectMeta{
 		GenerateName: fmt.Sprintf("%s-", pclq.Name),
 		Namespace:    pclq.Namespace,
@@ -187,7 +255,9 @@ func (r _resource) buildResource(pcs *grovecorev1alpha1.PodCliqueSet, pclq *grov
 		)
 	}
 	pod.Spec = *pclq.Spec.PodSpec.DeepCopy()
-	pod.Spec.SchedulingGates = []corev1.PodSchedulingGate{{Name: podGangSchedulingGate}}
+	if !hasPodGangSchedulingGate(pod) {
+		pod.Spec.SchedulingGates = append(pod.Spec.SchedulingGates, corev1.PodSchedulingGate{Name: podGangSchedulingGate})
+	}
 
 	// Resolve scheduler: from template or default backend; then prepare pod (schedulerName, annotations, etc.)
 	schedulerName := pclq.Spec.PodSpec.SchedulerName
@@ -215,30 +285,36 @@ func (r _resource) buildResource(pcs *grovecorev1alpha1.PodCliqueSet, pclq *grov
 	// Configure hostname and subdomain for service discovery
 	configurePodHostname(pcsName, pcsReplicaIndex, pclq.Name, pod, podIndex)
 	// Inject all ResourceClaim refs (PCS, PCSG, PCLQ) at every scope into the pod
-	if err := injectAllResourceClaimRefs(pcs, pclq, &pod.Spec, pcsReplicaIndex, podIndex); err != nil {
+	if err = injectAllResourceClaimRefs(pcs, pclq, &pod.Spec, pcsReplicaIndex, podIndex); err != nil {
 		return err
 	}
-	// If there is a need to enforce a Startup-Order then configure the init container and add it to the Pod Spec.
-	if len(pclq.Spec.StartsAfter) != 0 {
-		return configurePodInitContainer(pcs, pclq, pod)
+	// Enforce startup ordering only when this pod has startup dependencies in its own PodGang to wait on. The
+	// dependencies come from the PodCliqueSet startup configuration resolved against the pod's own PodGang,
+	// not from pclq.Spec.StartsAfter (which is user desired state and empty under InOrder).
+	initContainerArgs, err := generateArgsForInitContainer(pcs, pclq, pod, pgm)
+	if err != nil {
+		return err
 	}
-	return nil
+	if len(initContainerArgs) == 0 {
+		return nil
+	}
+	return configurePodInitContainer(pcsName, pod, initContainerArgs)
 }
 
 // getPCSGPodIndex returns the pod's zero-based index within its PodCliqueScalingGroup replica.
 // Standalone PodCliques return nil because they have no group-wide index.
-func getPCSGPodIndex(pclq *grovecorev1alpha1.PodClique, podIndex int) (*int, error) {
+func getPCSGPodIndex(pclq *grovecorev1beta1.PodClique, podIndex int) (*int, error) {
 	if pclq.Labels[apicommon.LabelPodCliqueScalingGroup] == "" {
 		return nil, nil
 	}
 
-	offsetValue, ok := pclq.Annotations[constants.AnnotationPodCliqueScalingGroupPodIndexOffset]
+	offsetValue, ok := pclq.Annotations[apiconstants.AnnotationPodCliqueScalingGroupPodIndexOffset]
 	if !ok {
-		return nil, fmt.Errorf("PodClique is missing required annotation %q", constants.AnnotationPodCliqueScalingGroupPodIndexOffset)
+		return nil, fmt.Errorf("PodClique is missing required annotation %q", apiconstants.AnnotationPodCliqueScalingGroupPodIndexOffset)
 	}
 	offset, err := strconv.Atoi(offsetValue)
 	if err != nil || offset < 0 {
-		return nil, fmt.Errorf("PodClique has invalid %s value %q", constants.AnnotationPodCliqueScalingGroupPodIndexOffset, offsetValue)
+		return nil, fmt.Errorf("PodClique has invalid %s value %q", apiconstants.AnnotationPodCliqueScalingGroupPodIndexOffset, offsetValue)
 	}
 	index := offset + podIndex
 	return &index, nil
@@ -247,7 +323,7 @@ func getPCSGPodIndex(pclq *grovecorev1alpha1.PodClique, podIndex int) (*int, err
 // injectAllResourceClaimRefs is the single consolidated injection point for all
 // ResourceClaim references into a Pod's spec. It injects refs from every level
 // of the hierarchy: PCS, PCSG (if applicable), and PCLQ.
-func injectAllResourceClaimRefs(pcs *grovecorev1alpha1.PodCliqueSet, pclq *grovecorev1alpha1.PodClique, podSpec *corev1.PodSpec, pcsReplicaIndex, podIndex int) error {
+func injectAllResourceClaimRefs(pcs *grovecorev1beta1.PodCliqueSet, pclq *grovecorev1beta1.PodClique, podSpec *corev1.PodSpec, pcsReplicaIndex, podIndex int) error {
 	cliqueName, err := componentutils.GetPodCliqueNameFromPodCliqueFQN(pclq.ObjectMeta)
 	if err != nil {
 		return fmt.Errorf("failed to get PodClique name: %w", err)
@@ -260,7 +336,7 @@ func injectAllResourceClaimRefs(pcs *grovecorev1alpha1.PodCliqueSet, pclq *grove
 	matchNames := []string{pclqTemplateSpec.Name}
 
 	pcsgName := pclq.Labels[apicommon.LabelPodCliqueScalingGroup]
-	var pcsgConfig *grovecorev1alpha1.PodCliqueScalingGroupConfig
+	var pcsgConfig *grovecorev1beta1.PodCliqueScalingGroupConfig
 	var pcsgReplicaIndex int
 	if pcsgName != "" {
 		pcsgConfig = resourceclaim.FindPCSGConfigByName(pcs, pcsgName, pcsReplicaIndex)
@@ -285,7 +361,7 @@ func injectAllResourceClaimRefs(pcs *grovecorev1alpha1.PodCliqueSet, pclq *grove
 	return nil
 }
 
-func injectPCSResourceClaimRefs(podSpec *corev1.PodSpec, pcs *grovecorev1alpha1.PodCliqueSet, replicaIndex int, matchNames []string) {
+func injectPCSResourceClaimRefs(podSpec *corev1.PodSpec, pcs *grovecorev1beta1.PodCliqueSet, replicaIndex int, matchNames []string) {
 	if len(pcs.Spec.Template.ResourceSharing) == 0 {
 		return
 	}
@@ -294,7 +370,7 @@ func injectPCSResourceClaimRefs(podSpec *corev1.PodSpec, pcs *grovecorev1alpha1.
 	resourceclaim.InjectResourceClaimRefs(podSpec, pcs.Name, resourceSharers, &replicaIndex, matchNames...)
 }
 
-func injectPCSGResourceClaimRefs(podSpec *corev1.PodSpec, pcsgConfig *grovecorev1alpha1.PodCliqueScalingGroupConfig, pcsgName string, replicaIndex int, cliqueName string) {
+func injectPCSGResourceClaimRefs(podSpec *corev1.PodSpec, pcsgConfig *grovecorev1beta1.PodCliqueScalingGroupConfig, pcsgName string, replicaIndex int, cliqueName string) {
 	if pcsgConfig == nil || len(pcsgConfig.ResourceSharing) == 0 {
 		return
 	}
@@ -303,7 +379,7 @@ func injectPCSGResourceClaimRefs(podSpec *corev1.PodSpec, pcsgConfig *grovecorev
 	resourceclaim.InjectResourceClaimRefs(podSpec, pcsgName, resourceSharers, &replicaIndex, cliqueName)
 }
 
-func injectPCLQResourceClaimRefs(podSpec *corev1.PodSpec, pclqName string, resourceSharing []grovecorev1alpha1.ResourceSharingSpec, podIndex int) {
+func injectPCLQResourceClaimRefs(podSpec *corev1.PodSpec, pclqName string, resourceSharing []grovecorev1beta1.ResourceSharingSpec, podIndex int) {
 	if len(resourceSharing) == 0 {
 		return
 	}
@@ -370,28 +446,28 @@ func getLabels(pclqObjectMeta metav1.ObjectMeta, pcsName, podGangName string, pc
 }
 
 // addEnvironmentVariables adds Grove-specific environment variables to all containers and init-containers.
-func addEnvironmentVariables(pod *corev1.Pod, pclq *grovecorev1alpha1.PodClique, pcsName string, pcsReplicaIndex int) {
+func addEnvironmentVariables(pod *corev1.Pod, pclq *grovecorev1beta1.PodClique, pcsName string, pcsReplicaIndex int) {
 	groveEnvVars := []corev1.EnvVar{
 		{
-			Name:  constants.EnvVarPodCliqueSetName,
+			Name:  apiconstants.EnvVarPodCliqueSetName,
 			Value: pcsName,
 		},
 		{
-			Name:  constants.EnvVarPodCliqueSetIndex,
+			Name:  apiconstants.EnvVarPodCliqueSetIndex,
 			Value: strconv.Itoa(pcsReplicaIndex),
 		},
 		{
-			Name:  constants.EnvVarPodCliqueName,
+			Name:  apiconstants.EnvVarPodCliqueName,
 			Value: pclq.Name,
 		},
 		{
-			Name: constants.EnvVarHeadlessService,
+			Name: apiconstants.EnvVarHeadlessService,
 			Value: apicommon.GenerateHeadlessServiceAddress(
 				apicommon.ResourceNameReplica{Name: pcsName, Replica: pcsReplicaIndex},
 				pod.Namespace),
 		},
 		{
-			Name: constants.EnvVarPodIndex,
+			Name: apiconstants.EnvVarPodIndex,
 			ValueFrom: &corev1.EnvVarSource{
 				FieldRef: &corev1.ObjectFieldSelector{
 					FieldPath: fmt.Sprintf("metadata.labels['%s']", apicommon.LabelPodCliquePodIndex),
@@ -401,7 +477,7 @@ func addEnvironmentVariables(pod *corev1.Pod, pclq *grovecorev1alpha1.PodClique,
 	}
 	if pclq.Labels[apicommon.LabelPodCliqueScalingGroup] != "" {
 		groveEnvVars = append(groveEnvVars, corev1.EnvVar{
-			Name: constants.EnvVarPodCliqueScalingGroupPodIndex,
+			Name: apiconstants.EnvVarPodCliqueScalingGroupPodIndex,
 			ValueFrom: &corev1.EnvVarSource{
 				FieldRef: &corev1.ObjectFieldSelector{
 					FieldPath: fmt.Sprintf("metadata.labels['%s']", apicommon.LabelPodCliqueScalingGroupPodIndex),

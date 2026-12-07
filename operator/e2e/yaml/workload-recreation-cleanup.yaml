@@ -1,0 +1,60 @@
+# Exercise source cleanup without KAI's additional PodGang teardown barrier.
+# One standalone Pod plus a two-Pod PCSG member reproduces same-name reuse at both
+# the PCSG -> PodClique and PodClique -> Pod ownership boundaries.
+apiVersion: grove.io/v1beta1
+kind: PodCliqueSet
+metadata:
+  name: workload-recreation-cleanup
+spec:
+  replicas: 1
+  template:
+    cliques:
+      - name: pc-a
+        spec:
+          roleName: standalone
+          replicas: 1
+          minAvailable: 1
+          podSpec:
+            schedulerName: default-scheduler
+            terminationGracePeriodSeconds: 5
+            nodeSelector:
+              node_role.e2e.grove.nvidia.com: agent
+            tolerations:
+              - key: node_role.e2e.grove.nvidia.com
+                operator: Equal
+                value: agent
+                effect: NoSchedule
+            containers:
+              - name: worker
+                image: registry:5001/busybox:latest
+                command: ["sleep", "infinity"]
+                resources:
+                  requests:
+                    memory: 80Mi
+      - name: pc-c
+        spec:
+          roleName: worker
+          replicas: 2
+          minAvailable: 1
+          podSpec:
+            schedulerName: default-scheduler
+            terminationGracePeriodSeconds: 5
+            nodeSelector:
+              node_role.e2e.grove.nvidia.com: agent
+            tolerations:
+              - key: node_role.e2e.grove.nvidia.com
+                operator: Equal
+                value: agent
+                effect: NoSchedule
+            containers:
+              - name: worker
+                image: registry:5001/busybox:latest
+                command: ["sleep", "infinity"]
+                resources:
+                  requests:
+                    memory: 80Mi
+    podCliqueScalingGroups:
+      - name: sg-x
+        replicas: 1
+        minAvailable: 1
+        cliqueNames: [pc-c]

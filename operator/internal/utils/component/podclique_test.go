@@ -15,195 +15,197 @@
 package component
 
 import (
-	"context"
+	"slices"
 	"testing"
 	"time"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	"github.com/ai-dynamo/grove/operator/api/common/constants"
-	grovecorev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	testutils "github.com/ai-dynamo/grove/operator/test/utils"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
+
+func TestIsStandalonePCLQ(t *testing.T) {
+	pcsOwnerRef := metav1.OwnerReference{
+		APIVersion: grovecorev1beta1.SchemeGroupVersion.String(),
+		Kind:       constants.KindPodCliqueSet,
+		Controller: ptr.To(true),
+	}
+	tests := []struct {
+		name            string
+		ownerReferences []metav1.OwnerReference
+		want            bool
+	}{
+		{name: "PodCliqueSet controller owner", ownerReferences: []metav1.OwnerReference{pcsOwnerRef}, want: true},
+		{name: "PodCliqueScalingGroup controller owner", ownerReferences: []metav1.OwnerReference{{APIVersion: grovecorev1beta1.SchemeGroupVersion.String(), Kind: constants.KindPodCliqueScalingGroup, Controller: ptr.To(true)}}},
+		{name: "missing owner"},
+		{name: "non-controller PodCliqueSet owner", ownerReferences: []metav1.OwnerReference{{APIVersion: grovecorev1beta1.SchemeGroupVersion.String(), Kind: constants.KindPodCliqueSet}}},
+		{name: "wrong API version", ownerReferences: []metav1.OwnerReference{{APIVersion: "other.io/v1", Kind: constants.KindPodCliqueSet, Controller: ptr.To(true)}}},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			pclq := &grovecorev1beta1.PodClique{ObjectMeta: metav1.ObjectMeta{OwnerReferences: test.ownerReferences}}
+			assert.Equal(t, test.want, IsStandalonePCLQ(pclq))
+		})
+	}
+}
 
 // TestGetPCLQsByOwner tests the GetPCLQsByOwner function
 func TestGetPCLQsByOwner(t *testing.T) {
+	ownerObjectMeta := metav1.ObjectMeta{Name: "test-pcsg", Namespace: "test-ns", UID: "current-pcsg-uid"}
+	controllerRef := metav1.OwnerReference{
+		APIVersion: grovecorev1beta1.SchemeGroupVersion.String(),
+		Kind:       constants.KindPodCliqueScalingGroup,
+		Name:       ownerObjectMeta.Name,
+		UID:        ownerObjectMeta.UID,
+		Controller: ptr.To(true),
+	}
+	previousControllerRef := controllerRef
+	previousControllerRef.UID = "previous-pcsg-uid"
+	nonControllerRef := controllerRef
+	nonControllerRef.Controller = ptr.To(false)
+	unrelatedOwnerRef := nonControllerRef
+	unrelatedOwnerRef.Name = "other-owner"
+	unrelatedOwnerRef.UID = "other-owner-uid"
+	unspecifiedControllerRef := controllerRef
+	unspecifiedControllerRef.Controller = nil
+	missingUIDRef := controllerRef
+	missingUIDRef.UID = ""
+	pcsControllerRef := controllerRef
+	pcsControllerRef.Kind = constants.KindPodCliqueSet
+
 	tests := []struct {
-		// Test case description
-		name string
-		// ownerKind is the kind of the owner
-		ownerKind string
-		// ownerObjectKey is the owner's object key
-		ownerObjectKey client.ObjectKey
-		// selectorLabels are the labels to match
-		selectorLabels map[string]string
-		// existingPCLQs are the existing PodCliques
-		existingPCLQs []grovecorev1alpha1.PodClique
-		// expectedPCLQs are the expected PodCliques
-		expectedPCLQs []string
-		// expectError indicates if an error is expected
-		expectError bool
+		name            string
+		ownerReferences []metav1.OwnerReference
+		terminating     bool
+		wantNames       []string
 	}{
-		{
-			// Tests finding PodCliques owned by a PodCliqueSet
-			name:      "finds_owned_podcliques",
-			ownerKind: "PodCliqueSet",
-			ownerObjectKey: client.ObjectKey{
-				Name:      "test-pcs",
-				Namespace: "default",
-			},
-			selectorLabels: map[string]string{
-				apicommon.LabelPartOfKey: "test-pcs",
-			},
-			existingPCLQs: []grovecorev1alpha1.PodClique{
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "test-pclq-1",
-						Namespace: "default",
-						Labels: map[string]string{
-							apicommon.LabelPartOfKey: "test-pcs",
-						},
-						OwnerReferences: []metav1.OwnerReference{
-							{
-								Kind: "PodCliqueSet",
-								Name: "test-pcs",
-							},
-						},
-					},
-				},
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "test-pclq-2",
-						Namespace: "default",
-						Labels: map[string]string{
-							apicommon.LabelPartOfKey: "test-pcs",
-						},
-						OwnerReferences: []metav1.OwnerReference{
-							{
-								Kind: "PodCliqueSet",
-								Name: "test-pcs",
-							},
-						},
-					},
-				},
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "other-pclq",
-						Namespace: "default",
-						Labels: map[string]string{
-							apicommon.LabelPartOfKey: "other-pcs",
-						},
-						OwnerReferences: []metav1.OwnerReference{
-							{
-								Kind: "PodCliqueSet",
-								Name: "other-pcs",
-							},
-						},
-					},
-				},
-			},
-			expectedPCLQs: []string{"test-pclq-1", "test-pclq-2"},
-			expectError:   false,
-		},
-		{
-			// Tests when no PodCliques match the owner
-			name:      "no_matching_owner",
-			ownerKind: "PodCliqueSet",
-			ownerObjectKey: client.ObjectKey{
-				Name:      "test-pcs",
-				Namespace: "default",
-			},
-			selectorLabels: map[string]string{
-				apicommon.LabelPartOfKey: "test-pcs",
-			},
-			existingPCLQs: []grovecorev1alpha1.PodClique{
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "test-pclq-1",
-						Namespace: "default",
-						Labels: map[string]string{
-							apicommon.LabelPartOfKey: "test-pcs",
-						},
-						OwnerReferences: []metav1.OwnerReference{
-							{
-								Kind: "PodCliqueSet",
-								Name: "other-pcs",
-							},
-						},
-					},
-				},
-			},
-			expectedPCLQs: []string{},
-			expectError:   false,
-		},
-		{
-			// Tests when PodCliques have no owner references
-			name:      "no_owner_references",
-			ownerKind: "PodCliqueSet",
-			ownerObjectKey: client.ObjectKey{
-				Name:      "test-pcs",
-				Namespace: "default",
-			},
-			selectorLabels: map[string]string{
-				apicommon.LabelPartOfKey: "test-pcs",
-			},
-			existingPCLQs: []grovecorev1alpha1.PodClique{
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "test-pclq-1",
-						Namespace: "default",
-						Labels: map[string]string{
-							apicommon.LabelPartOfKey: "test-pcs",
-						},
-					},
-				},
-			},
-			expectedPCLQs: []string{},
-			expectError:   false,
-		},
+		{name: "includes children controlled by the current UID", ownerReferences: []metav1.OwnerReference{controllerRef}, wantNames: []string{"member"}},
+		{name: "excludes children controlled by a previous same-name owner", ownerReferences: []metav1.OwnerReference{previousControllerRef}},
+		{name: "excludes children without owner references"},
+		{name: "excludes non-controller references to the current UID", ownerReferences: []metav1.OwnerReference{nonControllerRef}},
+		{name: "excludes references without the controller flag", ownerReferences: []metav1.OwnerReference{unspecifiedControllerRef}},
+		{name: "excludes controller references without a UID", ownerReferences: []metav1.OwnerReference{missingUIDRef}},
+		{name: "finds the controller after a non-controller reference", ownerReferences: []metav1.OwnerReference{unrelatedOwnerRef, controllerRef}, wantNames: []string{"member"}},
+		{name: "does not substitute a matching non-controller for a different controller", ownerReferences: []metav1.OwnerReference{nonControllerRef, previousControllerRef}},
+		{name: "includes terminating children of the current owner", ownerReferences: []metav1.OwnerReference{controllerRef}, terminating: true, wantNames: []string{"member"}},
+		{name: "excludes terminating children of a previous owner", ownerReferences: []metav1.OwnerReference{previousControllerRef}, terminating: true},
+		{name: "supports PodCliqueSet controller ownership", ownerReferences: []metav1.OwnerReference{pcsControllerRef}, wantNames: []string{"member"}},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			// Setup scheme
-			scheme := runtime.NewScheme()
-			require.NoError(t, grovecorev1alpha1.AddToScheme(scheme))
-
-			// Build runtime objects
-			runtimeObjs := []runtime.Object{}
-			for i := range tc.existingPCLQs {
-				runtimeObjs = append(runtimeObjs, &tc.existingPCLQs[i])
+			builder := testutils.NewPCSGPodCliqueBuilder("member", ownerObjectMeta.Namespace, "test-pcs", ownerObjectMeta.Name, 0, 0).
+				WithOptions(func(pclq *grovecorev1beta1.PodClique) {
+					pclq.OwnerReferences = slices.Clone(tc.ownerReferences)
+				})
+			if tc.terminating {
+				builder.WithOptions(testutils.WithPCLQTerminating())
 			}
+			cl := testutils.SetupFakeClient(builder.Build())
+			selectorLabels := map[string]string{apicommon.LabelPodCliqueScalingGroup: ownerObjectMeta.Name}
 
-			// Create fake client
-			fakeClient := fake.NewClientBuilder().
-				WithScheme(scheme).
-				WithRuntimeObjects(runtimeObjs...).
-				Build()
+			pclqs, err := GetPCLQsByOwner(t.Context(), cl, ownerObjectMeta, selectorLabels)
 
-			// Call function
-			ctx := context.Background()
-			pclqs, err := GetPCLQsByOwner(ctx, fakeClient, tc.ownerKind, tc.ownerObjectKey, tc.selectorLabels)
-
-			// Verify results
-			if tc.expectError {
-				assert.Error(t, err)
-			} else {
-				assert.NoError(t, err)
-				assert.Equal(t, len(tc.expectedPCLQs), len(pclqs))
-				for i, pclq := range pclqs {
-					assert.Equal(t, tc.expectedPCLQs[i], pclq.Name)
-				}
+			require.NoError(t, err)
+			var names []string
+			for _, pclq := range pclqs {
+				names = append(names, pclq.Name)
 			}
+			assert.ElementsMatch(t, tc.wantNames, names)
 		})
 	}
+}
+
+func TestGetPCLQsByOwnerExcludesPreviousOwnerUID(t *testing.T) {
+	ownerObjectMeta := metav1.ObjectMeta{Name: "test-pcsg", Namespace: "test-ns", UID: "current-pcsg-uid"}
+	oldMember := testutils.NewPCSGPodCliqueBuilder("old-member", "test-ns", "test-pcs", "test-pcsg", 0, 0).
+		WithOwnerReference(constants.KindPodCliqueScalingGroup, ownerObjectMeta.Name, "previous-pcsg-uid").Build()
+	currentMember := testutils.NewPCSGPodCliqueBuilder("current-member", "test-ns", "test-pcs", "test-pcsg", 0, 1).
+		WithOwnerReference(constants.KindPodCliqueScalingGroup, ownerObjectMeta.Name, ownerObjectMeta.UID).Build()
+	cl := testutils.SetupFakeClient(oldMember, currentMember)
+	selectorLabels := map[string]string{apicommon.LabelPodCliqueScalingGroup: ownerObjectMeta.Name}
+
+	pclqs, err := GetPCLQsByOwner(t.Context(), cl, ownerObjectMeta, selectorLabels)
+
+	require.NoError(t, err)
+	require.Len(t, pclqs, 1)
+	assert.Equal(t, currentMember.Name, pclqs[0].Name)
+	var unchangedOldMember grovecorev1beta1.PodClique
+	require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(oldMember), &unchangedOldMember))
+	assert.Equal(t, oldMember.OwnerReferences, unchangedOldMember.OwnerReferences, "lookup must not adopt the excluded member")
+}
+
+func TestGetPCLQsByOwnerFiltersNamespaceAndLabels(t *testing.T) {
+	ownerObjectMeta := metav1.ObjectMeta{Name: "test-pcsg", Namespace: "test-ns", UID: "current-pcsg-uid"}
+	members := []client.Object{
+		testutils.NewPCSGPodCliqueBuilder("matching", "test-ns", "test-pcs", "test-pcsg", 0, 0).
+			WithOwnerReference(constants.KindPodCliqueScalingGroup, ownerObjectMeta.Name, ownerObjectMeta.UID).Build(),
+		testutils.NewPCSGPodCliqueBuilder("other-namespace", "other-ns", "test-pcs", "test-pcsg", 0, 0).
+			WithOwnerReference(constants.KindPodCliqueScalingGroup, ownerObjectMeta.Name, ownerObjectMeta.UID).Build(),
+		testutils.NewPCSGPodCliqueBuilder("other-labels", "test-ns", "other-pcs", "test-pcsg", 0, 1).
+			WithOwnerReference(constants.KindPodCliqueScalingGroup, ownerObjectMeta.Name, ownerObjectMeta.UID).Build(),
+		testutils.NewPCSGPodCliqueBuilder("other-owner", "test-ns", "test-pcs", "test-pcsg", 0, 2).
+			WithOwnerReference(constants.KindPodCliqueScalingGroup, ownerObjectMeta.Name, "previous-pcsg-uid").Build(),
+	}
+	tests := []struct {
+		name           string
+		objects        []client.Object
+		selectorLabels map[string]string
+		wantNames      []string
+	}{
+		{
+			name:           "requires namespace labels and controller UID to match",
+			objects:        members,
+			selectorLabels: map[string]string{apicommon.LabelPartOfKey: "test-pcs", apicommon.LabelPodCliqueScalingGroup: ownerObjectMeta.Name},
+			wantNames:      []string{"matching"},
+		},
+		{name: "nil selector still enforces namespace and controller UID", objects: members, wantNames: []string{"matching", "other-labels"}},
+		{name: "empty selector still enforces namespace and controller UID", objects: members, selectorLabels: map[string]string{}, wantNames: []string{"matching", "other-labels"}},
+		{name: "returns no children when labels do not match", objects: members, selectorLabels: map[string]string{apicommon.LabelPartOfKey: "absent"}},
+		{name: "returns no children when none exist"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cl := testutils.SetupFakeClient(tc.objects...)
+
+			pclqs, err := GetPCLQsByOwner(t.Context(), cl, ownerObjectMeta, tc.selectorLabels)
+
+			require.NoError(t, err)
+			var names []string
+			for _, pclq := range pclqs {
+				names = append(names, pclq.Name)
+			}
+			assert.ElementsMatch(t, tc.wantNames, names)
+		})
+	}
+}
+
+func TestGetPCLQsByOwnerPropagatesListError(t *testing.T) {
+	ownerObjectMeta := metav1.ObjectMeta{Name: "test-pcsg", Namespace: "test-ns", UID: "current-pcsg-uid"}
+	selectorLabels := map[string]string{apicommon.LabelPodCliqueScalingGroup: ownerObjectMeta.Name}
+	listErr := apierrors.NewServiceUnavailable("podclique list unavailable")
+	cl := testutils.NewTestClientBuilder().RecordErrorForObjectsMatchingLabels(
+		testutils.ClientMethodList,
+		client.ObjectKey{Namespace: ownerObjectMeta.Namespace},
+		grovecorev1beta1.SchemeGroupVersion.WithKind(constants.KindPodClique+"List"),
+		selectorLabels,
+		listErr,
+	).Build()
+
+	pclqs, err := GetPCLQsByOwner(t.Context(), cl, ownerObjectMeta, selectorLabels)
+
+	require.ErrorIs(t, err, listErr)
+	assert.Nil(t, pclqs)
 }
 
 // TestGroupPCLQsByPodGangName tests the GroupPCLQsByPodGangName function
@@ -212,14 +214,14 @@ func TestGroupPCLQsByPodGangName(t *testing.T) {
 		// Test case description
 		name string
 		// pclqs is the list of PodCliques to group
-		pclqs []grovecorev1alpha1.PodClique
+		pclqs []grovecorev1beta1.PodClique
 		// expected is the expected grouping
-		expected map[string][]grovecorev1alpha1.PodClique
+		expected map[string][]grovecorev1beta1.PodClique
 	}{
 		{
 			// Tests grouping PodCliques by PodGang name
 			name: "groups_by_podgang_name",
-			pclqs: []grovecorev1alpha1.PodClique{
+			pclqs: []grovecorev1beta1.PodClique{
 				{
 					ObjectMeta: metav1.ObjectMeta{
 						Name: "pclq-1",
@@ -245,7 +247,7 @@ func TestGroupPCLQsByPodGangName(t *testing.T) {
 					},
 				},
 			},
-			expected: map[string][]grovecorev1alpha1.PodClique{
+			expected: map[string][]grovecorev1beta1.PodClique{
 				"podgang-1": {
 					{
 						ObjectMeta: metav1.ObjectMeta{
@@ -279,13 +281,13 @@ func TestGroupPCLQsByPodGangName(t *testing.T) {
 		{
 			// Tests with empty list
 			name:     "empty_list",
-			pclqs:    []grovecorev1alpha1.PodClique{},
-			expected: map[string][]grovecorev1alpha1.PodClique{},
+			pclqs:    []grovecorev1beta1.PodClique{},
+			expected: map[string][]grovecorev1beta1.PodClique{},
 		},
 		{
 			// Tests with PodCliques missing PodGang label
 			name: "missing_podgang_label",
-			pclqs: []grovecorev1alpha1.PodClique{
+			pclqs: []grovecorev1beta1.PodClique{
 				{
 					ObjectMeta: metav1.ObjectMeta{
 						Name:   "pclq-1",
@@ -293,7 +295,7 @@ func TestGroupPCLQsByPodGangName(t *testing.T) {
 					},
 				},
 			},
-			expected: map[string][]grovecorev1alpha1.PodClique{},
+			expected: map[string][]grovecorev1beta1.PodClique{},
 		},
 	}
 
@@ -311,15 +313,15 @@ func TestIsPCLQRollingUpdateInProgress(t *testing.T) {
 		// Test case description
 		name string
 		// pclq is the PodClique to check
-		pclq *grovecorev1alpha1.PodClique
+		pclq *grovecorev1beta1.PodClique
 		// expected is the expected result
 		expected bool
 	}{
 		{
 			// Tests when no rolling update progress exists
 			name: "no_rolling_update_progress",
-			pclq: &grovecorev1alpha1.PodClique{
-				Status: grovecorev1alpha1.PodCliqueStatus{
+			pclq: &grovecorev1beta1.PodClique{
+				Status: grovecorev1beta1.PodCliqueStatus{
 					UpdateProgress: nil,
 				},
 			},
@@ -328,9 +330,9 @@ func TestIsPCLQRollingUpdateInProgress(t *testing.T) {
 		{
 			// Tests when rolling update is in progress
 			name: "update_in_progress",
-			pclq: &grovecorev1alpha1.PodClique{
-				Status: grovecorev1alpha1.PodCliqueStatus{
-					UpdateProgress: &grovecorev1alpha1.PodCliqueUpdateProgress{
+			pclq: &grovecorev1beta1.PodClique{
+				Status: grovecorev1beta1.PodCliqueStatus{
+					UpdateProgress: &grovecorev1beta1.PodCliqueUpdateProgress{
 						UpdateStartedAt: metav1.Now(),
 					},
 				},
@@ -340,9 +342,9 @@ func TestIsPCLQRollingUpdateInProgress(t *testing.T) {
 		{
 			// Tests when rolling update is completed
 			name: "update_completed",
-			pclq: &grovecorev1alpha1.PodClique{
-				Status: grovecorev1alpha1.PodCliqueStatus{
-					UpdateProgress: &grovecorev1alpha1.PodCliqueUpdateProgress{
+			pclq: &grovecorev1beta1.PodClique{
+				Status: grovecorev1beta1.PodCliqueStatus{
+					UpdateProgress: &grovecorev1beta1.PodCliqueUpdateProgress{
 						UpdateStartedAt: metav1.Now(),
 						UpdateEndedAt:   &metav1.Time{Time: metav1.Now().Time},
 					},
@@ -366,15 +368,15 @@ func TestIsLastPCLQUpdateCompleted(t *testing.T) {
 		// Test case description
 		name string
 		// pclq is the PodClique to check
-		pclq *grovecorev1alpha1.PodClique
+		pclq *grovecorev1beta1.PodClique
 		// expected is the expected result
 		expected bool
 	}{
 		{
 			// Tests when no rolling update progress exists
 			name: "no_rolling_update_progress",
-			pclq: &grovecorev1alpha1.PodClique{
-				Status: grovecorev1alpha1.PodCliqueStatus{
+			pclq: &grovecorev1beta1.PodClique{
+				Status: grovecorev1beta1.PodCliqueStatus{
 					UpdateProgress: nil,
 				},
 			},
@@ -383,9 +385,9 @@ func TestIsLastPCLQUpdateCompleted(t *testing.T) {
 		{
 			// Tests when rolling update is in progress
 			name: "update_in_progress",
-			pclq: &grovecorev1alpha1.PodClique{
-				Status: grovecorev1alpha1.PodCliqueStatus{
-					UpdateProgress: &grovecorev1alpha1.PodCliqueUpdateProgress{
+			pclq: &grovecorev1beta1.PodClique{
+				Status: grovecorev1beta1.PodCliqueStatus{
+					UpdateProgress: &grovecorev1beta1.PodCliqueUpdateProgress{
 						UpdateStartedAt: metav1.Now(),
 					},
 				},
@@ -395,9 +397,9 @@ func TestIsLastPCLQUpdateCompleted(t *testing.T) {
 		{
 			// Tests when rolling update is completed
 			name: "update_completed",
-			pclq: &grovecorev1alpha1.PodClique{
-				Status: grovecorev1alpha1.PodCliqueStatus{
-					UpdateProgress: &grovecorev1alpha1.PodCliqueUpdateProgress{
+			pclq: &grovecorev1beta1.PodClique{
+				Status: grovecorev1beta1.PodCliqueStatus{
+					UpdateProgress: &grovecorev1beta1.PodCliqueUpdateProgress{
 						UpdateStartedAt: metav1.Now(),
 						UpdateEndedAt:   &metav1.Time{Time: metav1.Now().Time},
 					},
@@ -415,24 +417,69 @@ func TestIsLastPCLQUpdateCompleted(t *testing.T) {
 	}
 }
 
+// TestIsPCLQUpdateCompleteRejectsActiveUpdate models a PCS rollback during a partially completed
+// PCLQ update:
+//
+//  1. The PCLQ previously completed generation-1.
+//  2. The PCS changed to generation-2, and the PCLQ started updating to it.
+//  3. Before the PCLQ completed generation-2, the PCS changed back to generation-1.
+//
+// The PCLQ still reports generation-1 as its last completed generation, but its active progress for
+// generation-2 means some Pods may already belong to generation-2. The PCLQ must therefore remain
+// incomplete until the generation-2 progress is reset and every Pod converges to generation-1.
+func TestIsPCLQUpdateCompleteRejectsActiveUpdate(t *testing.T) {
+	pcs := testutils.NewPodCliqueSetBuilder("test-pcs", "default", "uid").
+		WithPodCliqueParameters("worker", 1, nil).
+		Build()
+	pcs.Status.CurrentGenerationHash = new("generation-1")
+
+	pclq := testutils.NewPodCliqueBuilder("test-pcs", "uid", "worker", "default", 0).
+		WithReplicas(1).
+		WithMinAvailable(1).
+		Build()
+	expectedTemplateHash, err := GetExpectedPCLQPodTemplateHash(pcs, pclq.ObjectMeta)
+	require.NoError(t, err)
+	pclq.Labels[apicommon.LabelPodTemplateHash] = expectedTemplateHash
+	pclq.Status.CurrentPodTemplateHash = new(expectedTemplateHash)
+	// The PCLQ last fully completed generation-1.
+	pclq.Status.CurrentPodCliqueSetGenerationHash = new("generation-1")
+	pclq.Status.UpdatedReplicas = 1
+	pclq.Status.ReadyReplicas = 1
+	// A later generation-2 update started but did not complete before the PCS was changed back to
+	// generation-1.
+	pclq.Status.UpdateProgress = &grovecorev1beta1.PodCliqueUpdateProgress{
+		PodCliqueSetGenerationHash: "generation-2",
+		PodTemplateHash:            "template-2",
+	}
+
+	t.Run("active later update keeps rolled-back generation incomplete", func(t *testing.T) {
+		assert.False(t, IsPCLQUpdateComplete(pcs, pclq))
+	})
+
+	t.Run("ended update permits otherwise converged generation", func(t *testing.T) {
+		pclq.Status.UpdateProgress.UpdateEndedAt = new(metav1.Now())
+		assert.True(t, IsPCLQUpdateComplete(pcs, pclq))
+	})
+}
+
 // TestWasPCLQEverScheduled verifies the signal used to gate gang-termination reads the durable
 // Status.LastScheduled marker: set means the PodClique was scheduled at least once, nil means never.
 func TestWasPCLQEverScheduled(t *testing.T) {
 	scheduledAt := metav1.Now()
 	tests := []struct {
 		name string
-		pclq *grovecorev1alpha1.PodClique
+		pclq *grovecorev1beta1.PodClique
 		want bool
 	}{
 		{
 			name: "LastScheduled nil (never scheduled)",
-			pclq: &grovecorev1alpha1.PodClique{},
+			pclq: &grovecorev1beta1.PodClique{},
 			want: false,
 		},
 		{
 			name: "LastScheduled set (scheduled at least once)",
-			pclq: &grovecorev1alpha1.PodClique{
-				Status: grovecorev1alpha1.PodCliqueStatus{LastScheduled: &scheduledAt},
+			pclq: &grovecorev1beta1.PodClique{
+				Status: grovecorev1beta1.PodCliqueStatus{LastScheduled: &scheduledAt},
 			},
 			want: true,
 		},
@@ -455,19 +502,19 @@ func TestWasPCSGEverHealthy(t *testing.T) {
 
 	tests := []struct {
 		name string
-		pcsg *grovecorev1alpha1.PodCliqueScalingGroup
+		pcsg *grovecorev1beta1.PodCliqueScalingGroup
 		want bool
 	}{
 		{
 			name: "no MinAvailableBreached condition (fresh) — never healthy",
-			pcsg: &grovecorev1alpha1.PodCliqueScalingGroup{ObjectMeta: metav1.ObjectMeta{CreationTimestamp: created}},
+			pcsg: &grovecorev1beta1.PodCliqueScalingGroup{ObjectMeta: metav1.ObjectMeta{CreationTimestamp: created}},
 			want: false,
 		},
 		{
 			name: "MinAvailableBreached=True set near creation — never healthy",
-			pcsg: &grovecorev1alpha1.PodCliqueScalingGroup{
+			pcsg: &grovecorev1beta1.PodCliqueScalingGroup{
 				ObjectMeta: metav1.ObjectMeta{CreationTimestamp: created},
-				Status: grovecorev1alpha1.PodCliqueScalingGroupStatus{Conditions: []metav1.Condition{{
+				Status: grovecorev1beta1.PodCliqueScalingGroupStatus{Conditions: []metav1.Condition{{
 					Type:               constants.ConditionTypeMinAvailableBreached,
 					Status:             metav1.ConditionTrue,
 					LastTransitionTime: withinGraceOfCreate,
@@ -477,9 +524,9 @@ func TestWasPCSGEverHealthy(t *testing.T) {
 		},
 		{
 			name: "MinAvailableBreached=False now — currently healthy",
-			pcsg: &grovecorev1alpha1.PodCliqueScalingGroup{
+			pcsg: &grovecorev1beta1.PodCliqueScalingGroup{
 				ObjectMeta: metav1.ObjectMeta{CreationTimestamp: created},
-				Status: grovecorev1alpha1.PodCliqueScalingGroupStatus{Conditions: []metav1.Condition{{
+				Status: grovecorev1beta1.PodCliqueScalingGroupStatus{Conditions: []metav1.Condition{{
 					Type:               constants.ConditionTypeMinAvailableBreached,
 					Status:             metav1.ConditionFalse,
 					LastTransitionTime: wellAfterCreate,
@@ -489,9 +536,9 @@ func TestWasPCSGEverHealthy(t *testing.T) {
 		},
 		{
 			name: "MinAvailableBreached=True but flipped well after create — was healthy, regressed",
-			pcsg: &grovecorev1alpha1.PodCliqueScalingGroup{
+			pcsg: &grovecorev1beta1.PodCliqueScalingGroup{
 				ObjectMeta: metav1.ObjectMeta{CreationTimestamp: created},
-				Status: grovecorev1alpha1.PodCliqueScalingGroupStatus{Conditions: []metav1.Condition{{
+				Status: grovecorev1beta1.PodCliqueScalingGroupStatus{Conditions: []metav1.Condition{{
 					Type:               constants.ConditionTypeMinAvailableBreached,
 					Status:             metav1.ConditionTrue,
 					LastTransitionTime: wellAfterCreate,
@@ -513,18 +560,18 @@ func TestWasPCSGEverHealthy(t *testing.T) {
 // candidate list — gang-termination must not fire on them.
 func TestGetMinAvailableBreachedPCLQInfoFiltersNeverScheduled(t *testing.T) {
 	scheduledAt := metav1.Now()
-	pclqBreachedNeverScheduled := grovecorev1alpha1.PodClique{
+	pclqBreachedNeverScheduled := grovecorev1beta1.PodClique{
 		ObjectMeta: metav1.ObjectMeta{Name: "never-scheduled"},
-		Status: grovecorev1alpha1.PodCliqueStatus{
+		Status: grovecorev1beta1.PodCliqueStatus{
 			Conditions: []metav1.Condition{{
 				Type:   constants.ConditionTypeMinAvailableBreached,
 				Status: metav1.ConditionTrue,
 			}},
 		},
 	}
-	pclqBreachedAfterScheduled := grovecorev1alpha1.PodClique{
+	pclqBreachedAfterScheduled := grovecorev1beta1.PodClique{
 		ObjectMeta: metav1.ObjectMeta{Name: "scheduled-once"},
-		Status: grovecorev1alpha1.PodCliqueStatus{
+		Status: grovecorev1beta1.PodCliqueStatus{
 			LastScheduled: &scheduledAt,
 			Conditions: []metav1.Condition{{
 				Type:   constants.ConditionTypeMinAvailableBreached,
@@ -533,7 +580,7 @@ func TestGetMinAvailableBreachedPCLQInfoFiltersNeverScheduled(t *testing.T) {
 		},
 	}
 
-	pclqs := []grovecorev1alpha1.PodClique{pclqBreachedNeverScheduled, pclqBreachedAfterScheduled}
+	pclqs := []grovecorev1beta1.PodClique{pclqBreachedNeverScheduled, pclqBreachedAfterScheduled}
 	actual, _ := GetMinAvailableBreachedPCLQInfo(pclqs, time.Hour, time.Now())
 	assert.Equal(t, []string{"scheduled-once"}, actual, "never-scheduled PodClique must be filtered out")
 }
@@ -546,13 +593,13 @@ func TestGroupPCLQsByPCSReplicaIndex(t *testing.T) {
 	)
 	tests := []struct {
 		name          string
-		pclqs         []grovecorev1alpha1.PodClique
+		pclqs         []grovecorev1beta1.PodClique
 		expectErr     bool
 		expectedIndex map[int]int // replica index -> number of PodCliques in that group
 	}{
 		{
 			name: "groups PodCliques by replica index",
-			pclqs: []grovecorev1alpha1.PodClique{
+			pclqs: []grovecorev1beta1.PodClique{
 				*testutils.NewPodCliqueBuilder(pcsName, pcsUID, "clq-a", namespace, 0).Build(),
 				*testutils.NewPodCliqueBuilder(pcsName, pcsUID, "clq-b", namespace, 0).Build(),
 				*testutils.NewPodCliqueBuilder(pcsName, pcsUID, "clq-a", namespace, 1).Build(),
@@ -561,7 +608,7 @@ func TestGroupPCLQsByPCSReplicaIndex(t *testing.T) {
 		},
 		{
 			name: "non-integer replica-index label is an error",
-			pclqs: []grovecorev1alpha1.PodClique{
+			pclqs: []grovecorev1beta1.PodClique{
 				*testutils.NewPodCliqueBuilder(pcsName, pcsUID, "clq-a", namespace, 0).
 					WithLabels(map[string]string{apicommon.LabelPodCliqueSetReplicaIndex: "abc"}).Build(),
 			},

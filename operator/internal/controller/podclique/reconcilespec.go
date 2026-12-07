@@ -17,17 +17,16 @@ package podclique
 import (
 	"context"
 	"fmt"
-	"slices"
-	"strconv"
 
-	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	apiconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
-	grovecorev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/internal/constants"
 	ctrlcommon "github.com/ai-dynamo/grove/operator/internal/controller/common"
 	"github.com/ai-dynamo/grove/operator/internal/controller/common/component"
 	ctrlutils "github.com/ai-dynamo/grove/operator/internal/controller/utils"
+	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
 	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
+	k8sutils "github.com/ai-dynamo/grove/operator/internal/utils/kubernetes"
 
 	"github.com/go-logr/logr"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -37,9 +36,9 @@ import (
 )
 
 // reconcileSpec performs the main reconciliation logic for PodClique spec changes
-func (r *Reconciler) reconcileSpec(ctx context.Context, logger logr.Logger, pclq *grovecorev1alpha1.PodClique) ctrlcommon.ReconcileStepResult {
+func (r *Reconciler) reconcileSpec(ctx context.Context, logger logr.Logger, pclq *grovecorev1beta1.PodClique) ctrlcommon.ReconcileStepResult {
 	log := logger.WithValues("operation", "specReconcile")
-	reconcileStepFns := []ctrlcommon.ReconcileStepFn[grovecorev1alpha1.PodClique]{
+	reconcileStepFns := []ctrlcommon.ReconcileStepFn[grovecorev1beta1.PodClique]{
 		r.ensureFinalizer,
 		r.processUpdate,
 		r.syncPCLQResources,
@@ -51,12 +50,18 @@ func (r *Reconciler) reconcileSpec(ctx context.Context, logger logr.Logger, pclq
 			return r.recordIncompleteReconcile(ctx, logger, pclq, &stepResult)
 		}
 	}
+	// Clear errors from earlier attempts after all spec reconciliation steps succeed.
+	if len(pclq.Status.LastErrors) > 0 {
+		if err := r.reconcileStatusRecorder.RecordErrors(ctx, pclq, nil); err != nil {
+			return ctrlcommon.ReconcileWithErrors("error clearing last errors", err)
+		}
+	}
 	log.V(1).Info("Finished spec reconciliation flow", "PodClique", client.ObjectKeyFromObject(pclq))
 	return ctrlcommon.ContinueReconcile()
 }
 
 // ensureFinalizer adds the PodClique finalizer if it's not already present
-func (r *Reconciler) ensureFinalizer(ctx context.Context, logger logr.Logger, pclq *grovecorev1alpha1.PodClique) ctrlcommon.ReconcileStepResult {
+func (r *Reconciler) ensureFinalizer(ctx context.Context, logger logr.Logger, pclq *grovecorev1beta1.PodClique) ctrlcommon.ReconcileStepResult {
 	if !controllerutil.ContainsFinalizer(pclq, apiconstants.FinalizerPodClique) {
 		logger.Info("Adding finalizer", "PodClique", client.ObjectKeyFromObject(pclq), "finalizerName", apiconstants.FinalizerPodClique)
 		if err := ctrlutils.AddAndPatchFinalizer(ctx, r.client, pclq, apiconstants.FinalizerPodClique); err != nil {
@@ -67,7 +72,7 @@ func (r *Reconciler) ensureFinalizer(ctx context.Context, logger logr.Logger, pc
 }
 
 // processUpdate handles update logic for PodClique when the owner PodCliqueSet has changes
-func (r *Reconciler) processUpdate(ctx context.Context, logger logr.Logger, pclq *grovecorev1alpha1.PodClique) ctrlcommon.ReconcileStepResult {
+func (r *Reconciler) processUpdate(ctx context.Context, logger logr.Logger, pclq *grovecorev1beta1.PodClique) ctrlcommon.ReconcileStepResult {
 	pclqObjectKey := client.ObjectKeyFromObject(pclq)
 	pcs, err := componentutils.GetPodCliqueSet(ctx, r.client, pclq.ObjectMeta)
 	if err != nil {
@@ -100,17 +105,20 @@ func (r *Reconciler) processUpdate(ctx context.Context, logger logr.Logger, pclq
 		if err = r.initOrResetUpdate(ctx, pcs, pclq); err != nil {
 			return ctrlcommon.ReconcileWithErrors("could not initialize RollingRecreate update", err)
 		}
+		return ctrlcommon.ReconcileAfter(
+			constants.InformerCacheSyncRetryInterval,
+			fmt.Sprintf("waiting for PodClique update progress to become visible in the informer cache: %v", pclqObjectKey),
+		)
 	}
 
 	return ctrlcommon.ContinueReconcile()
 }
 
 // shouldCheckPendingUpdatesForPCLQ determines if this PodClique should be evaluated for updates based on its owner, and the currently updating PodCliqueSet replica index
-func shouldCheckPendingUpdatesForPCLQ(logger logr.Logger, pcs *grovecorev1alpha1.PodCliqueSet, pclq *grovecorev1alpha1.PodClique) (bool, error) {
-	// Only if PCLQ does not belong to any PCSG should an update be triggered for the PCLQ. For PCLQs that belong to
-	// a PCSG, the PCSG controller will handle the updates by deleting the PCLQ resources instead of updating PCLQ pods
-	// individually.
-	if !slices.Contains(componentutils.GetPodCliqueFQNsForPCSNotInPCSG(pcs), pclq.Name) {
+func shouldCheckPendingUpdatesForPCLQ(logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, pclq *grovecorev1beta1.PodClique) (bool, error) {
+	// PCSG-owned PodCliques are updated by the PCSG controller, which replaces
+	// their resources instead of updating their Pods individually.
+	if !componentutils.IsStandalonePCLQ(pclq) {
 		return false, nil
 	}
 
@@ -125,14 +133,12 @@ func shouldCheckPendingUpdatesForPCLQ(logger logr.Logger, pcs *grovecorev1alpha1
 		return false, nil
 	}
 
-	// check if this PCLQ belongs to PCS index that is currently getting updated.
-	pcsReplicaInUpdating := pcs.Status.UpdateProgress.CurrentlyUpdating[0].ReplicaIndex
-	pcsReplicaIndexStr, ok := pclq.Labels[apicommon.LabelPodCliqueSetReplicaIndex]
-	if !ok {
-		return false, fmt.Errorf("could not determine PodCliqueSet index for this PodClique %v. Required label %s is missing", client.ObjectKeyFromObject(pclq), apicommon.LabelPodCliqueSetReplicaIndex)
+	pcsReplicaIndex, err := k8sutils.GetPodCliqueSetReplicaIndex(pclq.ObjectMeta)
+	if err != nil {
+		return false, fmt.Errorf("could not determine PodCliqueSet replica index for PodClique %v: %w", client.ObjectKeyFromObject(pclq), err)
 	}
-	if pcsReplicaIndexStr != strconv.Itoa(int(pcsReplicaInUpdating)) {
-		logger.V(1).Info("PodCliqueSet is currently under update. Skipping processing update for this PodClique as it does not belong to the PodCliqueSet Index currently being updated", "currentlyUpdatingPCSIndex", pcsReplicaInUpdating, "pcsIndexForPCLQ", pcsReplicaIndexStr)
+	if !componentutils.IsPCSReplicaSelectedForUpdate(pcs, pcsReplicaIndex) {
+		logger.V(1).Info("PodCliqueSet is under update. Skipping update processing for a PodClique outside the selected replica set", "pcsIndexForPCLQ", pcsReplicaIndex)
 		return false, nil
 	}
 
@@ -140,7 +146,7 @@ func shouldCheckPendingUpdatesForPCLQ(logger logr.Logger, pcs *grovecorev1alpha1
 }
 
 // shouldResetOrTriggerUpdate determines if an update should be started or reset based on generation hash comparison
-func shouldResetOrTriggerUpdate(pcs *grovecorev1alpha1.PodCliqueSet, pclq *grovecorev1alpha1.PodClique) bool {
+func shouldResetOrTriggerUpdate(pcs *grovecorev1beta1.PodCliqueSet, pclq *grovecorev1beta1.PodClique) bool {
 	// Wait for the first reconciliation of the PodCliqueSet
 	if pcs.Status.CurrentGenerationHash == nil {
 		return false
@@ -183,14 +189,14 @@ func shouldResetOrTriggerUpdate(pcs *grovecorev1alpha1.PodCliqueSet, pclq *grove
 }
 
 // initOrResetUpdate initializes or resets the update progress status for the PodClique
-func (r *Reconciler) initOrResetUpdate(ctx context.Context, pcs *grovecorev1alpha1.PodCliqueSet, pclq *grovecorev1alpha1.PodClique) error {
+func (r *Reconciler) initOrResetUpdate(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, pclq *grovecorev1beta1.PodClique) error {
 	podTemplateHash, err := componentutils.GetExpectedPCLQPodTemplateHash(pcs, pclq.ObjectMeta)
 	if err != nil {
 		return fmt.Errorf("could not update PodClique %s status with update progress: %w", client.ObjectKeyFromObject(pclq), err)
 	}
 	// reset and start the update
 	patch := client.MergeFrom(pclq.DeepCopy())
-	pclq.Status.UpdateProgress = &grovecorev1alpha1.PodCliqueUpdateProgress{
+	pclq.Status.UpdateProgress = &grovecorev1beta1.PodCliqueUpdateProgress{
 		UpdateStartedAt:            metav1.Now(),
 		PodCliqueSetGenerationHash: *pcs.Status.CurrentGenerationHash,
 		PodTemplateHash:            podTemplateHash,
@@ -208,16 +214,21 @@ func (r *Reconciler) initOrResetUpdate(ctx context.Context, pcs *grovecorev1alph
 }
 
 // syncPCLQResources synchronizes all managed resources for the PodClique using registered operators
-func (r *Reconciler) syncPCLQResources(ctx context.Context, logger logr.Logger, pclq *grovecorev1alpha1.PodClique) ctrlcommon.ReconcileStepResult {
+func (r *Reconciler) syncPCLQResources(ctx context.Context, logger logr.Logger, pclq *grovecorev1beta1.PodClique) ctrlcommon.ReconcileStepResult {
+	state := &component.EmptyState{}
 	for _, kind := range getOrderedKindsForSync() {
 		operator, err := r.operatorRegistry.GetOperator(kind)
 		if err != nil {
 			return ctrlcommon.ReconcileWithErrors(fmt.Sprintf("error getting operator for kind: %s", kind), err)
 		}
 		logger.V(1).Info("Syncing PodClique resources", "kind", kind)
-		if err = operator.Sync(ctx, logger, pclq); err != nil {
-			if shouldRequeue := ctrlutils.ShouldRequeueAfter(err) || ctrlutils.ShouldContinueReconcileAndRequeue(err); shouldRequeue {
-				logger.V(1).Info("retrying sync due to components", "kind", kind, "syncRetryInterval", constants.ComponentSyncRetryInterval, "message", err.Error())
+		if _, err = operator.Sync(ctx, logger, pclq, state); err != nil {
+			if requeueAfter, shouldRequeue := groveerr.GetRequeueAfter(err); shouldRequeue {
+				logger.V(1).Info("Retrying sync due to component", "kind", kind, "requeueAfter", requeueAfter, "message", err.Error())
+				return ctrlcommon.ReconcileAfter(requeueAfter, err.Error())
+			}
+			if groveerr.IsContinueReconcileAndRequeue(err) {
+				logger.V(1).Info("Retrying sync due to component", "kind", kind, "requeueAfter", constants.ComponentSyncRetryInterval, "message", err.Error())
 				return ctrlcommon.ReconcileAfter(constants.ComponentSyncRetryInterval, err.Error())
 			}
 			logger.Error(err, "failed to sync PodClique resources", "kind", kind)
@@ -228,7 +239,7 @@ func (r *Reconciler) syncPCLQResources(ctx context.Context, logger logr.Logger, 
 }
 
 // updateObservedGeneration updates the PodClique status to reflect the current generation being processed
-func (r *Reconciler) updateObservedGeneration(ctx context.Context, logger logr.Logger, pclq *grovecorev1alpha1.PodClique) ctrlcommon.ReconcileStepResult {
+func (r *Reconciler) updateObservedGeneration(ctx context.Context, logger logr.Logger, pclq *grovecorev1beta1.PodClique) ctrlcommon.ReconcileStepResult {
 	if pclq.Status.ObservedGeneration != nil && *pclq.Status.ObservedGeneration == pclq.Generation {
 		return ctrlcommon.ContinueReconcile()
 	}
@@ -244,7 +255,7 @@ func (r *Reconciler) updateObservedGeneration(ctx context.Context, logger logr.L
 }
 
 // recordIncompleteReconcile records errors from failed reconciliation steps in the PodClique status
-func (r *Reconciler) recordIncompleteReconcile(ctx context.Context, logger logr.Logger, pclq *grovecorev1alpha1.PodClique, errResult *ctrlcommon.ReconcileStepResult) ctrlcommon.ReconcileStepResult {
+func (r *Reconciler) recordIncompleteReconcile(ctx context.Context, logger logr.Logger, pclq *grovecorev1beta1.PodClique, errResult *ctrlcommon.ReconcileStepResult) ctrlcommon.ReconcileStepResult {
 	if err := r.reconcileStatusRecorder.RecordErrors(ctx, pclq, errResult); err != nil {
 		logger.Error(err, "failed to record incomplete reconcile operation")
 		// combine all errors

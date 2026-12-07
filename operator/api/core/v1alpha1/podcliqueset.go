@@ -22,6 +22,7 @@ import (
 // +genclient
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
 // +kubebuilder:object:root=true
+// +kubebuilder:deprecatedversion:warning="grove.io/v1alpha1 is deprecated; use grove.io/v1beta1"
 // +kubebuilder:subresource:status
 // +kubebuilder:subresource:scale:specpath=.spec.replicas,statuspath=.status.replicas,selectorpath=.status.hpaPodSelector
 // +kubebuilder:resource:shortName={pcs}
@@ -106,8 +107,38 @@ type PodCliqueSetStatus struct {
 	// Only if this value is not nil and the newly computed hash value is different from the persisted CurrentGenerationHash value
 	// then an update needs to be triggered.
 	CurrentGenerationHash *string `json:"currentGenerationHash,omitempty"`
+	// AppliedSchedulingConfigurationHash identifies the scheduling configuration
+	// fully realized by all expected PodCliqueSet replicas. The scheduling
+	// configuration currently comprises the effective MinAvailable values of all
+	// PodClique templates and PodCliqueScalingGroup configs.
+	// A nil value identifies an object created before scheduling-configuration
+	// hashing was introduced.
+	// +optional
+	AppliedSchedulingConfigurationHash *string `json:"appliedSchedulingConfigurationHash,omitempty"`
 	// UpdateProgress represents the progress of an update.
 	UpdateProgress *PodCliqueSetUpdateProgress `json:"updateProgress,omitempty"`
+	// ScalingProgress records replica indices selected for scale-out or scale-in.
+	// Availability-aware scale-in can remove replicas out of index order, so active replica indices may no longer
+	// form the contiguous range [0, spec.replicas). Persisting selections ensures all components reconcile the same
+	// sparse set of replica identities while scaling is in progress. It is nil when no scaling operation is in progress.
+	// +optional
+	ScalingProgress *PodCliqueSetScalingProgress `json:"scalingProgress,omitempty"`
+}
+
+// PodCliqueSetScalingProgress records replica-index selections while their managed child resources converge to the desired scaling state.
+type PodCliqueSetScalingProgress struct {
+	// ScaleOutReplicaIndices are replica indices selected for provisioning.
+	// An index is added when allocated for scale-out and removed after all expected standalone PodCliques and
+	// PodCliqueScalingGroups for it exist. Recording the index reserves it while provisioning is incomplete.
+	// +optional
+	// +listType=set
+	ScaleOutReplicaIndices []int32 `json:"scaleOutReplicaIndices,omitempty"`
+	// ScaleInReplicaIndices are replica indices selected for removal.
+	// Availability-aware selection may add indices in any order rather than removing only the highest indices.
+	// An index is removed after no managed child resources remain for it, preventing premature reuse during deletion.
+	// +optional
+	// +listType=set
+	ScaleInReplicaIndices []int32 `json:"scaleInReplicaIndices,omitempty"`
 }
 
 // PodCliqueSetUpdateStrategy defines the update strategy for a PodCliqueSet.
@@ -122,15 +153,33 @@ type PodCliqueSetUpdateStrategy struct {
 
 // PodCliqueSetUpdateProgress captures the progress of an update of the PodCliqueSet.
 type PodCliqueSetUpdateProgress struct {
+	// RequiresReplicaRecreation indicates that this update must replace PodCliqueSet replicas instead of only executing
+	// spec.updateStrategy. Grove sets this field when scheduling configuration changes and preserves it across superseding
+	// updates until replica recreation completes.
+	// +optional
+	RequiresReplicaRecreation *bool `json:"requiresReplicaRecreation,omitempty"`
+	// TargetSchedulingConfigurationHash identifies the scheduling configuration that this update must converge to.
+	// On successful completion, it is copied to PodCliqueSetStatus.AppliedSchedulingConfigurationHash.
+	// Older operators may omit this field during upgrades and downgrades.
+	// +optional
+	TargetSchedulingConfigurationHash *string `json:"targetSchedulingConfigurationHash,omitempty"`
+	// PreviousGenerationHash identifies the PodCliqueSet generation that was the update target immediately
+	// before the current update was initialized. It distinguishes replicas that had converged to the previous target from
+	// replicas that had not.
+	// +optional
+	PreviousGenerationHash *string `json:"previousGenerationHash,omitempty"`
 	// UpdateStartedAt is the time at which the update started for the PodCliqueSet.
 	UpdateStartedAt metav1.Time `json:"updateStartedAt,omitempty"`
-	// UpdateEndedAt is the time at which Grove does not have any work pending to manifest the update according to the
-	// configured update strategy.
-	//  - For rolling update strategies where Grove handles the orchestration, while the update is still in progress
-	//    it will be nil, and will be set once the update finishes where all child resources are updated by Grove with
-	//    the latest specification.
-	//  - For the OnDelete strategy, it is set to the same time as UpdateStartedAt, which implies that there is no work
-	// 	  pending on Grove.
+	// UpdateEndedAt is the time at which Grove does not have any work pending to manifest the update.
+	// For ordinary template-only updates, completion follows the configured update strategy:
+	//  - For rolling update strategies where Grove handles the orchestration, it remains nil while the update
+	//    is in progress and is set once Grove has updated all required child resources with the latest specification.
+	//  - For the OnDelete strategy, it is set to the same time as UpdateStartedAt because Grove does not
+	//    orchestrate replacement of existing Pods for an ordinary template-only update.
+	//
+	// A scheduling-configuration change requires structural replica recreation regardless of the configured
+	// strategy, including OnDelete. For such an update, this field remains nil until all required replacements
+	// complete and Grove advances AppliedSchedulingConfigurationHash to TargetSchedulingConfigurationHash.
 	// +optional
 	UpdateEndedAt *metav1.Time `json:"updateEndedAt,omitempty"`
 	// UpdatedPodCliquesCount is the number of PodCliques that have been updated to the desired PodCliqueSet
@@ -154,9 +203,13 @@ type PodCliqueSetUpdateProgress struct {
 	// +kubebuilder:default=0
 	TotalPodCliqueScalingGroupsCount int32 `json:"totalPodCliqueScalingGroupsCount,omitempty"`
 	// CurrentlyUpdating captures the progress of the PodCliqueSet replicas that are currently being updated.
-	// This field is only set for rolling update strategies where Grove handles the orchestration. It is not set for the
-	// OnDelete update strategy.
+	// For ordinary template-only updates, this field is populated only for rolling update strategies where
+	// Grove handles the orchestration. It is not set for ordinary template-only updates under OnDelete.
+	//
+	// Structural replica recreation populates this field regardless of the configured strategy, including OnDelete.
 	// +optional
+	// +listType=map
+	// +listMapKey=replicaIndex
 	CurrentlyUpdating []PodCliqueSetReplicaUpdateProgress `json:"currentlyUpdating,omitempty"`
 	// InScopeStandalonePodCliques captures the names of standalone PodCliques whose pod template
 	// changed and are therefore in scope for the current coherent update. It names what changed,
@@ -180,8 +233,12 @@ type PodCliqueSetUpdateProgress struct {
 
 // PodCliqueSetReplicaUpdateProgress captures the progress of an update for a specific PodCliqueSet replica.
 type PodCliqueSetReplicaUpdateProgress struct {
-	// ReplicaIndex is the replica index of the PodCliqueSet that is being updated.
+	// ReplicaIndex is the replica being updated. During replica recreation, it is the source replica being replaced.
 	ReplicaIndex int32 `json:"replicaIndex"`
+	// Replacement captures structural replacement progress for the source replica identified by ReplicaIndex.
+	// It is populated only during PodCliqueSet replica recreation.
+	// +optional
+	Replacement *PodCliqueSetReplicaReplacementProgress `json:"replacement,omitempty"`
 	// UpdateStartedAt is the time at which the update started for this PodCliqueSet replica index.
 	UpdateStartedAt metav1.Time `json:"updateStartedAt,omitempty"`
 	// UpdateEndedAt is the time at which the update ended for this PodCliqueSet replica index.
@@ -206,6 +263,45 @@ type PodCliqueSetReplicaUpdateProgress struct {
 	Message *string `json:"message,omitempty"`
 }
 
+// PodCliqueSetReplicaReplacementProgress captures structural replacement progress for the source replica identified by
+// PodCliqueSetReplicaUpdateProgress.ReplicaIndex.
+type PodCliqueSetReplicaReplacementProgress struct {
+	// TargetReplicaIndex is the PodCliqueSet replica index created from the latest PodCliqueSet template.
+	// +required
+	TargetReplicaIndex int32 `json:"targetReplicaIndex"`
+
+	// SourceCleanupCompletedAt is the time when every applicable replica-scoped component confirmed
+	// cleanup of the source replica identified by PodCliqueSetReplicaUpdateProgress.ReplicaIndex.
+	// Grove persists this confirmation across reconciliations and operator restarts.
+	//
+	// A same-index replacement requires this confirmation before creating target resources, so source
+	// cleanup cannot delete newly created resources at the shared index. A different-index replacement
+	// allows target creation while source cleanup is pending. Both replacement forms require confirmed
+	// source cleanup before completion can be recorded.
+	//
+	// This confirmation belongs to the source cleanup of this replacement attempt. Reusing the source
+	// index as another replacement's target does not invalidate it.
+	// +optional
+	SourceCleanupCompletedAt *metav1.Time `json:"sourceCleanupCompletedAt,omitempty"`
+
+	// RetiredSourceReplicaIndices lists source PodCliqueSet replica indices from earlier replacement
+	// attempts whose resources still require cleanup. These indices remain reserved until cleanup completes.
+	// The replacement cannot complete, or have its canceled progress removed, while this list is non-empty.
+	// A nil or empty list means no retired-source cleanup remains pending.
+	// +optional
+	// +listType=set
+	RetiredSourceReplicaIndices []int32 `json:"retiredSourceReplicaIndices,omitempty"`
+
+	// CanceledAt is the time when the replacement stopped contributing its target to the projected PodCliqueSet identity
+	// set.
+	// +optional
+	CanceledAt *metav1.Time `json:"canceledAt,omitempty"`
+
+	// CancellationMessage explains why the replacement was canceled.
+	// +optional
+	CancellationMessage *string `json:"cancellationMessage,omitempty"`
+}
+
 // RollingUpdateConfiguration carries per-component knobs for a rolling update. It attaches to each
 // standalone PodCliqueTemplateSpec and to each PodCliqueScalingGroupConfig, keeping the
 // configuration next to the component it governs. These knobs are per-component because components
@@ -215,17 +311,21 @@ type PodCliqueSetReplicaUpdateProgress struct {
 // the OnDelete strategy, where the PodCliqueSet validating webhook rejects it if set. Defaulting
 // never clears it, so removing it when switching to OnDelete is left to the consumer.
 type RollingUpdateConfiguration struct {
-	// MaxUnavailable is the maximum number of pods (for a standalone PodClique) or
-	// PodCliqueScalingGroup replicas (for a PCSG) that may be unavailable at any moment during an
-	// update of this component, measured against the component's desired count.
+	// MaxUnavailable is the maximum number of replicas of a resource that may be unavailable
+	// at any moment during an update, measured against the desired replica count.
 	//
-	// Defaulting:
-	//   - RollingRecreate: defaults to 1.
-	//   - OnDelete: not defaulted. Defaulting never clears a RollingUpdateConfiguration that is set. The validating
-	//     webhook rejects it instead, so the consumer must remove it when switching to OnDelete.
+	// When omitted, this field remains unset in the resource. The operator resolves its
+	// effective value at runtime:
+	//   - RollingRecreate: 1.
+	//   - Coherent: the component's minAvailable.
+	//
+	// A stored value takes precedence, including defaults persisted by older webhooks.
+	// Grove cannot distinguish those defaults from user-configured values. Remove the
+	// stored value to use the runtime default.
 	//
 	// Validation:
 	//   - When set, must be greater than 0.
+	//   - Coherent: must not be less than the component's minAvailable.
 	//   - OnDelete: RollingUpdate must not be set. The PodCliqueSet validating webhook rejects a
 	//     RollingUpdateConfiguration on any component when the strategy is OnDelete.
 	// +optional

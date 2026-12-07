@@ -20,7 +20,8 @@ import (
 	"time"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
-	grovecorev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
+	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
 	testutils "github.com/ai-dynamo/grove/operator/test/utils"
 
 	groveschedulerv1alpha1 "github.com/ai-dynamo/grove/scheduler/api/core/v1alpha1"
@@ -42,10 +43,10 @@ const (
 func TestBuildBootstrapEntries(t *testing.T) {
 	tests := []struct {
 		name             string
-		pcs              *grovecorev1alpha1.PodCliqueSet
+		pcs              *grovecorev1beta1.PodCliqueSet
 		existingPodGangs []groveschedulerv1alpha1.PodGang
-		expectedRoles    []grovecorev1alpha1.PodGangEntryRole
-		assertEntries    func(t *testing.T, entries []grovecorev1alpha1.PodGangEntry)
+		expectedRoles    []grovecorev1beta1.PodGangEntryRole
+		assertEntries    func(t *testing.T, entries []grovecorev1beta1.PodGangEntry)
 	}{
 		{
 			name: "standalone clique only, no scaling group",
@@ -53,9 +54,9 @@ func TestBuildBootstrapEntries(t *testing.T) {
 				WithStandaloneCliqueReplicas("clq-a", 3).
 				WithPodCliqueSetGenerationHash(ptr.To(testGenHash)).
 				Build(),
-			expectedRoles: []grovecorev1alpha1.PodGangEntryRole{grovecorev1alpha1.PodGangEntryRoleAnchor},
-			assertEntries: func(t *testing.T, entries []grovecorev1alpha1.PodGangEntry) {
-				anchor := testutils.EntryByRole(entries, grovecorev1alpha1.PodGangEntryRoleAnchor)
+			expectedRoles: []grovecorev1beta1.PodGangEntryRole{grovecorev1beta1.PodGangEntryRoleAnchor},
+			assertEntries: func(t *testing.T, entries []grovecorev1beta1.PodGangEntry) {
+				anchor := testutils.EntryByRole(entries, grovecorev1beta1.PodGangEntryRoleAnchor)
 				assert.Equal(t, int32(3), anchor.PodCliques["clq-a"])
 				assert.Empty(t, anchor.PCSGReplicaIndices)
 				assert.Nil(t, anchor.DependsOn)
@@ -67,9 +68,9 @@ func TestBuildBootstrapEntries(t *testing.T) {
 				WithScalingGroupConfig(testPCSGName, []string{"c"}, 2, 2).
 				WithPodCliqueSetGenerationHash(ptr.To(testGenHash)).
 				Build(),
-			expectedRoles: []grovecorev1alpha1.PodGangEntryRole{grovecorev1alpha1.PodGangEntryRoleAnchor},
-			assertEntries: func(t *testing.T, entries []grovecorev1alpha1.PodGangEntry) {
-				anchor := testutils.EntryByRole(entries, grovecorev1alpha1.PodGangEntryRoleAnchor)
+			expectedRoles: []grovecorev1beta1.PodGangEntryRole{grovecorev1beta1.PodGangEntryRoleAnchor},
+			assertEntries: func(t *testing.T, entries []grovecorev1beta1.PodGangEntry) {
+				anchor := testutils.EntryByRole(entries, grovecorev1beta1.PodGangEntryRoleAnchor)
 				assert.Empty(t, anchor.PodCliques)
 				assert.Equal(t, []int32{0, 1}, anchor.PCSGReplicaIndices[testPCSGName])
 			},
@@ -80,15 +81,15 @@ func TestBuildBootstrapEntries(t *testing.T) {
 				WithScalingGroupConfig(testPCSGName, []string{"c"}, 4, 2).
 				WithPodCliqueSetGenerationHash(ptr.To(testGenHash)).
 				Build(),
-			expectedRoles: []grovecorev1alpha1.PodGangEntryRole{
-				grovecorev1alpha1.PodGangEntryRoleAnchor,
-				grovecorev1alpha1.PodGangEntryRoleTail,
+			expectedRoles: []grovecorev1beta1.PodGangEntryRole{
+				grovecorev1beta1.PodGangEntryRoleAnchor,
+				grovecorev1beta1.PodGangEntryRoleTail,
 			},
-			assertEntries: func(t *testing.T, entries []grovecorev1alpha1.PodGangEntry) {
-				anchor := testutils.EntryByRole(entries, grovecorev1alpha1.PodGangEntryRoleAnchor)
+			assertEntries: func(t *testing.T, entries []grovecorev1beta1.PodGangEntry) {
+				anchor := testutils.EntryByRole(entries, grovecorev1beta1.PodGangEntryRoleAnchor)
 				assert.Empty(t, anchor.PodCliques)
 				assert.Equal(t, []int32{0, 1}, anchor.PCSGReplicaIndices[testPCSGName])
-				tail := testutils.EntryByRole(entries, grovecorev1alpha1.PodGangEntryRoleTail)
+				tail := testutils.EntryByRole(entries, grovecorev1beta1.PodGangEntryRoleTail)
 				assert.Equal(t, []int32{2, 3}, tail.PCSGReplicaIndices[testPCSGName])
 				assert.Equal(t, []string{anchor.Epoch}, tail.DependsOn)
 			},
@@ -100,15 +101,15 @@ func TestBuildBootstrapEntries(t *testing.T) {
 				WithScalingGroupConfig(testPCSGName, []string{"c"}, 4, 2).
 				WithPodCliqueSetGenerationHash(ptr.To(testGenHash)).
 				Build(),
-			expectedRoles: []grovecorev1alpha1.PodGangEntryRole{
-				grovecorev1alpha1.PodGangEntryRoleAnchor,
-				grovecorev1alpha1.PodGangEntryRoleTail,
+			expectedRoles: []grovecorev1beta1.PodGangEntryRole{
+				grovecorev1beta1.PodGangEntryRoleAnchor,
+				grovecorev1beta1.PodGangEntryRoleTail,
 			},
-			assertEntries: func(t *testing.T, entries []grovecorev1alpha1.PodGangEntry) {
-				anchor := testutils.EntryByRole(entries, grovecorev1alpha1.PodGangEntryRoleAnchor)
+			assertEntries: func(t *testing.T, entries []grovecorev1beta1.PodGangEntry) {
+				anchor := testutils.EntryByRole(entries, grovecorev1beta1.PodGangEntryRoleAnchor)
 				assert.Equal(t, int32(3), anchor.PodCliques["clq-a"])
 				assert.Equal(t, []int32{0, 1}, anchor.PCSGReplicaIndices[testPCSGName])
-				tail := testutils.EntryByRole(entries, grovecorev1alpha1.PodGangEntryRoleTail)
+				tail := testutils.EntryByRole(entries, grovecorev1beta1.PodGangEntryRoleTail)
 				assert.Equal(t, []int32{2, 3}, tail.PCSGReplicaIndices[testPCSGName])
 			},
 		},
@@ -119,11 +120,11 @@ func TestBuildBootstrapEntries(t *testing.T) {
 				WithPodCliqueSetGenerationHash(ptr.To(testGenHash)).
 				Build(),
 			existingPodGangs: []groveschedulerv1alpha1.PodGang{
-				*podGangWithEpochRole("pg-anchor", "500", grovecorev1alpha1.PodGangEntryRoleAnchor),
+				*podGangWithEpochRole("pg-anchor", "500", grovecorev1beta1.PodGangEntryRoleAnchor),
 			},
-			expectedRoles: []grovecorev1alpha1.PodGangEntryRole{grovecorev1alpha1.PodGangEntryRoleAnchor},
-			assertEntries: func(t *testing.T, entries []grovecorev1alpha1.PodGangEntry) {
-				anchor := testutils.EntryByRole(entries, grovecorev1alpha1.PodGangEntryRoleAnchor)
+			expectedRoles: []grovecorev1beta1.PodGangEntryRole{grovecorev1beta1.PodGangEntryRoleAnchor},
+			assertEntries: func(t *testing.T, entries []grovecorev1beta1.PodGangEntry) {
+				anchor := testutils.EntryByRole(entries, grovecorev1beta1.PodGangEntryRoleAnchor)
 				assert.Equal(t, "500", anchor.Epoch)
 			},
 		},
@@ -134,17 +135,17 @@ func TestBuildBootstrapEntries(t *testing.T) {
 				WithPodCliqueSetGenerationHash(ptr.To(testGenHash)).
 				Build(),
 			existingPodGangs: []groveschedulerv1alpha1.PodGang{
-				*podGangWithEpochRole("pg-anchor", "500", grovecorev1alpha1.PodGangEntryRoleAnchor),
-				*podGangWithEpochRole("pg-tail", "600", grovecorev1alpha1.PodGangEntryRoleTail),
+				*podGangWithEpochRole("pg-anchor", "500", grovecorev1beta1.PodGangEntryRoleAnchor),
+				*podGangWithEpochRole("pg-tail", "600", grovecorev1beta1.PodGangEntryRoleTail),
 			},
-			expectedRoles: []grovecorev1alpha1.PodGangEntryRole{
-				grovecorev1alpha1.PodGangEntryRoleAnchor,
-				grovecorev1alpha1.PodGangEntryRoleTail,
+			expectedRoles: []grovecorev1beta1.PodGangEntryRole{
+				grovecorev1beta1.PodGangEntryRoleAnchor,
+				grovecorev1beta1.PodGangEntryRoleTail,
 			},
-			assertEntries: func(t *testing.T, entries []grovecorev1alpha1.PodGangEntry) {
-				anchor := testutils.EntryByRole(entries, grovecorev1alpha1.PodGangEntryRoleAnchor)
+			assertEntries: func(t *testing.T, entries []grovecorev1beta1.PodGangEntry) {
+				anchor := testutils.EntryByRole(entries, grovecorev1beta1.PodGangEntryRoleAnchor)
 				assert.Equal(t, "500", anchor.Epoch)
-				tail := testutils.EntryByRole(entries, grovecorev1alpha1.PodGangEntryRoleTail)
+				tail := testutils.EntryByRole(entries, grovecorev1beta1.PodGangEntryRoleTail)
 				assert.Equal(t, "600", tail.Epoch)
 			},
 		},
@@ -155,17 +156,17 @@ func TestBuildBootstrapEntries(t *testing.T) {
 				WithPodCliqueSetGenerationHash(ptr.To(testGenHash)).
 				Build(),
 			existingPodGangs: []groveschedulerv1alpha1.PodGang{
-				*podGangWithEpochRole("pg-anchor", "500", grovecorev1alpha1.PodGangEntryRoleAnchor),
+				*podGangWithEpochRole("pg-anchor", "500", grovecorev1beta1.PodGangEntryRoleAnchor),
 			},
-			expectedRoles: []grovecorev1alpha1.PodGangEntryRole{
-				grovecorev1alpha1.PodGangEntryRoleAnchor,
-				grovecorev1alpha1.PodGangEntryRoleTail,
+			expectedRoles: []grovecorev1beta1.PodGangEntryRole{
+				grovecorev1beta1.PodGangEntryRoleAnchor,
+				grovecorev1beta1.PodGangEntryRoleTail,
 			},
-			assertEntries: func(t *testing.T, entries []grovecorev1alpha1.PodGangEntry) {
-				anchor := testutils.EntryByRole(entries, grovecorev1alpha1.PodGangEntryRoleAnchor)
+			assertEntries: func(t *testing.T, entries []grovecorev1beta1.PodGangEntry) {
+				anchor := testutils.EntryByRole(entries, grovecorev1beta1.PodGangEntryRoleAnchor)
 				assert.Equal(t, "500", anchor.Epoch)
 				// The tail epoch is assigned after the anchor epoch so anchor < tail holds.
-				tail := testutils.EntryByRole(entries, grovecorev1alpha1.PodGangEntryRoleTail)
+				tail := testutils.EntryByRole(entries, grovecorev1beta1.PodGangEntryRoleTail)
 				assert.Equal(t, "501", tail.Epoch)
 				assert.Equal(t, []string{"500"}, tail.DependsOn)
 			},
@@ -177,17 +178,17 @@ func TestBuildBootstrapEntries(t *testing.T) {
 				WithPodCliqueSetGenerationHash(ptr.To(testGenHash)).
 				Build(),
 			existingPodGangs: []groveschedulerv1alpha1.PodGang{
-				*podGangWithEpochRole("pg-tail", "600", grovecorev1alpha1.PodGangEntryRoleTail),
+				*podGangWithEpochRole("pg-tail", "600", grovecorev1beta1.PodGangEntryRoleTail),
 			},
-			expectedRoles: []grovecorev1alpha1.PodGangEntryRole{
-				grovecorev1alpha1.PodGangEntryRoleAnchor,
-				grovecorev1alpha1.PodGangEntryRoleTail,
+			expectedRoles: []grovecorev1beta1.PodGangEntryRole{
+				grovecorev1beta1.PodGangEntryRoleAnchor,
+				grovecorev1beta1.PodGangEntryRoleTail,
 			},
-			assertEntries: func(t *testing.T, entries []grovecorev1alpha1.PodGangEntry) {
+			assertEntries: func(t *testing.T, entries []grovecorev1beta1.PodGangEntry) {
 				// No anchor PodGang to reuse, so all epochs are assigned from the clock and the orphan
 				// tail epoch is ignored. anchor < tail holds.
-				anchor := testutils.EntryByRole(entries, grovecorev1alpha1.PodGangEntryRoleAnchor)
-				tail := testutils.EntryByRole(entries, grovecorev1alpha1.PodGangEntryRoleTail)
+				anchor := testutils.EntryByRole(entries, grovecorev1beta1.PodGangEntryRoleAnchor)
+				tail := testutils.EntryByRole(entries, grovecorev1beta1.PodGangEntryRoleTail)
 				assert.NotEqual(t, "600", tail.Epoch)
 				assert.Less(t, anchor.Epoch, tail.Epoch)
 			},
@@ -201,9 +202,9 @@ func TestBuildBootstrapEntries(t *testing.T) {
 			existingPodGangs: []groveschedulerv1alpha1.PodGang{
 				*testutils.NewPodGangBuilder("pg-legacy", testNamespace).Build(),
 			},
-			expectedRoles: []grovecorev1alpha1.PodGangEntryRole{grovecorev1alpha1.PodGangEntryRoleAnchor},
-			assertEntries: func(t *testing.T, entries []grovecorev1alpha1.PodGangEntry) {
-				anchor := testutils.EntryByRole(entries, grovecorev1alpha1.PodGangEntryRoleAnchor)
+			expectedRoles: []grovecorev1beta1.PodGangEntryRole{grovecorev1beta1.PodGangEntryRoleAnchor},
+			assertEntries: func(t *testing.T, entries []grovecorev1beta1.PodGangEntry) {
+				anchor := testutils.EntryByRole(entries, grovecorev1beta1.PodGangEntryRoleAnchor)
 				// A clock at 1000ns produces epoch "1000". A legacy PodGang carries no epoch to reuse.
 				assert.Equal(t, "1000", anchor.Epoch)
 			},
@@ -223,32 +224,32 @@ func TestEpochByRoleFromPodGangs(t *testing.T) {
 	tests := []struct {
 		name     string
 		podGangs []groveschedulerv1alpha1.PodGang
-		expected map[grovecorev1alpha1.PodGangEntryRole]int64
+		expected map[grovecorev1beta1.PodGangEntryRole]int64
 	}{
 		{
 			name:     "no PodGangs yields an empty map",
 			podGangs: nil,
-			expected: map[grovecorev1alpha1.PodGangEntryRole]int64{},
+			expected: map[grovecorev1beta1.PodGangEntryRole]int64{},
 		},
 		{
 			name: "reads epoch per role",
 			podGangs: []groveschedulerv1alpha1.PodGang{
-				*podGangWithEpochRole("a", "500", grovecorev1alpha1.PodGangEntryRoleAnchor),
-				*podGangWithEpochRole("t", "600", grovecorev1alpha1.PodGangEntryRoleTail),
+				*podGangWithEpochRole("a", "500", grovecorev1beta1.PodGangEntryRoleAnchor),
+				*podGangWithEpochRole("t", "600", grovecorev1beta1.PodGangEntryRoleTail),
 			},
-			expected: map[grovecorev1alpha1.PodGangEntryRole]int64{
-				grovecorev1alpha1.PodGangEntryRoleAnchor: 500,
-				grovecorev1alpha1.PodGangEntryRoleTail:   600,
+			expected: map[grovecorev1beta1.PodGangEntryRole]int64{
+				grovecorev1beta1.PodGangEntryRoleAnchor: 500,
+				grovecorev1beta1.PodGangEntryRoleTail:   600,
 			},
 		},
 		{
 			name: "first PodGang of a role wins",
 			podGangs: []groveschedulerv1alpha1.PodGang{
-				*podGangWithEpochRole("t1", "600", grovecorev1alpha1.PodGangEntryRoleTail),
-				*podGangWithEpochRole("t2", "700", grovecorev1alpha1.PodGangEntryRoleTail),
+				*podGangWithEpochRole("t1", "600", grovecorev1beta1.PodGangEntryRoleTail),
+				*podGangWithEpochRole("t2", "700", grovecorev1beta1.PodGangEntryRoleTail),
 			},
-			expected: map[grovecorev1alpha1.PodGangEntryRole]int64{
-				grovecorev1alpha1.PodGangEntryRoleTail: 600,
+			expected: map[grovecorev1beta1.PodGangEntryRole]int64{
+				grovecorev1beta1.PodGangEntryRoleTail: 600,
 			},
 		},
 		{
@@ -258,14 +259,14 @@ func TestEpochByRoleFromPodGangs(t *testing.T) {
 				*testutils.NewPodGangBuilder("epoch-only", testNamespace).
 					WithLabels(map[string]string{apicommon.LabelEpoch: "500"}).Build(),
 			},
-			expected: map[grovecorev1alpha1.PodGangEntryRole]int64{},
+			expected: map[grovecorev1beta1.PodGangEntryRole]int64{},
 		},
 		{
 			name: "skips a PodGang whose epoch label is not an integer",
 			podGangs: []groveschedulerv1alpha1.PodGang{
-				*podGangWithEpochRole("bad", "not-a-number", grovecorev1alpha1.PodGangEntryRoleAnchor),
+				*podGangWithEpochRole("bad", "not-a-number", grovecorev1beta1.PodGangEntryRoleAnchor),
 			},
-			expected: map[grovecorev1alpha1.PodGangEntryRole]int64{},
+			expected: map[grovecorev1beta1.PodGangEntryRole]int64{},
 		},
 	}
 	for _, tt := range tests {
@@ -279,11 +280,11 @@ func TestEpochByRoleFromPodGangs(t *testing.T) {
 func TestSyncEntries(t *testing.T) {
 	tests := []struct {
 		name            string
-		pcs             *grovecorev1alpha1.PodCliqueSet
-		existingEntries []grovecorev1alpha1.PodGangEntry
-		standalonePCLQs []grovecorev1alpha1.PodClique
-		pcsgs           []grovecorev1alpha1.PodCliqueScalingGroup
-		assertResult    func(t *testing.T, entries []grovecorev1alpha1.PodGangEntry)
+		pcs             *grovecorev1beta1.PodCliqueSet
+		existingEntries []grovecorev1beta1.PodGangEntry
+		standalonePCLQs []grovecorev1beta1.PodClique
+		pcsgs           []grovecorev1beta1.PodCliqueScalingGroup
+		assertResult    func(t *testing.T, entries []grovecorev1beta1.PodGangEntry)
 	}{
 		{
 			name: "no change keeps entries as is",
@@ -291,14 +292,14 @@ func TestSyncEntries(t *testing.T) {
 				WithStandaloneCliqueReplicas("clq-a", 3).
 				WithScalingGroupConfig(testPCSGName, []string{"c"}, 2, 2).
 				WithPodCliqueSetGenerationHash(ptr.To(testGenHash)).Build(),
-			existingEntries: []grovecorev1alpha1.PodGangEntry{
+			existingEntries: []grovecorev1beta1.PodGangEntry{
 				anchorEntry(map[string]int32{"clq-a": 3}, map[string][]int32{testPCSGName: {0, 1}}),
 				scaleOutEntry(nil),
 			},
-			standalonePCLQs: []grovecorev1alpha1.PodClique{standalonePCLQ("clq-a", 3)},
-			pcsgs:           []grovecorev1alpha1.PodCliqueScalingGroup{pcsg(2)},
-			assertResult: func(t *testing.T, entries []grovecorev1alpha1.PodGangEntry) {
-				anchor := testutils.EntryByRole(entries, grovecorev1alpha1.PodGangEntryRoleAnchor)
+			standalonePCLQs: []grovecorev1beta1.PodClique{standalonePCLQ("clq-a", 3)},
+			pcsgs:           []grovecorev1beta1.PodCliqueScalingGroup{pcsg(2)},
+			assertResult: func(t *testing.T, entries []grovecorev1beta1.PodGangEntry) {
+				anchor := testutils.EntryByRole(entries, grovecorev1beta1.PodGangEntryRoleAnchor)
 				assert.Equal(t, []int32{0, 1}, anchor.PCSGReplicaIndices[testPCSGName])
 				assert.Equal(t, int32(3), anchor.PodCliques["clq-a"])
 			},
@@ -308,13 +309,13 @@ func TestSyncEntries(t *testing.T) {
 			pcs: testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, "uid").
 				WithScalingGroupConfig(testPCSGName, []string{"c"}, 2, 2).
 				WithPodCliqueSetGenerationHash(ptr.To(testGenHash)).Build(),
-			existingEntries: []grovecorev1alpha1.PodGangEntry{
+			existingEntries: []grovecorev1beta1.PodGangEntry{
 				anchorEntry(nil, map[string][]int32{testPCSGName: {0, 1}}),
 				scaleOutEntry(nil),
 			},
-			pcsgs: []grovecorev1alpha1.PodCliqueScalingGroup{pcsg(3)},
-			assertResult: func(t *testing.T, entries []grovecorev1alpha1.PodGangEntry) {
-				scaleOut := testutils.EntryByRole(entries, grovecorev1alpha1.PodGangEntryRoleScaleOut)
+			pcsgs: []grovecorev1beta1.PodCliqueScalingGroup{pcsg(3)},
+			assertResult: func(t *testing.T, entries []grovecorev1beta1.PodGangEntry) {
+				scaleOut := testutils.EntryByRole(entries, grovecorev1beta1.PodGangEntryRoleScaleOut)
 				assert.Equal(t, []int32{2}, scaleOut.PCSGReplicaIndices[testPCSGName])
 			},
 		},
@@ -323,18 +324,18 @@ func TestSyncEntries(t *testing.T) {
 			pcs: testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, "uid").
 				WithScalingGroupConfig(testPCSGName, []string{"c"}, 4, 2).
 				WithPodCliqueSetGenerationHash(ptr.To(testGenHash)).Build(),
-			existingEntries: []grovecorev1alpha1.PodGangEntry{
+			existingEntries: []grovecorev1beta1.PodGangEntry{
 				anchorEntry(nil, map[string][]int32{testPCSGName: {0, 1}}),
 				tailEntry(map[string][]int32{testPCSGName: {2, 3}}),
 				scaleOutEntry(map[string][]int32{testPCSGName: {4, 5}}),
 			},
-			pcsgs: []grovecorev1alpha1.PodCliqueScalingGroup{pcsg(4)},
-			assertResult: func(t *testing.T, entries []grovecorev1alpha1.PodGangEntry) {
+			pcsgs: []grovecorev1beta1.PodCliqueScalingGroup{pcsg(4)},
+			assertResult: func(t *testing.T, entries []grovecorev1beta1.PodGangEntry) {
 				// live=4, current=6, drain 2: both come from the scaleout entry (highest indices first).
-				assert.Empty(t, testutils.EntryByRole(entries, grovecorev1alpha1.PodGangEntryRoleScaleOut).PCSGReplicaIndices[testPCSGName])
-				assert.Equal(t, []int32{2, 3}, testutils.EntryByRole(entries, grovecorev1alpha1.PodGangEntryRoleTail).PCSGReplicaIndices[testPCSGName])
+				assert.Empty(t, testutils.EntryByRole(entries, grovecorev1beta1.PodGangEntryRoleScaleOut).PCSGReplicaIndices[testPCSGName])
+				assert.Equal(t, []int32{2, 3}, testutils.EntryByRole(entries, grovecorev1beta1.PodGangEntryRoleTail).PCSGReplicaIndices[testPCSGName])
 				// The anchor is never drained; its MinAvailable indices are preserved.
-				assert.Equal(t, []int32{0, 1}, testutils.EntryByRole(entries, grovecorev1alpha1.PodGangEntryRoleAnchor).PCSGReplicaIndices[testPCSGName])
+				assert.Equal(t, []int32{0, 1}, testutils.EntryByRole(entries, grovecorev1beta1.PodGangEntryRoleAnchor).PCSGReplicaIndices[testPCSGName])
 			},
 		},
 		{
@@ -342,18 +343,18 @@ func TestSyncEntries(t *testing.T) {
 			pcs: testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, "uid").
 				WithScalingGroupConfig(testPCSGName, []string{"c"}, 4, 2).
 				WithPodCliqueSetGenerationHash(ptr.To(testGenHash)).Build(),
-			existingEntries: []grovecorev1alpha1.PodGangEntry{
+			existingEntries: []grovecorev1beta1.PodGangEntry{
 				anchorEntry(nil, map[string][]int32{testPCSGName: {0, 1}}),
 				tailEntry(map[string][]int32{testPCSGName: {2, 3}}),
 				scaleOutEntry(nil),
 			},
-			pcsgs: []grovecorev1alpha1.PodCliqueScalingGroup{pcsg(3)},
-			assertResult: func(t *testing.T, entries []grovecorev1alpha1.PodGangEntry) {
+			pcsgs: []grovecorev1beta1.PodCliqueScalingGroup{pcsg(3)},
+			assertResult: func(t *testing.T, entries []grovecorev1beta1.PodGangEntry) {
 				// live=3, current=4, drain 1: the scaleout entry has nothing, so the tail is drained.
-				assert.Empty(t, testutils.EntryByRole(entries, grovecorev1alpha1.PodGangEntryRoleScaleOut).PCSGReplicaIndices[testPCSGName])
-				assert.Equal(t, []int32{2}, testutils.EntryByRole(entries, grovecorev1alpha1.PodGangEntryRoleTail).PCSGReplicaIndices[testPCSGName])
+				assert.Empty(t, testutils.EntryByRole(entries, grovecorev1beta1.PodGangEntryRoleScaleOut).PCSGReplicaIndices[testPCSGName])
+				assert.Equal(t, []int32{2}, testutils.EntryByRole(entries, grovecorev1beta1.PodGangEntryRoleTail).PCSGReplicaIndices[testPCSGName])
 				// The anchor is never drained; its MinAvailable indices are preserved.
-				assert.Equal(t, []int32{0, 1}, testutils.EntryByRole(entries, grovecorev1alpha1.PodGangEntryRoleAnchor).PCSGReplicaIndices[testPCSGName])
+				assert.Equal(t, []int32{0, 1}, testutils.EntryByRole(entries, grovecorev1beta1.PodGangEntryRoleAnchor).PCSGReplicaIndices[testPCSGName])
 			},
 		},
 		{
@@ -361,12 +362,12 @@ func TestSyncEntries(t *testing.T) {
 			pcs: testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, "uid").
 				WithStandaloneCliqueReplicas("clq-a", 3).
 				WithPodCliqueSetGenerationHash(ptr.To(testGenHash)).Build(),
-			existingEntries: []grovecorev1alpha1.PodGangEntry{
+			existingEntries: []grovecorev1beta1.PodGangEntry{
 				anchorEntry(map[string]int32{"clq-a": 3}, nil),
 			},
-			standalonePCLQs: []grovecorev1alpha1.PodClique{standalonePCLQ("clq-a", 5)},
-			assertResult: func(t *testing.T, entries []grovecorev1alpha1.PodGangEntry) {
-				anchor := testutils.EntryByRole(entries, grovecorev1alpha1.PodGangEntryRoleAnchor)
+			standalonePCLQs: []grovecorev1beta1.PodClique{standalonePCLQ("clq-a", 5)},
+			assertResult: func(t *testing.T, entries []grovecorev1beta1.PodGangEntry) {
+				anchor := testutils.EntryByRole(entries, grovecorev1beta1.PodGangEntryRoleAnchor)
 				assert.Equal(t, int32(5), anchor.PodCliques["clq-a"])
 			},
 		},
@@ -374,10 +375,103 @@ func TestSyncEntries(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			clk := clocktesting.NewFakeClock(time.Unix(0, 5000))
-			pgm := &grovecorev1alpha1.PodGangMap{Spec: grovecorev1alpha1.PodGangMapSpec{Entries: tt.existingEntries}}
+			pgm := &grovecorev1beta1.PodGangMap{Spec: grovecorev1beta1.PodGangMapSpec{Entries: tt.existingEntries}}
 			actual, err := reconcileEntries(clk, tt.pcs, 0, pgm, nil, tt.standalonePCLQs, tt.pcsgs)
 			require.NoError(t, err)
 			tt.assertResult(t, actual)
+		})
+	}
+}
+
+// TestReconcileEntriesScalesStandalonePodCliqueDuringReplicaRecreation verifies that a
+// waiting replica follows its live PodClique count without changing its entry's generation or identity.
+func TestReconcileEntriesScalesStandalonePodCliqueDuringReplicaRecreation(t *testing.T) {
+	t.Parallel()
+
+	const (
+		cliqueName             = "clq-a"
+		waitingPCSReplicaIndex = 1
+	)
+
+	tests := []struct {
+		name     string
+		replicas int32
+	}{
+		{name: "scale out a waiting replica", replicas: 5},
+		{name: "scale in a waiting replica", replicas: 2},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			startedAt := metav1.NewTime(time.Unix(100, 0))
+			pcs := testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, testPCSUID).
+				WithReplicas(2).
+				WithPodCliqueTemplateSpec(
+					testutils.NewPodCliqueTemplateSpecBuilder(cliqueName).
+						WithReplicas(3).
+						WithMinAvailable(2).
+						Build(),
+				).
+				WithPodCliqueSetGenerationHash(new("S1")).
+				WithAppliedSchedulingConfigurationHash(new("scheduling-S0")).
+				WithUpdateProgress(&grovecorev1beta1.PodCliqueSetUpdateProgress{
+					RequiresReplicaRecreation:         new(true),
+					TargetSchedulingConfigurationHash: new("scheduling-S1"),
+					PreviousGenerationHash:            new("S0"),
+					UpdateStartedAt:                   startedAt,
+					CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{
+						{
+							ReplicaIndex:    0,
+							UpdateStartedAt: startedAt,
+							Replacement: &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{
+								TargetReplicaIndex: 0,
+							},
+						},
+					},
+				}).
+				Build()
+
+			pclq := testutils.NewPodCliqueBuilder(
+				pcs.Name, pcs.UID, cliqueName, pcs.Namespace, waitingPCSReplicaIndex,
+			).
+				WithReplicas(tc.replicas).
+				WithMinAvailable(1).
+				WithLabels(map[string]string{
+					apicommon.LabelPodCliqueSetGenerationHash: "S0",
+				}).
+				Build()
+
+			anchor := testutils.NewPodGangEntryBuilder("S0", "100").
+				WithRole(grovecorev1beta1.PodGangEntryRoleAnchor).
+				WithPodCliques(map[string]int32{cliqueName: 3}).
+				Build()
+			pgm := testutils.NewPodGangMapBuilder(
+				pcs.Name, pcs.Namespace, pcs.UID, waitingPCSReplicaIndex,
+			).
+				WithEntries(anchor).
+				Build()
+
+			before := pgm.DeepCopy()
+			want := pgm.DeepCopy()
+			want.Spec.Entries[0].PodCliques[cliqueName] = tc.replicas
+
+			got, err := reconcileEntries(
+				clocktesting.NewFakeClock(startedAt.Time),
+				pcs,
+				waitingPCSReplicaIndex,
+				pgm,
+				nil,
+				[]grovecorev1beta1.PodClique{*pclq},
+				nil,
+			)
+
+			require.NoError(t, err)
+			assert.Equal(t, want.Spec.Entries, got,
+				"only the standalone PodClique count should change")
+			assert.Equal(t, before, pgm,
+				"reconciliation must not mutate the snapshot")
 		})
 	}
 }
@@ -389,13 +483,13 @@ func TestSyncEntries(t *testing.T) {
 func TestReconcileStandaloneCliqueCountAcrossAnchors(t *testing.T) {
 	const clique = "clq-a"
 	// anchorsHighestFirst builds anchor entries ordered by descending epoch, as
-	// currentGenerationAnchorsByEpochDesc returns them. Anchor index i is stamped with epoch 100+i, so
+	// getAnchorEntriesByEpochDesc returns them. Anchor index i is stamped with epoch 100+i, so
 	// the i-th count is anchor index len-1-i.
-	anchorsHighestFirst := func(countsByIndex ...int32) []*grovecorev1alpha1.PodGangEntry {
-		anchors := make([]*grovecorev1alpha1.PodGangEntry, 0, len(countsByIndex))
+	anchorsHighestFirst := func(countsByIndex ...int32) []*grovecorev1beta1.PodGangEntry {
+		anchors := make([]*grovecorev1beta1.PodGangEntry, 0, len(countsByIndex))
 		for i := len(countsByIndex) - 1; i >= 0; i-- {
 			entry := testutils.NewPodGangEntryBuilder(testGenHash, strconv.Itoa(100+i)).
-				WithRole(grovecorev1alpha1.PodGangEntryRoleAnchor).
+				WithRole(grovecorev1beta1.PodGangEntryRoleAnchor).
 				WithPodCliques(map[string]int32{clique: countsByIndex[i]}).
 				Build()
 			anchors = append(anchors, &entry)
@@ -442,22 +536,22 @@ func TestEnsureScaleOutEntry(t *testing.T) {
 		Build()
 
 	t.Run("adds a ScaleOut depending on the current-generation anchor", func(t *testing.T) {
-		entries := []grovecorev1alpha1.PodGangEntry{
-			{Role: grovecorev1alpha1.PodGangEntryRoleAnchor, Epoch: "100", PodCliqueSetGenerationHash: testGenHash, PCSGReplicaIndices: map[string][]int32{testPCSGName: {0, 1}}},
+		entries := []grovecorev1beta1.PodGangEntry{
+			{Role: grovecorev1beta1.PodGangEntryRoleAnchor, Epoch: "100", PodCliqueSetGenerationHash: testGenHash, PCSGReplicaIndices: map[string][]int32{testPCSGName: {0, 1}}},
 		}
 
 		got, err := ensureScaleOutEntry(clk, entries, pcs, "")
 
 		require.NoError(t, err)
 		require.Len(t, got, 2)
-		scaleOut := testutils.EntryByRole(got, grovecorev1alpha1.PodGangEntryRoleScaleOut)
+		scaleOut := testutils.EntryByRole(got, grovecorev1beta1.PodGangEntryRoleScaleOut)
 		assert.Equal(t, testGenHash, scaleOut.PodCliqueSetGenerationHash)
 		assert.Equal(t, []string{"100"}, scaleOut.DependsOn)
 	})
 
 	t.Run("leaves entries unchanged when no current-generation anchor exists yet", func(t *testing.T) {
-		entries := []grovecorev1alpha1.PodGangEntry{
-			{Role: grovecorev1alpha1.PodGangEntryRoleAnchor, Epoch: "100", PodCliqueSetGenerationHash: "old-gen", PCSGReplicaIndices: map[string][]int32{testPCSGName: {0, 1}}},
+		entries := []grovecorev1beta1.PodGangEntry{
+			{Role: grovecorev1beta1.PodGangEntryRoleAnchor, Epoch: "100", PodCliqueSetGenerationHash: "old-gen", PCSGReplicaIndices: map[string][]int32{testPCSGName: {0, 1}}},
 		}
 
 		got, err := ensureScaleOutEntry(clk, entries, pcs, "")
@@ -473,10 +567,10 @@ func TestEnsureScaleOutEntry(t *testing.T) {
 // to nil through the API server.
 func TestReconcileStandaloneCliqueCountWithNilAnchorMap(t *testing.T) {
 	const clique = "frontend"
-	anchorsHighestFirst := func() []*grovecorev1alpha1.PodGangEntry {
-		highest := &grovecorev1alpha1.PodGangEntry{Role: grovecorev1alpha1.PodGangEntryRoleAnchor, Epoch: "200", PCSGReplicaIndices: map[string][]int32{"inference": {1}}}
-		base := &grovecorev1alpha1.PodGangEntry{Role: grovecorev1alpha1.PodGangEntryRoleAnchor, Epoch: "100", PodCliques: map[string]int32{clique: 2}}
-		return []*grovecorev1alpha1.PodGangEntry{highest, base}
+	anchorsHighestFirst := func() []*grovecorev1beta1.PodGangEntry {
+		highest := &grovecorev1beta1.PodGangEntry{Role: grovecorev1beta1.PodGangEntryRoleAnchor, Epoch: "200", PCSGReplicaIndices: map[string][]int32{"inference": {1}}}
+		base := &grovecorev1beta1.PodGangEntry{Role: grovecorev1beta1.PodGangEntryRoleAnchor, Epoch: "100", PodCliques: map[string]int32{clique: 2}}
+		return []*grovecorev1beta1.PodGangEntry{highest, base}
 	}
 
 	t.Run("scale-out initializes the nil map on the highest anchor", func(t *testing.T) {
@@ -498,65 +592,64 @@ func TestReconcileStandaloneCliqueCountWithNilAnchorMap(t *testing.T) {
 	})
 }
 
-// TestRemoveEmptyEntries verifies removeEmptyEntries keeps a current-generation empty ScaleOut entry
-// only while a current-generation anchor survives, drops the ScaleOut once its anchor drains to empty
-// and is removed, and never keeps an empty ScaleOut of an older generation.
+// TestRemoveEmptyEntries verifies an empty ScaleOut survives only while its referenced anchor is
+// non-empty and carries the same PCS generation hash.
 func TestRemoveEmptyEntries(t *testing.T) {
 	olderGenerationScaleOut := testutils.NewPodGangEntryBuilder("hash0", "099").
-		WithRole(grovecorev1alpha1.PodGangEntryRoleScaleOut).
+		WithRole(grovecorev1beta1.PodGangEntryRoleScaleOut).
 		WithDependsOn("098").
 		Build()
 	tests := []struct {
 		name      string
-		entries   []grovecorev1alpha1.PodGangEntry
-		wantRoles []grovecorev1alpha1.PodGangEntryRole
+		entries   []grovecorev1beta1.PodGangEntry
+		wantRoles []grovecorev1beta1.PodGangEntryRole
 	}{
 		{
 			name: "non-empty anchor keeps the empty current-generation ScaleOut",
-			entries: []grovecorev1alpha1.PodGangEntry{
+			entries: []grovecorev1beta1.PodGangEntry{
 				anchorEntry(nil, map[string][]int32{testPCSGName: {0, 1}}),
 				scaleOutEntry(nil),
 			},
-			wantRoles: []grovecorev1alpha1.PodGangEntryRole{
-				grovecorev1alpha1.PodGangEntryRoleAnchor,
-				grovecorev1alpha1.PodGangEntryRoleScaleOut,
+			wantRoles: []grovecorev1beta1.PodGangEntryRole{
+				grovecorev1beta1.PodGangEntryRoleAnchor,
+				grovecorev1beta1.PodGangEntryRoleScaleOut,
 			},
 		},
 		{
 			name: "empty anchor is removed and its empty ScaleOut is removed with it",
-			entries: []grovecorev1alpha1.PodGangEntry{
+			entries: []grovecorev1beta1.PodGangEntry{
 				anchorEntry(nil, map[string][]int32{testPCSGName: {}}),
 				scaleOutEntry(nil),
 			},
-			wantRoles: []grovecorev1alpha1.PodGangEntryRole{},
+			wantRoles: []grovecorev1beta1.PodGangEntryRole{},
 		},
 		{
 			name: "empty tail is removed while a non-empty anchor and its ScaleOut remain",
-			entries: []grovecorev1alpha1.PodGangEntry{
+			entries: []grovecorev1beta1.PodGangEntry{
 				anchorEntry(nil, map[string][]int32{testPCSGName: {0, 1}}),
 				tailEntry(map[string][]int32{testPCSGName: {}}),
 				scaleOutEntry(nil),
 			},
-			wantRoles: []grovecorev1alpha1.PodGangEntryRole{
-				grovecorev1alpha1.PodGangEntryRoleAnchor,
-				grovecorev1alpha1.PodGangEntryRoleScaleOut,
+			wantRoles: []grovecorev1beta1.PodGangEntryRole{
+				grovecorev1beta1.PodGangEntryRoleAnchor,
+				grovecorev1beta1.PodGangEntryRoleScaleOut,
 			},
 		},
 		{
-			name: "empty ScaleOut of an older generation is removed even when a current anchor survives",
-			entries: []grovecorev1alpha1.PodGangEntry{
+			name: "an unrelated surviving anchor does not retain an empty ScaleOut whose dependency is missing",
+			entries: []grovecorev1beta1.PodGangEntry{
 				anchorEntry(nil, map[string][]int32{testPCSGName: {0, 1}}),
 				olderGenerationScaleOut,
 			},
-			wantRoles: []grovecorev1alpha1.PodGangEntryRole{
-				grovecorev1alpha1.PodGangEntryRoleAnchor,
+			wantRoles: []grovecorev1beta1.PodGangEntryRole{
+				grovecorev1beta1.PodGangEntryRoleAnchor,
 			},
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			retained := removeEmptyEntries(tc.entries, testGenHash)
-			actualRoles := make([]grovecorev1alpha1.PodGangEntryRole, 0, len(retained))
+			retained := removeEmptyEntries(tc.entries)
+			actualRoles := make([]grovecorev1beta1.PodGangEntryRole, 0, len(retained))
 			for _, entry := range retained {
 				actualRoles = append(actualRoles, entry.Role)
 			}
@@ -573,13 +666,13 @@ func TestRemovePCSGReplicaIndicesAtOrAbove(t *testing.T) {
 	const pcsgName = "inference"
 	tests := []struct {
 		name            string
-		entries         []grovecorev1alpha1.PodGangEntry
+		entries         []grovecorev1beta1.PodGangEntry
 		newReplicaCount int32
 		wantIndices     [][]int32
 	}{
 		{
 			name: "removes indices at or above the new count across scale-out, tail and anchor entries",
-			entries: []grovecorev1alpha1.PodGangEntry{
+			entries: []grovecorev1beta1.PodGangEntry{
 				anchorEntry(nil, map[string][]int32{pcsgName: {0}}),
 				tailEntry(map[string][]int32{pcsgName: {1, 2}}),
 				anchorEntry(nil, map[string][]int32{pcsgName: {3}}),
@@ -592,7 +685,7 @@ func TestRemovePCSGReplicaIndicesAtOrAbove(t *testing.T) {
 		},
 		{
 			name: "keeps the base anchor MinAvailable indices when scaling to MinAvailable",
-			entries: []grovecorev1alpha1.PodGangEntry{
+			entries: []grovecorev1beta1.PodGangEntry{
 				anchorEntry(nil, map[string][]int32{pcsgName: {0, 1}}),
 				tailEntry(map[string][]int32{pcsgName: {2, 3}}),
 			},
@@ -601,7 +694,7 @@ func TestRemovePCSGReplicaIndicesAtOrAbove(t *testing.T) {
 		},
 		{
 			name: "scale to zero removes every index",
-			entries: []grovecorev1alpha1.PodGangEntry{
+			entries: []grovecorev1beta1.PodGangEntry{
 				anchorEntry(nil, map[string][]int32{pcsgName: {0}}),
 				tailEntry(map[string][]int32{pcsgName: {1, 2}}),
 			},
@@ -624,8 +717,209 @@ func TestRemovePCSGReplicaIndicesAtOrAbove(t *testing.T) {
 	}
 }
 
+// TestRemoveEmptyScaleOutEntries checks dependency-relative retention, including older generations,
+// missing and drained anchors, and deletion that compacts the slice before visiting the ScaleOut.
+func TestRemoveEmptyScaleOutEntries(t *testing.T) {
+	tests := []struct {
+		name            string
+		anchorHash      string
+		anchorPods      int32
+		dependsOn       []string
+		scaleOutIndices map[string][]int32
+		wantScaleOut    bool
+	}{
+		{name: "matching old-generation anchor", anchorHash: "old", anchorPods: 1, dependsOn: []string{"100"}, wantScaleOut: true},
+		{name: "mismatched anchor generation", anchorHash: "new", anchorPods: 1, dependsOn: []string{"100"}},
+		{name: "missing dependency despite surviving anchor", anchorHash: "old", anchorPods: 1, dependsOn: []string{"99"}},
+		{name: "drained anchor", anchorHash: "old", dependsOn: []string{"100"}},
+		{name: "no anchor dependency", anchorHash: "old", anchorPods: 1},
+		{name: "multiple dependencies", anchorHash: "old", anchorPods: 1, dependsOn: []string{"100", "99"}},
+		{name: "non-empty ScaleOut survives missing dependency", anchorHash: "old", anchorPods: 1, dependsOn: []string{"99"}, scaleOutIndices: map[string][]int32{"inference": {2}}, wantScaleOut: true},
+		{name: "non-empty ScaleOut survives drained anchor", anchorHash: "old", dependsOn: []string{"100"}, scaleOutIndices: map[string][]int32{"inference": {2}}, wantScaleOut: true},
+		{name: "non-empty ScaleOut survives mismatched hash", anchorHash: "new", anchorPods: 1, dependsOn: []string{"100"}, scaleOutIndices: map[string][]int32{"inference": {2}}, wantScaleOut: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			anchor := testutils.NewPodGangEntryBuilder(tc.anchorHash, "100").
+				WithRole(grovecorev1beta1.PodGangEntryRoleAnchor).
+				WithPodCliques(map[string]int32{"router": tc.anchorPods}).Build()
+			scaleOut := testutils.NewPodGangEntryBuilder("old", "102").
+				WithRole(grovecorev1beta1.PodGangEntryRoleScaleOut).
+				WithDependsOn(tc.dependsOn...).WithPCSGReplicaIndices(tc.scaleOutIndices).Build()
+			emptyTail := testutils.NewPodGangEntryBuilder("old", "101").WithRole(grovecorev1beta1.PodGangEntryRoleTail).Build()
+			got := removeEmptyEntries([]grovecorev1beta1.PodGangEntry{emptyTail, anchor, scaleOut})
+			want := make([]grovecorev1beta1.PodGangEntry, 0, 2)
+			if tc.anchorPods > 0 {
+				want = append(want, anchor)
+			}
+			if tc.wantScaleOut {
+				want = append(want, scaleOut)
+			}
+			assert.Equal(t, want, got)
+		})
+	}
+}
+
+// TestAdvanceEmptyScaleOutWithAnchor checks lockstep advancement in either entry order and verifies
+// that only a matching ScaleOut follows an anchor that actually advances in this pass.
+func TestAdvanceEmptyScaleOutWithAnchor(t *testing.T) {
+	tests := []struct {
+		name          string
+		anchorHash    string
+		anchorPods    map[string]int32
+		scaleOutHash  string
+		dependsOn     []string
+		scaleOutFirst bool
+		wantAnchor    string
+		wantScaleOut  string
+	}{
+		{name: "advancing anchor", anchorHash: "old", anchorPods: map[string]int32{"router": 1}, scaleOutHash: "old", dependsOn: []string{"100"}, wantAnchor: "new", wantScaleOut: "new"},
+		{name: "ScaleOut precedes advancing anchor", anchorHash: "old", anchorPods: map[string]int32{"router": 1}, scaleOutHash: "old", dependsOn: []string{"100"}, scaleOutFirst: true, wantAnchor: "new", wantScaleOut: "new"},
+		{name: "anchor still holds in-scope content", anchorHash: "old", anchorPods: map[string]int32{"frontend": 1, "router": 1}, scaleOutHash: "old", dependsOn: []string{"100"}, wantAnchor: "old", wantScaleOut: "old"},
+		{name: "anchor was already current", anchorHash: "new", anchorPods: map[string]int32{"router": 1}, scaleOutHash: "old", dependsOn: []string{"100"}, wantAnchor: "new", wantScaleOut: "old"},
+		{name: "pre-existing mismatch is not repaired", anchorHash: "old", anchorPods: map[string]int32{"router": 1}, scaleOutHash: "older", dependsOn: []string{"100"}, wantAnchor: "new", wantScaleOut: "older"},
+		{name: "missing dependency", anchorHash: "old", anchorPods: map[string]int32{"router": 1}, scaleOutHash: "old", dependsOn: []string{"99"}, wantAnchor: "new", wantScaleOut: "old"},
+		{name: "drained anchor does not advance", anchorHash: "old", scaleOutHash: "old", dependsOn: []string{"100"}, wantAnchor: "old", wantScaleOut: "old"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			entries := []grovecorev1beta1.PodGangEntry{
+				testutils.NewPodGangEntryBuilder(tc.anchorHash, "100").WithRole(grovecorev1beta1.PodGangEntryRoleAnchor).WithPodCliques(tc.anchorPods).Build(),
+				testutils.NewPodGangEntryBuilder(tc.scaleOutHash, "102").WithRole(grovecorev1beta1.PodGangEntryRoleScaleOut).WithDependsOn(tc.dependsOn...).Build(),
+			}
+			want := clonePodGangEntries(entries)
+			want[0].PodCliqueSetGenerationHash = tc.wantAnchor
+			want[1].PodCliqueSetGenerationHash = tc.wantScaleOut
+			if tc.scaleOutFirst {
+				entries[0], entries[1] = entries[1], entries[0]
+				want[0], want[1] = want[1], want[0]
+			}
+			mvu := &mvuTemplate{standalonePCLQs: map[string]int32{"frontend": 1}}
+			got := advanceFullyDrainedEntries(entries, "new", mvu)
+			assert.Equal(t, want, got, "only the generation hashes may change")
+		})
+	}
+}
+
+// TestHeldEntriesReconvergesEmptyScaleOut covers the held and no-more-substeps return path. It must
+// advance a matching ScaleOut, remove stale empty entries, and leave the planner snapshot untouched.
+func TestHeldEntriesReconvergesEmptyScaleOut(t *testing.T) {
+	tests := []struct {
+		name         string
+		anchorPods   int32
+		scaleOutHash string
+		wantScaleOut bool
+	}{
+		{name: "matching ScaleOut advances", anchorPods: 1, scaleOutHash: "old", wantScaleOut: true},
+		{name: "mismatched ScaleOut is removed", anchorPods: 1, scaleOutHash: "older"},
+		{name: "drained anchor and ScaleOut are removed", scaleOutHash: "old"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			anchor := testutils.NewPodGangEntryBuilder("old", "100").WithRole(grovecorev1beta1.PodGangEntryRoleAnchor).
+				WithPodCliques(map[string]int32{"router": tc.anchorPods}).Build()
+			scaleOut := testutils.NewPodGangEntryBuilder(tc.scaleOutHash, "102").WithRole(grovecorev1beta1.PodGangEntryRoleScaleOut).WithDependsOn("100").Build()
+			planner := &subStepPlanner{
+				pcs: pcsWithCurrentHash("new"), mvu: &mvuTemplate{standalonePCLQs: map[string]int32{"frontend": 1}},
+				entries: []grovecorev1beta1.PodGangEntry{anchor, scaleOut},
+			}
+			before := clonePodGangEntries(planner.entries)
+			want := make([]grovecorev1beta1.PodGangEntry, 0, 2)
+			if tc.anchorPods > 0 {
+				anchor.PodCliqueSetGenerationHash = "new"
+				want = append(want, anchor)
+			}
+			if tc.wantScaleOut {
+				scaleOut.PodCliqueSetGenerationHash = "new"
+				want = append(want, scaleOut)
+			}
+			got := planner.heldEntries()
+			assert.Equal(t, want, got)
+			assert.Equal(t, before, planner.entries, "held reconvergence must not mutate the snapshot")
+			planner.entries = got
+			assert.Equal(t, got, planner.heldEntries(), "repeated held reconvergence must be idempotent")
+		})
+	}
+}
+
+// TestApplySubStepAdvancesEmptyScaleOut verifies that the final frontend drain advances an old anchor
+// still holding out-of-scope inference, along with its empty ScaleOut, before cleanup runs.
+func TestApplySubStepAdvancesEmptyScaleOut(t *testing.T) {
+	entries := []grovecorev1beta1.PodGangEntry{
+		testutils.NewPodGangEntryBuilder("old", "100").WithRole(grovecorev1beta1.PodGangEntryRoleAnchor).
+			WithPodCliques(map[string]int32{"frontend": 1}).WithPCSGReplicaIndices(map[string][]int32{"inference": {0}}).Build(),
+		testutils.NewPodGangEntryBuilder("old", "102").WithRole(grovecorev1beta1.PodGangEntryRoleScaleOut).WithDependsOn("100").Build(),
+	}
+	planner := &subStepPlanner{
+		pcs: pcsWithCurrentHash("new"), mvu: &mvuTemplate{standalonePCLQs: map[string]int32{"frontend": 1}}, entries: entries,
+	}
+	before := clonePodGangEntries(entries)
+	got, err := planner.applySubStep(subStep{
+		epoch: "200", opensAnchor: true, standalonePCLQCountsToRoll: map[string]int32{"frontend": 1},
+	})
+	require.NoError(t, err)
+	require.Len(t, got, 3)
+	wantAnchor := *before[0].DeepCopy()
+	wantAnchor.PodCliques["frontend"] = 0
+	wantAnchor.PodCliqueSetGenerationHash = "new"
+	wantScaleOut := before[1]
+	wantScaleOut.PodCliqueSetGenerationHash = "new"
+	assert.Equal(t, wantAnchor, got[0])
+	assert.Equal(t, wantScaleOut, got[1])
+	assert.True(t, componentutils.IsPodGangMapAtSingleGeneration(got, "new"))
+	assert.Equal(t, before, planner.entries, "applying a sub-step must not mutate the snapshot")
+}
+
+// TestReconcileEntriesPreservesScaleOutIdentity exercises frozen coherent and recreation replicas,
+// idle Coherent and ordinary RollingRecreate advancement, and same-pass replacement of a missing current ScaleOut.
+func TestReconcileEntriesPreservesScaleOutIdentity(t *testing.T) {
+	tests := []struct {
+		name             string
+		strategy         grovecorev1beta1.UpdateStrategyType
+		coherentUpdating bool
+		recreation       bool
+		anchorHash       string
+		scaleOutEpoch    string
+		wantHash         string
+		wantEpoch        string
+	}{
+		{name: "frozen coherent replica", strategy: grovecorev1beta1.CoherentStrategy, coherentUpdating: true, anchorHash: "old", scaleOutEpoch: "102", wantHash: "old", wantEpoch: "102"},
+		{name: "frozen recreation replica", strategy: grovecorev1beta1.RollingRecreateStrategy, recreation: true, anchorHash: "old", scaleOutEpoch: "102", wantHash: "old", wantEpoch: "102"},
+		{name: "idle coherent preserves scale-out epoch during normalization", strategy: grovecorev1beta1.CoherentStrategy, anchorHash: "old", scaleOutEpoch: "102", wantHash: "new", wantEpoch: "102"},
+		{name: "ordinary rolling recreate", strategy: grovecorev1beta1.RollingRecreateStrategy, anchorHash: "old", scaleOutEpoch: "102", wantHash: "new", wantEpoch: "102"},
+		{name: "same-pass creation and mismatch removal", strategy: grovecorev1beta1.CoherentStrategy, coherentUpdating: true, anchorHash: "new", scaleOutEpoch: "102", wantHash: "new", wantEpoch: "5000"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pcs := testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, "uid").
+				WithScalingGroupConfig(testPCSGName, []string{"c"}, 2, 2).
+				WithPodCliqueSetGenerationHash(ptr.To("new")).
+				WithUpdateStrategy(&grovecorev1beta1.PodCliqueSetUpdateStrategy{Type: tc.strategy}).Build()
+			if tc.coherentUpdating || tc.recreation {
+				pcs.Status.UpdateProgress = &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: new(tc.recreation)}
+			}
+			entries := []grovecorev1beta1.PodGangEntry{
+				testutils.NewPodGangEntryBuilder(tc.anchorHash, "100").WithRole(grovecorev1beta1.PodGangEntryRoleAnchor).
+					WithPCSGReplicaIndices(map[string][]int32{testPCSGName: {0, 1}}).Build(),
+				testutils.NewPodGangEntryBuilder("old", tc.scaleOutEpoch).WithRole(grovecorev1beta1.PodGangEntryRoleScaleOut).WithDependsOn("100").Build(),
+			}
+			pgm := &grovecorev1beta1.PodGangMap{Spec: grovecorev1beta1.PodGangMapSpec{Entries: entries}}
+			before := pgm.DeepCopy()
+			got, err := reconcileEntries(clocktesting.NewFakeClock(time.Unix(0, 5000)), pcs, 0, pgm, nil, nil, []grovecorev1beta1.PodCliqueScalingGroup{pcsg(2)})
+			require.NoError(t, err)
+			require.Len(t, got, 2)
+			scaleOut := testutils.EntryByRole(got, grovecorev1beta1.PodGangEntryRoleScaleOut)
+			assert.Equal(t, tc.wantHash, scaleOut.PodCliqueSetGenerationHash)
+			assert.Equal(t, tc.wantEpoch, scaleOut.Epoch)
+			assert.Equal(t, []string{"100"}, scaleOut.DependsOn)
+			assert.True(t, isPodGangEntryEmpty(scaleOut))
+			assert.Equal(t, before, pgm, "steady-state reconciliation must not mutate the snapshot")
+		})
+	}
+}
+
 // podGangWithEpochRole builds a PodGang carrying the grove.io/epoch and grove.io/podgang-role labels.
-func podGangWithEpochRole(name, epoch string, role grovecorev1alpha1.PodGangEntryRole) *groveschedulerv1alpha1.PodGang {
+func podGangWithEpochRole(name, epoch string, role grovecorev1beta1.PodGangEntryRole) *groveschedulerv1alpha1.PodGang {
 	return testutils.NewPodGangBuilder(name, testNamespace).
 		WithLabels(map[string]string{
 			apicommon.LabelEpoch:       epoch,
@@ -633,44 +927,44 @@ func podGangWithEpochRole(name, epoch string, role grovecorev1alpha1.PodGangEntr
 		}).Build()
 }
 
-func anchorEntry(podCliques map[string]int32, pcsgIndices map[string][]int32) grovecorev1alpha1.PodGangEntry {
+func anchorEntry(podCliques map[string]int32, pcsgIndices map[string][]int32) grovecorev1beta1.PodGangEntry {
 	return testutils.NewPodGangEntryBuilder(testGenHash, "100").
-		WithRole(grovecorev1alpha1.PodGangEntryRoleAnchor).
+		WithRole(grovecorev1beta1.PodGangEntryRoleAnchor).
 		WithPodCliques(podCliques).
 		WithPCSGReplicaIndices(pcsgIndices).
 		Build()
 }
 
-func tailEntry(pcsgIndices map[string][]int32) grovecorev1alpha1.PodGangEntry {
+func tailEntry(pcsgIndices map[string][]int32) grovecorev1beta1.PodGangEntry {
 	return testutils.NewPodGangEntryBuilder(testGenHash, "101").
-		WithRole(grovecorev1alpha1.PodGangEntryRoleTail).
+		WithRole(grovecorev1beta1.PodGangEntryRoleTail).
 		WithPCSGReplicaIndices(pcsgIndices).
 		WithDependsOn("100").
 		Build()
 }
 
-func scaleOutEntry(pcsgIndices map[string][]int32) grovecorev1alpha1.PodGangEntry {
+func scaleOutEntry(pcsgIndices map[string][]int32) grovecorev1beta1.PodGangEntry {
 	return testutils.NewPodGangEntryBuilder(testGenHash, "102").
-		WithRole(grovecorev1alpha1.PodGangEntryRoleScaleOut).
+		WithRole(grovecorev1beta1.PodGangEntryRoleScaleOut).
 		WithPCSGReplicaIndices(pcsgIndices).
 		WithDependsOn("100").
 		Build()
 }
 
-func standalonePCLQ(cliqueName string, replicas int32) grovecorev1alpha1.PodClique {
-	return grovecorev1alpha1.PodClique{
+func standalonePCLQ(cliqueName string, replicas int32) grovecorev1beta1.PodClique {
+	return grovecorev1beta1.PodClique{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: apicommon.GeneratePodCliqueName(apicommon.ResourceNameReplica{Name: testPCSName, Replica: 0}, cliqueName),
 		},
-		Spec: grovecorev1alpha1.PodCliqueSpec{Replicas: replicas},
+		Spec: grovecorev1beta1.PodCliqueSpec{Replicas: replicas},
 	}
 }
 
-func pcsg(replicas int32) grovecorev1alpha1.PodCliqueScalingGroup {
-	return grovecorev1alpha1.PodCliqueScalingGroup{
+func pcsg(replicas int32) grovecorev1beta1.PodCliqueScalingGroup {
+	return grovecorev1beta1.PodCliqueScalingGroup{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: apicommon.GeneratePodCliqueScalingGroupName(apicommon.ResourceNameReplica{Name: testPCSName, Replica: 0}, testPCSGName),
 		},
-		Spec: grovecorev1alpha1.PodCliqueScalingGroupSpec{Replicas: replicas, MinAvailable: ptr.To(int32(2))},
+		Spec: grovecorev1beta1.PodCliqueScalingGroupSpec{Replicas: replicas, MinAvailable: ptr.To(int32(2))},
 	}
 }

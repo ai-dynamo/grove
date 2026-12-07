@@ -22,10 +22,11 @@ import (
 	"reflect"
 
 	corev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	corev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/e2e/waiter"
 	groveschedulerv1alpha1 "github.com/ai-dynamo/grove/scheduler/api/core/v1alpha1"
-	kaitopologyv1alpha1 "github.com/kai-scheduler/KAI-scheduler/pkg/apis/kai/v1alpha1"
-	kaischedulingv2alpha2 "github.com/kai-scheduler/KAI-scheduler/pkg/apis/scheduling/v2alpha2"
+	kaitopologyv1alpha1 "github.com/kai-scheduler/api/kai/v1alpha1"
+	kaischedulingv2alpha2 "github.com/kai-scheduler/api/scheduling/v2alpha2"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -37,6 +38,7 @@ import (
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	crlog "sigs.k8s.io/controller-runtime/pkg/log"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
 // Client is the unified Kubernetes client for e2e tests.
@@ -53,9 +55,11 @@ type Client struct {
 var schemeBuilder = runtime.SchemeBuilder{
 	clientgoscheme.AddToScheme,
 	corev1alpha1.AddToScheme,
+	corev1beta1.AddToScheme,
 	groveschedulerv1alpha1.AddToScheme,
 	kaischedulingv2alpha2.AddToScheme,
 	kaitopologyv1alpha1.AddToScheme,
+	kueuev1beta2.AddToScheme,
 }
 
 // newScheme creates a runtime.Scheme with all e2e types registered.

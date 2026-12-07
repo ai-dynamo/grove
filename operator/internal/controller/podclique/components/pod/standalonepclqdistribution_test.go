@@ -21,8 +21,8 @@ import (
 	"time"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
-	configv1alpha1 "github.com/ai-dynamo/grove/operator/api/config/v1alpha1"
-	grovecorev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	configv1beta1 "github.com/ai-dynamo/grove/operator/api/config/v1beta1"
+	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/internal/controller/common/component"
 	componentutils "github.com/ai-dynamo/grove/operator/internal/controller/podclique/expectations"
 	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
@@ -51,17 +51,17 @@ func TestBuildDesiredCountByPodGang(t *testing.T) {
 	anchor1 := podGangNameForEpoch(testAnchor1Epoch)
 	tests := []struct {
 		name     string
-		entries  []grovecorev1alpha1.PodGangEntry
+		entries  []grovecorev1beta1.PodGangEntry
 		expected map[string]int32
 	}{
 		{
 			name:     "single anchor carrying the clique",
-			entries:  []grovecorev1alpha1.PodGangEntry{anchorEntryWithCliques(testAnchor0Epoch, map[string]int32{testCliqueName: 3})},
+			entries:  []grovecorev1beta1.PodGangEntry{anchorEntryWithCliques(testAnchor0Epoch, map[string]int32{testCliqueName: 3})},
 			expected: map[string]int32{anchor0: 3},
 		},
 		{
 			name: "multiple anchors carrying the clique",
-			entries: []grovecorev1alpha1.PodGangEntry{
+			entries: []grovecorev1beta1.PodGangEntry{
 				anchorEntryWithCliques(testAnchor0Epoch, map[string]int32{testCliqueName: 3}),
 				anchorEntryWithCliques(testAnchor1Epoch, map[string]int32{testCliqueName: 2}),
 			},
@@ -69,12 +69,12 @@ func TestBuildDesiredCountByPodGang(t *testing.T) {
 		},
 		{
 			name:     "entry without the clique is skipped",
-			entries:  []grovecorev1alpha1.PodGangEntry{anchorEntryWithCliques(testAnchor0Epoch, map[string]int32{"other": 3})},
+			entries:  []grovecorev1beta1.PodGangEntry{anchorEntryWithCliques(testAnchor0Epoch, map[string]int32{"other": 3})},
 			expected: map[string]int32{},
 		},
 		{
 			name:     "entry with a zero count is skipped",
-			entries:  []grovecorev1alpha1.PodGangEntry{anchorEntryWithCliques(testAnchor0Epoch, map[string]int32{testCliqueName: 0})},
+			entries:  []grovecorev1beta1.PodGangEntry{anchorEntryWithCliques(testAnchor0Epoch, map[string]int32{testCliqueName: 0})},
 			expected: map[string]int32{},
 		},
 	}
@@ -112,6 +112,7 @@ func TestComputeCountDeltaByPodGang(t *testing.T) {
 		terminatingPods map[string][]*corev1.Pod
 		createExpUID    map[string][]types.UID // pending creates per PodGang
 		deleteExpUID    map[string][]types.UID // pending deletes per PodGang
+		finalizer       bool                   // whether the scheduler backend implements scheduler.Finalizer
 		expected        map[string]int32
 	}{
 		{
@@ -179,6 +180,42 @@ func TestComputeCountDeltaByPodGang(t *testing.T) {
 			deleteExpUID:    map[string][]types.UID{"pg-a": {"terminating"}},
 			expected:        map[string]int32{"pg-a": 2},
 		},
+		{
+			name:            "a terminating pod the scheduler still counts withholds its replacement",
+			desired:         map[string]int32{"pg-a": 2},
+			livePods:        map[string][]*corev1.Pod{"pg-a": {nonTerminatingPodInPodGang("pod-a", "pg-a", "")}},
+			terminatingPods: map[string][]*corev1.Pod{"pg-a": {scheduledTerminatingPod("pod-b", "pg-a", corev1.PodRunning)}},
+			deleteExpUID:    map[string][]types.UID{"pg-a": {"terminating"}},
+			finalizer:       true,
+			expected:        map[string]int32{},
+		},
+		{
+			name:            "a failed terminating pod no longer withholds its replacement",
+			desired:         map[string]int32{"pg-a": 2},
+			livePods:        map[string][]*corev1.Pod{"pg-a": {nonTerminatingPodInPodGang("pod-a", "pg-a", "")}},
+			terminatingPods: map[string][]*corev1.Pod{"pg-a": {scheduledTerminatingPod("pod-b", "pg-a", corev1.PodFailed)}},
+			deleteExpUID:    map[string][]types.UID{"pg-a": {"terminating"}},
+			finalizer:       true,
+			expected:        map[string]int32{"pg-a": 1},
+		},
+		{
+			name:            "withholding replacements never adds deletions",
+			desired:         map[string]int32{"pg-a": 1},
+			livePods:        map[string][]*corev1.Pod{"pg-a": {nonTerminatingPodInPodGang("pod-a", "pg-a", ""), nonTerminatingPodInPodGang("pod-b", "pg-a", "")}},
+			terminatingPods: map[string][]*corev1.Pod{"pg-a": {scheduledTerminatingPod("pod-c", "pg-a", corev1.PodRunning)}},
+			deleteExpUID:    map[string][]types.UID{"pg-a": {"terminating"}},
+			finalizer:       true,
+			expected:        map[string]int32{"pg-a": -1},
+		},
+		{
+			// Without a delete expectation, as after an operator restart, the terminating pod already counts as live.
+			name:            "a terminating pod still counted as live is not withheld twice",
+			desired:         map[string]int32{"pg-a": 3},
+			livePods:        map[string][]*corev1.Pod{"pg-a": {nonTerminatingPodInPodGang("pod-a", "pg-a", "")}},
+			terminatingPods: map[string][]*corev1.Pod{"pg-a": {scheduledTerminatingPod("pod-b", "pg-a", corev1.PodRunning)}},
+			finalizer:       true,
+			expected:        map[string]int32{"pg-a": 1},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -195,6 +232,9 @@ func TestComputeCountDeltaByPodGang(t *testing.T) {
 			}
 			r := _resource{expectationsStore: store}
 			ss := &syncSnapshot{pclq: pclq}
+			if tc.finalizer {
+				ss.finalizer = testutils.NewFakeFinalizerBackend("kueue")
+			}
 
 			actual, err := r.computeCountDeltaByPodGang(ss, tc.desired, podsByPodGang)
 			require.NoError(t, err)
@@ -330,9 +370,138 @@ func TestReconcileStandalonePCLQDistributionEarlyReturn(t *testing.T) {
 			r := &_resource{client: builder.Build()}
 
 			err := r.reconcileStandalonePCLQDistribution(context.Background(), logr.Discard(), tc.ss)
-			testutils.AssertGroveError(t, &groveerr.GroveError{Code: groveerr.ErrCodeRequeueAfter, Operation: component.OperationSync}, err)
+			assert.True(t, groveerr.IsRequeueAfter(err))
 		})
 	}
+}
+
+func TestRunSyncFlowDelaysUpdateWorkUntilRevisionsMatch(t *testing.T) {
+	const (
+		currentGeneration = "generation-1"
+		otherGeneration   = "generation-2"
+	)
+
+	anchor := podGangNameForEpoch(testAnchor0Epoch)
+	newSnapshot := func(strategy grovecorev1beta1.UpdateStrategyType, replicas int32, existingPods []*corev1.Pod) (*syncSnapshot, _resource, client.Client) {
+		podSpec := corev1.PodSpec{
+			SchedulerName: string(configv1beta1.SchedulerNameKube),
+			Containers:    []corev1.Container{{Name: "worker", Image: "worker"}},
+		}
+		pcs := testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, "uid").
+			WithCliqueStartupType(ptr.To(grovecorev1beta1.CliqueStartupTypeAnyOrder)).
+			WithUpdateStrategy(&grovecorev1beta1.PodCliqueSetUpdateStrategy{Type: strategy}).
+			WithPodCliqueTemplateSpec(testutils.NewPodCliqueTemplateSpecBuilder(testCliqueName).WithPodSpec(podSpec).Build()).
+			Build()
+		pcs.Status.CurrentGenerationHash = ptr.To(currentGeneration)
+		pcs.Status.UpdateProgress = &grovecorev1beta1.PodCliqueSetUpdateProgress{
+			UpdateStartedAt:   metav1.Now(),
+			CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{ReplicaIndex: testPCSReplicaIndex}},
+		}
+		pclq := testutils.NewPodCliqueBuilder(testPCSName, "uid", testCliqueName, testNamespace, testPCSReplicaIndex).
+			WithReplicas(replicas).
+			WithMinAvailable(1).
+			WithLabels(map[string]string{apicommon.LabelPodTemplateHash: testNewHash}).
+			Build()
+		pclq.Spec.PodSpec = *podSpec.DeepCopy()
+		pclq.Status.UpdateProgress = &grovecorev1beta1.PodCliqueUpdateProgress{
+			PodCliqueSetGenerationHash: currentGeneration,
+			PodTemplateHash:            testNewHash,
+		}
+		objects := []client.Object{pclq}
+		for _, pod := range existingPods {
+			objects = append(objects, pod)
+		}
+		cl := testutils.NewTestClientBuilder().WithObjects(objects...).Build()
+		r := _resource{
+			client:            cl,
+			scheme:            cl.Scheme(),
+			schedRegistry:     testutils.NewDefaultFakeRegistry(),
+			eventRecorder:     record.NewFakeRecorder(64),
+			expectationsStore: expect.NewExpectationsStore(),
+		}
+		currentAnchor := testutils.NewPodGangEntryBuilder(currentGeneration, testAnchor0Epoch).
+			WithRole(grovecorev1beta1.PodGangEntryRoleAnchor).
+			WithPodCliques(map[string]int32{testCliqueName: replicas}).
+			Build()
+		ss := &syncSnapshot{
+			pcs:                     pcs,
+			pclq:                    pclq,
+			pcsReplicaIndex:         testPCSReplicaIndex,
+			pgm:                     pgmWithEntries(currentAnchor),
+			cliqueName:              testCliqueName,
+			existingPCLQPods:        existingPods,
+			expectedPodTemplateHash: testNewHash,
+		}
+		return ss, r, cl
+	}
+	assertRequeue := func(t *testing.T, result syncFlowResult) {
+		t.Helper()
+		err := result.getAggregatedError()
+		require.Error(t, err)
+		assert.True(t, groveerr.IsContinueReconcileAndRequeue(err), "aggregated error: %v", err)
+		var requeueErr *groveerr.GroveError
+		require.ErrorAs(t, err, &requeueErr)
+		assert.Equal(t, component.OperationSync, requeueErr.Operation)
+	}
+
+	t.Run("RollingRecreate does not replace Pods when progress targets another PCS generation", func(t *testing.T) {
+		pod := nonTerminatingPodInPodGang("old-pod", anchor, "worker-0")
+		pod.Labels[apicommon.LabelPodTemplateHash] = testOldHash
+		ss, r, cl := newSnapshot(grovecorev1beta1.RollingRecreateStrategy, 1, []*corev1.Pod{pod})
+		ss.pclq.Status.UpdateProgress.PodCliqueSetGenerationHash = otherGeneration
+
+		result := r.runSyncFlow(t.Context(), logr.Discard(), ss)
+
+		assertRequeue(t, result)
+		assert.Nil(t, ss.pclq.Status.UpdateProgress.UpdateEndedAt)
+		persistedPod := &corev1.Pod{}
+		require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(pod), persistedPod))
+	})
+
+	t.Run("RollingRecreate waits until the PCLQ template revision is observed", func(t *testing.T) {
+		pod := nonTerminatingPodInPodGang("old-pod", anchor, "worker-0")
+		pod.Labels[apicommon.LabelPodTemplateHash] = testOldHash
+		ss, r, cl := newSnapshot(grovecorev1beta1.RollingRecreateStrategy, 1, []*corev1.Pod{pod})
+		ss.pclq.Labels[apicommon.LabelPodTemplateHash] = testOldHash
+
+		result := r.runSyncFlow(t.Context(), logr.Discard(), ss)
+
+		assertRequeue(t, result)
+		assert.Nil(t, ss.pclq.Status.UpdateProgress.UpdateEndedAt)
+		persistedPod := &corev1.Pod{}
+		require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(pod), persistedPod))
+	})
+
+	t.Run("RollingRecreate scaling continues while update work waits for matching revisions", func(t *testing.T) {
+		existing := nonTerminatingPodInPodGang("existing-pod", anchor, "worker-0")
+		existing.Status.Phase = corev1.PodRunning
+		existing.Labels[apicommon.LabelPodTemplateHash] = testOldHash
+		ss, r, cl := newSnapshot(grovecorev1beta1.RollingRecreateStrategy, 2, []*corev1.Pod{existing})
+		ss.pclq.Status.UpdateProgress.PodCliqueSetGenerationHash = otherGeneration
+
+		result := r.runSyncFlow(t.Context(), logr.Discard(), ss)
+
+		assertRequeue(t, result)
+		var allPods corev1.PodList
+		require.NoError(t, cl.List(t.Context(), &allPods, client.InNamespace(testNamespace)))
+		assert.Greater(t, len(allPods.Items), 1, "regular scaling must create a missing Pod before rolling-update work is delayed")
+		persistedPod := &corev1.Pod{}
+		require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(existing), persistedPod), "regular scaling must not delete the existing Pod as rolling-update work")
+	})
+
+	t.Run("Coherent does not complete mismatched progress", func(t *testing.T) {
+		pod := nonTerminatingPodInPodGang("current-pod", anchor, "worker-0")
+		pod.Labels[apicommon.LabelPodTemplateHash] = testNewHash
+		ss, r, _ := newSnapshot(grovecorev1beta1.CoherentStrategy, 1, []*corev1.Pod{pod})
+		ss.pclq.Status.Replicas = 1
+		ss.pclq.Status.UpdatedReplicas = 1
+		ss.pclq.Status.UpdateProgress.PodCliqueSetGenerationHash = otherGeneration
+
+		result := r.runSyncFlow(t.Context(), logr.Discard(), ss)
+
+		assertRequeue(t, result)
+		assert.Nil(t, ss.pclq.Status.UpdateProgress.UpdateEndedAt)
+	})
 }
 
 // TestReconcileStandalonePCLQDistributionCreateAndDelete verifies the full non-early-return path
@@ -342,14 +511,15 @@ func TestReconcileStandalonePCLQDistributionCreateAndDelete(t *testing.T) {
 	anchor0 := podGangNameForEpoch(testAnchor0Epoch)
 	registry := testutils.NewDefaultFakeRegistry()
 	podSpec := corev1.PodSpec{
-		SchedulerName: string(configv1alpha1.SchedulerNameKube),
+		SchedulerName: string(configv1beta1.SchedulerNameKube),
 		Containers:    []corev1.Container{{Name: "worker", Image: "worker"}},
 	}
 	testPCS := testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, "uid").
+		WithCliqueStartupType(ptr.To(grovecorev1beta1.CliqueStartupTypeInOrder)).
 		WithPodCliqueTemplateSpec(testutils.NewPodCliqueTemplateSpecBuilder(testCliqueName).WithPodSpec(podSpec).Build()).
 		Build()
 	// The PodClique name must be a real FQN so buildResource can resolve the PCS replica index from it.
-	newPCLQ := func(replicas int32) *grovecorev1alpha1.PodClique {
+	newPCLQ := func(replicas int32) *grovecorev1beta1.PodClique {
 		pclq := testutils.NewPodCliqueBuilder(testPCSName, "uid", testCliqueName, testNamespace, testPCSReplicaIndex).WithReplicas(replicas).Build()
 		pclq.Spec.PodSpec = *podSpec.DeepCopy()
 		return pclq
@@ -589,14 +759,14 @@ func TestBuildPerPodGangCreationTasks(t *testing.T) {
 // without this clique are excluded.
 func TestCurrentGenerationPodGangNames(t *testing.T) {
 	rnr := apicommon.ResourceNameReplica{Name: "pcs", Replica: 0}
-	pcs := &grovecorev1alpha1.PodCliqueSet{
+	pcs := &grovecorev1beta1.PodCliqueSet{
 		ObjectMeta: metav1.ObjectMeta{Name: "pcs"},
-		Status:     grovecorev1alpha1.PodCliqueSetStatus{CurrentGenerationHash: ptr.To("v2")},
+		Status:     grovecorev1beta1.PodCliqueSetStatus{CurrentGenerationHash: ptr.To("v2")},
 	}
-	pgm := &grovecorev1alpha1.PodGangMap{Spec: grovecorev1alpha1.PodGangMapSpec{Entries: []grovecorev1alpha1.PodGangEntry{
-		{Role: grovecorev1alpha1.PodGangEntryRoleAnchor, PodCliqueSetGenerationHash: "v1", Epoch: "50", PodCliques: map[string]int32{"frontend": 2}},
-		{Role: grovecorev1alpha1.PodGangEntryRoleAnchor, PodCliqueSetGenerationHash: "v2", Epoch: "200", PodCliques: map[string]int32{"frontend": 2}},
-		{Role: grovecorev1alpha1.PodGangEntryRoleAnchor, PodCliqueSetGenerationHash: "v2", Epoch: "250", PodCliques: map[string]int32{"other": 1}},
+	pgm := &grovecorev1beta1.PodGangMap{Spec: grovecorev1beta1.PodGangMapSpec{Entries: []grovecorev1beta1.PodGangEntry{
+		{Role: grovecorev1beta1.PodGangEntryRoleAnchor, PodCliqueSetGenerationHash: "v1", Epoch: "50", PodCliques: map[string]int32{"frontend": 2}},
+		{Role: grovecorev1beta1.PodGangEntryRoleAnchor, PodCliqueSetGenerationHash: "v2", Epoch: "200", PodCliques: map[string]int32{"frontend": 2}},
+		{Role: grovecorev1beta1.PodGangEntryRoleAnchor, PodCliqueSetGenerationHash: "v2", Epoch: "250", PodCliques: map[string]int32{"other": 1}},
 	}}}
 	ss := &syncSnapshot{pcs: pcs, pgm: pgm, cliqueName: "frontend", pcsReplicaIndex: 0}
 
@@ -606,23 +776,23 @@ func TestCurrentGenerationPodGangNames(t *testing.T) {
 }
 
 // anchorEntryWithCliques builds an Anchor PodGangEntry carrying the given standalone PodClique counts.
-func anchorEntryWithCliques(epoch string, cliques map[string]int32) grovecorev1alpha1.PodGangEntry {
+func anchorEntryWithCliques(epoch string, cliques map[string]int32) grovecorev1beta1.PodGangEntry {
 	return testutils.NewPodGangEntryBuilder("hash", epoch).
-		WithRole(grovecorev1alpha1.PodGangEntryRoleAnchor).
+		WithRole(grovecorev1beta1.PodGangEntryRoleAnchor).
 		WithPodCliques(cliques).
 		Build()
 }
 
 // pclqWithReplicas returns a standalone PodClique named after testCliqueName with the given replicas.
-func pclqWithReplicas(replicas int32) *grovecorev1alpha1.PodClique {
-	return &grovecorev1alpha1.PodClique{
+func pclqWithReplicas(replicas int32) *grovecorev1beta1.PodClique {
+	return &grovecorev1beta1.PodClique{
 		ObjectMeta: metav1.ObjectMeta{Name: testCliqueName, Namespace: testNamespace},
-		Spec:       grovecorev1alpha1.PodCliqueSpec{Replicas: replicas},
+		Spec:       grovecorev1beta1.PodCliqueSpec{Replicas: replicas},
 	}
 }
 
 // pclqWithHash returns a standalone PodClique carrying the given pod-template-hash label.
-func pclqWithHash(hash string) *grovecorev1alpha1.PodClique {
+func pclqWithHash(hash string) *grovecorev1beta1.PodClique {
 	return testutils.NewPodCliqueBuilder(testPCSName, "uid", testCliqueName, testNamespace, int32(testPCSReplicaIndex)).
 		WithReplicas(1).
 		WithLabels(map[string]string{apicommon.LabelPodTemplateHash: hash}).
@@ -631,12 +801,12 @@ func pclqWithHash(hash string) *grovecorev1alpha1.PodClique {
 
 // pcsCoherentUpdating returns a Coherent-strategy PodCliqueSet with an in-progress update whose
 // CurrentlyUpdating names testPCSReplicaIndex, so IsPCSReplicaUnderCoherentUpdate is true for it.
-func pcsCoherentUpdating() *grovecorev1alpha1.PodCliqueSet {
+func pcsCoherentUpdating() *grovecorev1beta1.PodCliqueSet {
 	return testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, "uid").
-		WithUpdateStrategy(&grovecorev1alpha1.PodCliqueSetUpdateStrategy{Type: grovecorev1alpha1.CoherentStrategy}).
-		WithUpdateProgress(&grovecorev1alpha1.PodCliqueSetUpdateProgress{
+		WithUpdateStrategy(&grovecorev1beta1.PodCliqueSetUpdateStrategy{Type: grovecorev1beta1.CoherentStrategy}).
+		WithUpdateProgress(&grovecorev1beta1.PodCliqueSetUpdateProgress{
 			UpdateStartedAt:   metav1.Now(),
-			CurrentlyUpdating: []grovecorev1alpha1.PodCliqueSetReplicaUpdateProgress{{ReplicaIndex: int32(testPCSReplicaIndex)}},
+			CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{ReplicaIndex: int32(testPCSReplicaIndex)}},
 		}).Build()
 }
 
@@ -685,5 +855,13 @@ func podWithUID(name, podGangName string, uid types.UID) *corev1.Pod {
 func terminatingPodInPodGang(name, podGangName string, uid types.UID) *corev1.Pod {
 	pod := podWithUID(name, podGangName, uid)
 	pod.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+	return pod
+}
+
+// scheduledTerminatingPod builds a terminating pod with UID "terminating" that got a node and is in phase.
+func scheduledTerminatingPod(name, podGangName string, phase corev1.PodPhase) *corev1.Pod {
+	pod := terminatingPodInPodGang(name, podGangName, "terminating")
+	pod.Spec.NodeName = "node-1"
+	pod.Status.Phase = phase
 	return pod
 }

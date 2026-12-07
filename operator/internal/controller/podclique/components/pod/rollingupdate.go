@@ -20,7 +20,7 @@ import (
 	"slices"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
-	grovecorev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/internal/controller/common/component"
 	"github.com/ai-dynamo/grove/operator/internal/controller/podclique/expectations"
 	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
@@ -85,8 +85,7 @@ func (r _resource) processPendingUpdates(ctx context.Context, logger logr.Logger
 	// No Ready old-hash Pods to disrupt this reconcile means replacements are still in flight. Requeue
 	// and wait for them to become Ready.
 	if len(uw.oldTemplateHashReadyPods) == 0 {
-		return groveerr.New(
-			groveerr.ErrCodeContinueReconcileAndRequeue,
+		return groveerr.NewContinueReconcileAndRequeue(
 			component.OperationSync,
 			fmt.Sprintf("rolling update of PodClique %v waiting for in-flight replacement Pods to become Ready, requeuing", client.ObjectKeyFromObject(ss.pclq)),
 		)
@@ -98,8 +97,7 @@ func (r _resource) processPendingUpdates(ctx context.Context, logger logr.Logger
 	effectiveMaxUnavailable := componentutils.EffectiveMaxUnavailable(rollingUpdateConfigForPCLQ(ss), componentutils.ResolveUpdateStrategyType(ss.pcs), lo.FromPtrOr(ss.pclq.Spec.MinAvailable, 1))
 	allowedBudget := componentutils.ComputeAllowedBudget(desiredNumPods, numReadyPods, effectiveMaxUnavailable)
 	if allowedBudget == 0 {
-		return groveerr.New(
-			groveerr.ErrCodeContinueReconcileAndRequeue,
+		return groveerr.NewContinueReconcileAndRequeue(
 			component.OperationSync,
 			fmt.Sprintf("rolling update of PodClique %v paused, disruption budget exhausted, requeuing", client.ObjectKeyFromObject(ss.pclq)),
 		)
@@ -110,7 +108,7 @@ func (r _resource) processPendingUpdates(ctx context.Context, logger logr.Logger
 	deletionTasks := r.createPodDeletionTasks(logger, ss.pclq, podsToUpdate)
 	logger.Info("triggering deletion of Ready Pods with old pod template hash for rolling update",
 		"pods", componentutils.PodsToObjectNames(podsToUpdate))
-	if runResult := utils.RunConcurrently(ctx, logger, deletionTasks); runResult.HasErrors() {
+	if runResult := utils.RunConcurrentlyAndWait(ctx, logger, deletionTasks); runResult.HasErrors() {
 		err := runResult.GetAggregatedError()
 		logger.Error(err, "failed to delete Ready Pods selected for rolling update", "runSummary", runResult.GetSummary())
 		return groveerr.WrapError(err,
@@ -119,8 +117,7 @@ func (r _resource) processPendingUpdates(ctx context.Context, logger logr.Logger
 			fmt.Sprintf("failed to delete Ready Pods selected for rolling update of PodClique %v", client.ObjectKeyFromObject(ss.pclq)),
 		)
 	}
-	return groveerr.New(
-		groveerr.ErrCodeContinueReconcileAndRequeue,
+	return groveerr.NewContinueReconcileAndRequeue(
 		component.OperationSync,
 		fmt.Sprintf("deleted %d Ready Pod(s) for rolling update of PodClique %v, requeuing", len(podsToUpdate), client.ObjectKeyFromObject(ss.pclq)),
 	)
@@ -139,7 +136,7 @@ func selectOldestPods(pods []*corev1.Pod, n int) []*corev1.Pod {
 
 // rollingUpdateConfigForPCLQ returns the RollingUpdate configuration for the PodClique from its
 // PodCliqueSet template, or nil when the template or the field is absent.
-func rollingUpdateConfigForPCLQ(ss *syncSnapshot) *grovecorev1alpha1.RollingUpdateConfiguration {
+func rollingUpdateConfigForPCLQ(ss *syncSnapshot) *grovecorev1beta1.RollingUpdateConfiguration {
 	templateSpec := componentutils.FindPodCliqueTemplateSpecByName(ss.pcs, ss.cliqueName)
 	if templateSpec == nil {
 		return nil
@@ -176,13 +173,21 @@ func (r _resource) computeUpdateWork(logger logr.Logger, ss *syncSnapshot) *upda
 		work.oldHashPodsAwaitingReplacement++
 		// Pending, unhealthy, starting, and uncategorized Pods are deleted immediately; Ready Pods are
 		// queued for ordered budgeted replacement.
+		//
+		// IsPodReady is evaluated before the unhealthy predicates on purpose.
+		// HasAnyContainerExitedErroneously reports on LastTerminationState, which kubelet keeps
+		// for the lifetime of the Pod, so a Pod that restarted a container once and has been
+		// Ready ever since still matches it. Testing it first would classify a Pod that is
+		// currently serving as unhealthy and hand it to the immediate-deletion path, while
+		// CategorizePodsByConditionType (utils/kubernetes/pod.go) counts that very same Pod in
+		// PodClique.Status.ReadyReplicas. The two classifiers must agree on what "ready" means.
 		switch {
 		case k8sutils.IsPodPending(pod):
 			work.oldTemplateHashPendingPods = append(work.oldTemplateHashPendingPods, pod)
-		case k8sutils.HasAnyStartedButNotReadyContainer(pod) || k8sutils.HasAnyContainerExitedErroneously(logger, pod):
-			work.oldTemplateHashUnhealthyPods = append(work.oldTemplateHashUnhealthyPods, pod)
 		case k8sutils.IsPodReady(pod):
 			work.oldTemplateHashReadyPods = append(work.oldTemplateHashReadyPods, pod)
+		case k8sutils.HasAnyStartedButNotReadyContainer(pod) || k8sutils.HasAnyContainerExitedErroneously(logger, pod):
+			work.oldTemplateHashUnhealthyPods = append(work.oldTemplateHashUnhealthyPods, pod)
 		case k8sutils.HasAnyContainerNotStarted(pod):
 			work.oldTemplateHashStartingPods = append(work.oldTemplateHashStartingPods, pod)
 		default:
@@ -228,7 +233,9 @@ func (r _resource) deleteOldNonReadyPods(ctx context.Context, logger logr.Logger
 		"oldUnhealthyPods", componentutils.PodsToObjectNames(work.oldTemplateHashUnhealthyPods),
 		"oldStartingPods", componentutils.PodsToObjectNames(work.oldTemplateHashStartingPods),
 		"oldUncategorizedPods", componentutils.PodsToObjectNames(work.oldTemplateHashUncategorizedPods))
-	if runResult := utils.RunConcurrently(ctx, logger, deletionTasks); runResult.HasErrors() {
+	// Deleted in batches of increasing size, matching createPods, deleteExcessPods and
+	// checkAndRemovePodSchedulingGates, so a wide clique does not issue every DELETE at once.
+	if runResult := utils.RunConcurrentlyWithSlowStart(ctx, logger, 1, deletionTasks); runResult.HasErrors() {
 		err := runResult.GetAggregatedError()
 		pclqObjectKey := client.ObjectKeyFromObject(ss.pclq)
 		logger.Error(err, "failed to delete pods for PCLQ", "runSummary", runResult.GetSummary())
@@ -242,11 +249,17 @@ func (r _resource) deleteOldNonReadyPods(ctx context.Context, logger logr.Logger
 	return nil
 }
 
-// markRollingUpdateEnd marks the completion of the rolling update by setting the end timestamp.
-func (r _resource) markRollingUpdateEnd(ctx context.Context, logger logr.Logger, pclq *grovecorev1alpha1.PodClique) error {
+// markRollingUpdateEnd atomically records successful completion and publishes the update target as the
+// PCLQ's fully realized generation and Pod template. Publishing these hashes is safe only because
+// runSyncFlow permits RollingRecreate and Coherent completion after the progress generation matches the
+// PCS current generation and the progress template hash matches the observed PCLQ template-hash label.
+func (r _resource) markRollingUpdateEnd(ctx context.Context, logger logr.Logger, pclq *grovecorev1beta1.PodClique) error {
 	patch := client.MergeFrom(pclq.DeepCopy())
+	progress := pclq.Status.UpdateProgress
 
-	pclq.Status.UpdateProgress.UpdateEndedAt = ptr.To(metav1.Now())
+	progress.UpdateEndedAt = ptr.To(metav1.Now())
+	pclq.Status.CurrentPodTemplateHash = ptr.To(progress.PodTemplateHash)
+	pclq.Status.CurrentPodCliqueSetGenerationHash = ptr.To(progress.PodCliqueSetGenerationHash)
 
 	if err := client.IgnoreNotFound(r.client.Status().Patch(ctx, pclq, patch)); err != nil {
 		return groveerr.WrapError(err,

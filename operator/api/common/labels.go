@@ -35,8 +35,9 @@ const (
 	LabelBasePodGang = "grove.io/base-podgang"
 	// LabelPodCliqueSetReplicaIndex is a key for a label that sets the replica index of a PodCliqueSet.
 	LabelPodCliqueSetReplicaIndex = "grove.io/podcliqueset-replica-index"
-	// LabelPodCliqueSetGenerationHash is set on PodGang resources to record the PodCliqueSet generation
-	// hash they were created for.
+	// LabelPodCliqueSetGenerationHash records the PCS generation whose template was applied to a
+	// PodClique or PodCliqueScalingGroup. Frozen resources retain their running generation.
+	// On PodGangs it records the generation of the PodGangMap entry they were created from.
 	LabelPodCliqueSetGenerationHash = "grove.io/podcliqueset-generation-hash"
 	// LabelEpoch is set on PodGang resources to record the batch in which the PodGang was created.
 	// The value is a monotonic unix-nano integer used as a distinct orderable key. PodGangs created
@@ -92,6 +93,8 @@ const (
 	LabelComponentNamePodGang = "podgang"
 	// LabelComponentNamePodGangMap is the label key representing the component name for a PodGangMap resource.
 	LabelComponentNamePodGangMap = "pcs-podgangmap"
+	// LabelComponentNamePodCliqueSetReplicaPodGroup is the label value for the PodGroup a scheduler backend creates for a PodCliqueSet replica.
+	LabelComponentNamePodCliqueSetReplicaPodGroup = "pcs-replica-podgroup"
 	// LabelComponentNamePodCliqueSetPodClique is the label key representing the component name for a PodClique
 	// whose owner is PodCliqueSet. These PodCliques do not belong to any PodCliqueScalingGroup.
 	LabelComponentNamePodCliqueSetPodClique = "pcs-podclique"

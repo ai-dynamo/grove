@@ -23,8 +23,9 @@ import (
 	"time"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
-	"github.com/ai-dynamo/grove/operator/api/common/constants"
-	grovecorev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	apiconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
+	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
+	"github.com/ai-dynamo/grove/operator/internal/constants"
 	"github.com/ai-dynamo/grove/operator/internal/controller/common/component"
 	pcsgexpectations "github.com/ai-dynamo/grove/operator/internal/controller/podcliquescalinggroup/expectations"
 	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
@@ -40,12 +41,12 @@ import (
 )
 
 type syncSnapshot struct {
-	pcs                            *grovecorev1alpha1.PodCliqueSet
-	pcsg                           *grovecorev1alpha1.PodCliqueScalingGroup
-	pcsgConfig                     *grovecorev1alpha1.PodCliqueScalingGroupConfig
+	pcs                            *grovecorev1beta1.PodCliqueSet
+	pcsg                           *grovecorev1beta1.PodCliqueScalingGroup
+	pcsgConfig                     *grovecorev1beta1.PodCliqueScalingGroupConfig
 	pcsReplicaIndex                int
-	pgm                            *grovecorev1alpha1.PodGangMap
-	existingPCLQs                  []grovecorev1alpha1.PodClique
+	pgm                            *grovecorev1beta1.PodGangMap
+	existingPCLQs                  []grovecorev1beta1.PodClique
 	existingPCLQNameSet            sets.Set[string]
 	expectationsStoreKey           string
 	expectedPCLQFQNsPerPCSGReplica map[int][]string
@@ -53,7 +54,7 @@ type syncSnapshot struct {
 }
 
 // prepareSyncContext creates and initializes the synchronization context with all necessary data for PCSG reconciliation
-func (r _resource) prepareSyncContext(ctx context.Context, pcsg *grovecorev1alpha1.PodCliqueScalingGroup) (*syncSnapshot, error) {
+func (r _resource) prepareSyncContext(ctx context.Context, pcsg *grovecorev1beta1.PodCliqueScalingGroup) (*syncSnapshot, error) {
 	var (
 		syncSnap = &syncSnapshot{
 			pcsg: pcsg,
@@ -80,6 +81,11 @@ func (r _resource) prepareSyncContext(ctx context.Context, pcsg *grovecorev1alph
 			component.OperationSync,
 			fmt.Sprintf("failed to get owner PodCliqueSet for PodCliqueScalingGroup %s", client.ObjectKeyFromObject(pcsg)),
 		)
+	}
+
+	if syncSnap.pcs.Status.CurrentGenerationHash == nil {
+		return nil, groveerr.NewRequeueAfter(component.OperationSync,
+			"waiting for PCS generation initialization", constants.InformerCacheSyncRetryInterval)
 	}
 
 	// Resolve PCS replica index and matching PCSG config for resource sharing
@@ -120,7 +126,10 @@ func (r _resource) runSyncFlow(ctx context.Context, logger logr.Logger, ss *sync
 	// Segment MinAvailable-breached replicas from the PodCliques observed at the start of this reconcile:
 	// those past TerminationDelay are gang-terminated, those still within it trigger a requeue. Computed
 	// here rather than stored on the snapshot since it is used only within this flow.
-	pcsgIndicesToTerminate, pcsgIndicesToRequeue := getMinAvailableBreachedPCSGIndices(logger, ss.existingPCLQs, ss.pcs.Spec.Template.TerminationDelay.Duration)
+	pcsgIndicesToTerminate, pcsgIndicesToRequeue, err := getMinAvailableBreachedPCSGIndices(logger, ss.existingPCLQs, ss.pcs.Spec.Template.TerminationDelay.Duration)
+	if err != nil {
+		return err
+	}
 
 	// Ensure PCSG-level ResourceClaims before creating any PodCliques
 	if err := r.ensurePCSGResourceClaims(ctx, ss); err != nil {
@@ -157,9 +166,10 @@ func (r _resource) runSyncFlow(ctx context.Context, logger logr.Logger, ss *sync
 	// If there are any PCSG replicas which have minAvailableBreached but the terminationDelay has not yet expired, then
 	// requeue the event after a fixed delay.
 	if len(pcsgIndicesToRequeue) > 0 {
-		return groveerr.New(groveerr.ErrCodeRequeueAfter,
+		return groveerr.NewRequeueAfter(
 			component.OperationSync,
 			"Requeuing to re-process PCLQs that have breached MinAvailable but not crossed TerminationDelay",
+			constants.ComponentSyncRetryInterval,
 		)
 	}
 	return nil
@@ -183,7 +193,11 @@ func (r _resource) reconcileExpectedPodCliques(ctx context.Context, logger logr.
 // cadence, which would replace replicas on its own schedule disjoint from the PodGangMap. Under
 // RollingRecreate the reconciler paces its own hash driven replacement.
 func (r _resource) reconcileInProgressUpdate(ctx context.Context, logger logr.Logger, ss *syncSnapshot) error {
-	if componentutils.IsCoherentStrategy(ss.pcs) {
+	if err := requeueIfPCSGUpdateTargetIsStale(ss); err != nil {
+		return err
+	}
+
+	if componentutils.IsCoherentUpdateInProgress(ss.pcs) {
 		if err := r.reconcileReplicasToCommittedPodGangs(ctx, logger, ss); err != nil {
 			return err
 		}
@@ -193,6 +207,25 @@ func (r _resource) reconcileInProgressUpdate(ctx context.Context, logger logr.Lo
 		return r.processPendingUpdates(ctx, logger, ss)
 	}
 	return nil
+}
+
+// requeueIfPCSGUpdateTargetIsStale delays RollingRecreate and Coherent processing when the PCSG update
+// target differs from the current PCS generation. A new PCS revision replaces the PCS update progress
+// immediately, while PCSG processUpdate can reset the child target only after the PCS selects this PCSG's
+// replica in UpdateProgress.CurrentlyUpdating. Requeueing gives processUpdate another opportunity to perform
+// that reset and prevents the superseded PCSG update from replacing replicas or being marked complete against
+// the new PCS template in the meantime.
+func requeueIfPCSGUpdateTargetIsStale(ss *syncSnapshot) error {
+	updateTarget := ss.pcsg.Status.UpdateProgress.PodCliqueSetGenerationHash
+	currentTarget := *ss.pcs.Status.CurrentGenerationHash
+	if updateTarget == currentTarget {
+		return nil
+	}
+
+	return groveerr.NewContinueReconcileAndRequeue(
+		component.OperationSync,
+		fmt.Sprintf("PodCliqueScalingGroup update target %q is stale; current PodCliqueSet generation is %q", updateTarget, currentTarget),
+	)
 }
 
 // syncPCSGPodIndexOffsets reconciles internal offsets on existing PodCliques without recreating them.
@@ -225,7 +258,7 @@ func (r _resource) syncPCSGPodIndexOffsets(ctx context.Context, ss *syncSnapshot
 			return groveerr.WrapError(err, errCodeSyncPCSGPodIndexOffsets, component.OperationSync, "failed to compute PodCliqueScalingGroup pod index offset")
 		}
 		expectedValue := strconv.Itoa(offset)
-		if pclq.Annotations[constants.AnnotationPodCliqueScalingGroupPodIndexOffset] == expectedValue {
+		if pclq.Annotations[apiconstants.AnnotationPodCliqueScalingGroupPodIndexOffset] == expectedValue {
 			continue
 		}
 
@@ -233,7 +266,7 @@ func (r _resource) syncPCSGPodIndexOffsets(ctx context.Context, ss *syncSnapshot
 		if pclq.Annotations == nil {
 			pclq.Annotations = make(map[string]string)
 		}
-		pclq.Annotations[constants.AnnotationPodCliqueScalingGroupPodIndexOffset] = expectedValue
+		pclq.Annotations[apiconstants.AnnotationPodCliqueScalingGroupPodIndexOffset] = expectedValue
 		if err = r.client.Patch(ctx, pclq, client.MergeFrom(pclqBeforePatch)); err != nil {
 			return groveerr.WrapError(
 				err,
@@ -256,7 +289,7 @@ func getPCSGPodIndexOffset(ss *syncSnapshot, pcsgReplicaIndex int, cliqueName st
 
 		replicas := int32(0)
 		pclqName := apicommon.GeneratePodCliqueName(apicommon.ResourceNameReplica{Name: ss.pcsg.Name, Replica: pcsgReplicaIndex}, memberCliqueName)
-		if existingPCLQ, ok := lo.Find(ss.existingPCLQs, func(pclq grovecorev1alpha1.PodClique) bool {
+		if existingPCLQ, ok := lo.Find(ss.existingPCLQs, func(pclq grovecorev1beta1.PodClique) bool {
 			return pclq.Name == pclqName
 		}); ok {
 			replicas = existingPCLQ.Spec.Replicas
@@ -280,7 +313,10 @@ func (r _resource) triggerDeletionOfExcessPCSGReplicas(ctx context.Context, logg
 		logger.Info("Found more PodCliques than expected, triggering deletion of excess PodCliques", "expected", int(ss.pcsg.Spec.Replicas), "existing", existingPCSGReplicas, "diff", diff)
 		reason := "Delete excess PodCliqueScalingGroup replicas"
 		replicaIndicesToDelete := computePCSGReplicasToDelete(existingPCSGReplicas, int(ss.pcsg.Spec.Replicas))
-		deletionTasks := r.createDeleteTasks(logger, ss, replicaIndicesToDelete, reason)
+		deletionTasks, err := r.createDeleteTasks(logger, ss, replicaIndicesToDelete, reason)
+		if err != nil {
+			return err
+		}
 		if err := r.triggerDeletionOfPodCliques(ctx, logger, pcsgObjectKey, deletionTasks); err != nil {
 			return err
 		}
@@ -291,7 +327,7 @@ func (r _resource) triggerDeletionOfExcessPCSGReplicas(ctx context.Context, logg
 }
 
 // getExistingNonTerminatingPCSGReplicas counts the number of unique PCSG replica indices from non-terminating PodCliques
-func getExistingNonTerminatingPCSGReplicas(existingPCLQs []grovecorev1alpha1.PodClique) int {
+func getExistingNonTerminatingPCSGReplicas(existingPCLQs []grovecorev1beta1.PodClique) int {
 	existingIndices := make([]string, 0, len(existingPCLQs))
 	for _, pclq := range existingPCLQs {
 		if k8sutils.IsResourceTerminating(pclq.ObjectMeta) {
@@ -336,7 +372,7 @@ func (r _resource) createExpectedPCLQs(ctx context.Context, logger logr.Logger, 
 			tasks = append(tasks, createTask)
 		}
 	}
-	if runResult := utils.RunConcurrently(ctx, logger, tasks); runResult.HasErrors() {
+	if runResult := utils.RunConcurrentlyAndWait(ctx, logger, tasks); runResult.HasErrors() {
 		return groveerr.WrapError(runResult.GetAggregatedError(),
 			errCodeCreatePodCliques,
 			component.OperationSync,
@@ -366,7 +402,7 @@ func (r _resource) createOrUpdatePCLQs(ctx context.Context, logger logr.Logger, 
 			tasks = append(tasks, createOrUpdateTask)
 		}
 	}
-	if runResult := utils.RunConcurrently(ctx, logger, tasks); runResult.HasErrors() {
+	if runResult := utils.RunConcurrentlyAndWait(ctx, logger, tasks); runResult.HasErrors() {
 		return groveerr.WrapError(runResult.GetAggregatedError(),
 			errCodeCreateOrUpdatePodCliques,
 			component.OperationSync,
@@ -389,32 +425,40 @@ func (r _resource) processMinAvailableBreachedPCSGReplicas(ctx context.Context, 
 	if len(pcsgIndicesToTerminate) > 0 {
 		logger.Info("Identified PodCliqueScalingGroup indices for gang termination", "indices", pcsgIndicesToTerminate)
 		reason := fmt.Sprintf("Delete PodCliques %v for PodCliqueScalingGroup %v which have breached MinAvailable longer than TerminationDelay: %s", pcsgIndicesToTerminate, client.ObjectKeyFromObject(ss.pcsg), ss.pcs.Spec.Template.TerminationDelay.Duration)
-		pclqGangTerminationTasks := r.createDeleteTasks(logger, ss, pcsgIndicesToTerminate, reason)
+		pclqGangTerminationTasks, err := r.createDeleteTasks(logger, ss, pcsgIndicesToTerminate, reason)
+		if err != nil {
+			return err
+		}
 		if err := r.triggerDeletionOfPodCliques(ctx, logger, client.ObjectKeyFromObject(ss.pcsg), pclqGangTerminationTasks); err != nil {
 			return err
 		}
-		return groveerr.New(groveerr.ErrCodeRequeueAfter,
+		return groveerr.NewRequeueAfter(
 			component.OperationSync,
 			fmt.Sprintf("Requeuing post gang termination of PodCliqueScalingGroup replicas: %v", pclqGangTerminationTasks),
+			constants.ComponentSyncRetryInterval,
 		)
 	}
 	return nil
 }
 
 // getMinAvailableBreachedPCSGIndices categorizes PCSG replicas based on MinAvailable breach status and termination delay
-func getMinAvailableBreachedPCSGIndices(logger logr.Logger, existingPCLQs []grovecorev1alpha1.PodClique, terminationDelay time.Duration) (pcsgIndicesToTerminate []string, pcsgIndicesToRequeue []string) {
+func getMinAvailableBreachedPCSGIndices(logger logr.Logger, existingPCLQs []grovecorev1beta1.PodClique, terminationDelay time.Duration) (pcsgIndicesToTerminate []string, pcsgIndicesToRequeue []string, err error) {
 	now := time.Now()
 	// group existing PCLQs by PCSG replica index. These are PCLQs that belong to one replica of PCSG.
-	pcsgReplicaIndexPCLQs := componentutils.GroupPCLQsByPCSGReplicaIndex(existingPCLQs)
+	pcsgReplicaIndexPCLQs, err := componentutils.GroupPCLQsByPCSGReplicaIndex(existingPCLQs)
+	if err != nil {
+		return nil, nil, err
+	}
 	// For each PCSG replica check if minAvailable for any constituent PCLQ has been violated. Those PCSG replicas should be marked for termination.
 	for pcsgReplicaIndex, pclqs := range pcsgReplicaIndexPCLQs {
 		pclqNames, minWaitFor := componentutils.GetMinAvailableBreachedPCLQInfo(pclqs, terminationDelay, now)
 		if len(pclqNames) > 0 {
-			logger.Info("minAvailable breached for PCLQs", "pcsgReplicaIndex", pcsgReplicaIndex, "pclqNames", pclqNames, "minWaitFor", minWaitFor)
+			pcsgReplicaIndexStr := strconv.Itoa(pcsgReplicaIndex)
+			logger.Info("minAvailable breached for PCLQs", "pcsgReplicaIndex", pcsgReplicaIndexStr, "pclqNames", pclqNames, "minWaitFor", minWaitFor)
 			if minWaitFor <= 0 {
-				pcsgIndicesToTerminate = append(pcsgIndicesToTerminate, pcsgReplicaIndex)
+				pcsgIndicesToTerminate = append(pcsgIndicesToTerminate, pcsgReplicaIndexStr)
 			} else {
-				pcsgIndicesToRequeue = append(pcsgIndicesToRequeue, pcsgReplicaIndex)
+				pcsgIndicesToRequeue = append(pcsgIndicesToRequeue, pcsgReplicaIndexStr)
 			}
 		}
 	}
@@ -423,7 +467,7 @@ func getMinAvailableBreachedPCSGIndices(logger logr.Logger, existingPCLQs []grov
 
 // It returns a map with the key being the PCSG replica index and the value is the expected PCLQ FQNs for that replica. In addition
 // it also returns the total number of expected PCLQs.
-func getExpectedPodCliqueFQNsByPCSGReplica(pcsg *grovecorev1alpha1.PodCliqueScalingGroup) map[int][]string {
+func getExpectedPodCliqueFQNsByPCSGReplica(pcsg *grovecorev1beta1.PodCliqueScalingGroup) map[int][]string {
 	var (
 		expectedPCLQFQNs = make(map[int][]string)
 	)
@@ -440,8 +484,8 @@ func getExpectedPodCliqueFQNsByPCSGReplica(pcsg *grovecorev1alpha1.PodCliqueScal
 }
 
 // getExistingPCLQs retrieves all PodCliques owned by the specified PodCliqueScalingGroup
-func (r _resource) getExistingPCLQs(ctx context.Context, pcsg *grovecorev1alpha1.PodCliqueScalingGroup) ([]grovecorev1alpha1.PodClique, error) {
-	existingPCLQs, err := componentutils.GetPCLQsByOwner(ctx, r.client, constants.KindPodCliqueScalingGroup, client.ObjectKeyFromObject(pcsg), getPodCliqueSelectorLabels(pcsg.ObjectMeta))
+func (r _resource) getExistingPCLQs(ctx context.Context, pcsg *grovecorev1beta1.PodCliqueScalingGroup) ([]grovecorev1beta1.PodClique, error) {
+	existingPCLQs, err := componentutils.GetPCLQsByOwner(ctx, r.client, pcsg.ObjectMeta, getPodCliqueSelectorLabels(pcsg.ObjectMeta))
 	if err != nil {
 		return nil, groveerr.WrapError(err,
 			errCodeListPodCliquesForPCSG,
@@ -453,7 +497,7 @@ func (r _resource) getExistingPCLQs(ctx context.Context, pcsg *grovecorev1alpha1
 }
 
 // getExpectedPCLQPodTemplateHashMap computes the expected pod template hash for each PodClique in the PCSG
-func getExpectedPCLQPodTemplateHashMap(pcs *grovecorev1alpha1.PodCliqueSet, pcsg *grovecorev1alpha1.PodCliqueScalingGroup) map[string]string {
+func getExpectedPCLQPodTemplateHashMap(pcs *grovecorev1beta1.PodCliqueSet, pcsg *grovecorev1beta1.PodCliqueScalingGroup) map[string]string {
 	pclqFQNToHash := make(map[string]string)
 	pcsgPCLQNames := pcsg.Spec.CliqueNames
 	for _, pcsgCliqueName := range pcsgPCLQNames {
@@ -476,11 +520,11 @@ func getExpectedPCLQPodTemplateHashMap(pcs *grovecorev1alpha1.PodCliqueSet, pcsg
 // refreshExistingPCLQs removes all the excess PCLQs that belong to any PCSG replica > expectedPCSGReplicas.
 // After every successful delete operation of PCSG replica(s), this method will be called to ensure that further processing
 // operates on a consistent state of existing PCLQs.
-// NOTE: We will be adding expectations usage in this components as well. Then all deletions will be captured as expectations and after every
-// deletion of PCSG we will re-queued.
+// NOTE: We will be adding expectations usage in this components as well. Then all deletions will be captured
+// as expectations and after every deletion of PCSG we will re-queued.
 // refreshExistingPCLQs updates the sync context to remove PodCliques belonging to deleted PCSG replicas
-func (ss *syncSnapshot) refreshExistingPCLQs(pcsg *grovecorev1alpha1.PodCliqueScalingGroup) error {
-	revisedExistingPCLQs := make([]grovecorev1alpha1.PodClique, 0, len(ss.existingPCLQs))
+func (ss *syncSnapshot) refreshExistingPCLQs(pcsg *grovecorev1beta1.PodCliqueScalingGroup) error {
+	revisedExistingPCLQs := make([]grovecorev1beta1.PodClique, 0, len(ss.existingPCLQs))
 	for _, pclq := range ss.existingPCLQs {
 		pcsgReplicaIndexStr, ok := pclq.Labels[apicommon.LabelPodCliqueScalingGroupReplicaIndex]
 		if !ok {
@@ -503,26 +547,33 @@ func (ss *syncSnapshot) refreshExistingPCLQs(pcsg *grovecorev1alpha1.PodCliqueSc
 	return nil
 }
 
-// ensurePCSGResourceClaims creates PCSG-level AllReplicas and PerReplica ResourceClaims
-// and cleans up stale PerReplica RCs from previous scale-in operations.
+// ensurePCSGResourceClaims creates PCSG-level AllReplicas and PerReplica ResourceClaims and cleans up stale PerReplica
+// ResourceClaims from previous scale-in operations.
 func (r _resource) ensurePCSGResourceClaims(ctx context.Context, ss *syncSnapshot) error {
 	if ss.pcsgConfig == nil || len(ss.pcsgConfig.ResourceSharing) == 0 {
 		return nil
 	}
 	resourceSharers := resourceclaim.ResourceSharersFromPCSG(ss.pcsgConfig.ResourceSharing)
-	labels := resourceclaim.ResourceClaimLabels(ss.pcs.Name)
-	labels[apicommon.LabelPodCliqueScalingGroup] = ss.pcsg.Name
+	selectorLabels := resourceclaim.ResourceClaimLabels(ss.pcs.Name)
+	selectorLabels[apicommon.LabelPodCliqueScalingGroup] = ss.pcsg.Name
 
-	if err := r.ensurePCSGAllReplicasRCs(ctx, ss, resourceSharers, labels); err != nil {
+	// claimLabels adds the PCS replica-index label when creating or updating desired claims. Cleanup must use
+	// selectorLabels without that additional label. Stale claims created before this label was introduced may not have it,
+	// and the ensure calls below do not update stale claims. Using claimLabels for cleanup would therefore skip those
+	// claims instead of deleting them.
+	claimLabels := maps.Clone(selectorLabels)
+	claimLabels[apicommon.LabelPodCliqueSetReplicaIndex] = strconv.Itoa(ss.pcsReplicaIndex)
+
+	if err := r.ensurePCSGAllReplicasRCs(ctx, ss, resourceSharers, claimLabels); err != nil {
 		return err
 	}
-	if err := r.ensurePCSGPerReplicaRCs(ctx, ss, resourceSharers, labels); err != nil {
+	if err := r.ensurePCSGPerReplicaRCs(ctx, ss, resourceSharers, claimLabels); err != nil {
 		return err
 	}
 
 	return resourceclaim.CleanupStalePerReplicaRCs(
 		ctx, r.client,
-		ss.pcsg.Namespace, labels,
+		ss.pcsg.Namespace, selectorLabels,
 		int(ss.pcsg.Spec.Replicas),
 		apicommon.LabelPodCliqueScalingGroupReplicaIndex,
 	)

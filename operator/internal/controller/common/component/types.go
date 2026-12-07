@@ -18,10 +18,12 @@ import (
 	"context"
 	"fmt"
 
-	grovecorev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
+	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
 
 	"github.com/go-logr/logr"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 )
 
 // Constants for operations that an Operator can perform.
@@ -32,21 +34,62 @@ const (
 	OperationSync = "Sync"
 	// OperationDelete represents a delete operation.
 	OperationDelete = "Delete"
+	// OperationObservePCSReplicaResources represents an observation of remaining PCS replica resources.
+	OperationObservePCSReplicaResources = "ObservePCSReplicaResources"
+)
+
+const (
+	errCodePCSReplicaResourceObserverMissing    grovecorev1beta1.ErrorCode = "ERR_PCS_REPLICA_RESOURCE_OBSERVER_MISSING"
+	errCodeObservePCSReplicaResources           grovecorev1beta1.ErrorCode = "ERR_OBSERVE_PCS_REPLICA_RESOURCES"
+	errCodeInvalidPCSReplicaResourceObservation grovecorev1beta1.ErrorCode = "ERR_INVALID_PCS_REPLICA_RESOURCE_OBSERVATION"
 )
 
 // GroveCustomResourceType defines a type bound for generic types.
 type GroveCustomResourceType interface {
-	grovecorev1alpha1.PodCliqueSet | grovecorev1alpha1.PodClique | grovecorev1alpha1.PodCliqueScalingGroup
+	grovecorev1beta1.PodCliqueSet | grovecorev1beta1.PodClique | grovecorev1beta1.PodCliqueScalingGroup
 }
 
-// Operator is a facade that manages one or more resources that are provisioned for a PodCliqueSet.
-type Operator[T GroveCustomResourceType] interface {
+// EmptyState is used by reconcilers that do not share reconcile-scoped input with component operators.
+type EmptyState struct{}
+
+// NoResult is used by component operators that do not return observations to their reconciler.
+type NoResult struct{}
+
+// PCSReplicaResourceObserver observes replica-scoped resources associated with
+// a PodCliqueSet. Component operators observe only resources they directly manage.
+// Operator registries combine the observations of their registered operators.
+type PCSReplicaResourceObserver interface {
+	// ReplicaIndicesWithRemainingResources returns the subset of pcsReplicaIndices
+	// for which resources associated with pcs still exist within this observer's scope.
+	//
+	//   - Resources intentionally retained outside the component's current management
+	//     scope do not block replica cleanup.
+	//   - An index is included when at least one in-scope resource remains.
+	//   - Resources with a deletion timestamp still count as present.
+	//   - An empty result with a nil error means no resources remain for any requested
+	//     index within this observer's scope. It does not establish cleanup outside
+	//     that scope.
+	//   - On error, the returned indices must not be used to confirm cleanup.
+	//
+	// The method uses cached observations and must work even when intermediate
+	// PodCliqueScalingGroups or PodCliques no longer exist. It must not modify
+	// resources or either input.
+	ReplicaIndicesWithRemainingResources(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, pcsReplicaIndices []int) ([]int, error)
+}
+
+// Operator manages one kind of component resource for a Grove custom resource.
+// - T is the custom resource being reconciled.
+// - S is reconciler-specific, reconcile-scoped input shared with the component-operators participating in that
+// reconciliation.
+// - R is the reconciler-specific result produced by an operator after synchronization. Reconcilers that need no
+// shared input or result should use EmptyState and NoResult.
+type Operator[T GroveCustomResourceType, S any, R any] interface {
 	// GetExistingResourceNames returns the names of all the existing resources that this Operator manages.
 	GetExistingResourceNames(ctx context.Context, logger logr.Logger, objMeta metav1.ObjectMeta) ([]string, error)
-	// Sync synchronizes all resources that this Operator manages. If a component does not exist then it will
-	// create it. If there are changes in the owning PodCliqueSet resource that transpires changes to one or more resources
-	// managed by this Operator then those resource(s) will be either be updated or a deletion is triggered.
-	Sync(ctx context.Context, logger logr.Logger, obj *T) error
+	// Sync synchronizes the resources managed by this Operator and returns what it observed. State is
+	// supplied by the reconciler and is valid only for the current reconciliation. Implementations may
+	// create, update, or delete managed resources to converge them with obj.
+	Sync(ctx context.Context, logger logr.Logger, obj *T, state *S) (R, error)
 	// Delete triggers the deletion of all resources that this Operator manages.
 	Delete(ctx context.Context, logger logr.Logger, objMeta metav1.ObjectMeta) error
 }
@@ -88,34 +131,70 @@ const (
 	KindPodGangMigrator Kind = "PodGangMigrator"
 )
 
-// OperatorRegistry is a facade that gives access to all components operators.
-type OperatorRegistry[T GroveCustomResourceType] interface {
+// OperatorRegistry stores the component operators used by one reconciler. T is the reconciled custom resource, S is the
+// reconcile-scoped input passed to every registered operator, and R is the result returned by every registered
+// operator.
+type OperatorRegistry[T GroveCustomResourceType, S any, R any] interface {
+	PCSReplicaResourceObserver
 	// Register registers a components operator against the kind of components it operates on.
-	Register(kind Kind, operator Operator[T])
+	Register(kind Kind, operator Operator[T, S, R], opts ...RegisterOption)
 	// GetOperator gets a components operator that operates on the given kind.
-	GetOperator(kind Kind) (Operator[T], error)
+	GetOperator(kind Kind) (Operator[T, S, R], error)
 	// GetAllOperators returns all components operators.
-	GetAllOperators() map[Kind]Operator[T]
+	GetAllOperators() map[Kind]Operator[T, S, R]
+	// ReplicaScopedKinds returns the kinds whose operators manage replica-scoped resources.
+	ReplicaScopedKinds() sets.Set[Kind]
 }
 
-type _registry[T GroveCustomResourceType] struct {
-	operators map[Kind]Operator[T]
+// RegisterOption configures how an operator is registered.
+type RegisterOption func(*registrationOptions)
+
+type registrationOptions struct {
+	replicaScoped bool
 }
 
-// NewOperatorRegistry creates a new OperatorRegistry.
-func NewOperatorRegistry[T GroveCustomResourceType]() OperatorRegistry[T] {
-	return &_registry[T]{
-		operators: make(map[Kind]Operator[T]),
+// AsReplicaScoped marks an operator as managing PCS-replica-scoped resources.
+// The operator must implement PCSReplicaResourceObserver before its registry
+// can confirm resource absence for PCS replica indices.
+func AsReplicaScoped() RegisterOption {
+	return func(o *registrationOptions) {
+		o.replicaScoped = true
+	}
+}
+
+type _registry[T GroveCustomResourceType, S any, R any] struct {
+	operators                   map[Kind]Operator[T, S, R]
+	replicaScopedKinds          sets.Set[Kind]
+	pcsReplicaResourceObservers map[Kind]PCSReplicaResourceObserver
+}
+
+// NewOperatorRegistry creates an empty registry whose operators share the same T, S, and R contract.
+func NewOperatorRegistry[T GroveCustomResourceType, S any, R any]() OperatorRegistry[T, S, R] {
+	return &_registry[T, S, R]{
+		operators:                   make(map[Kind]Operator[T, S, R]),
+		replicaScopedKinds:          sets.New[Kind](),
+		pcsReplicaResourceObservers: make(map[Kind]PCSReplicaResourceObserver),
 	}
 }
 
 // Register registers an operator with its associated kind in the registry.
-func (r *_registry[T]) Register(kind Kind, operator Operator[T]) {
+func (r *_registry[T, S, R]) Register(kind Kind, operator Operator[T, S, R], opts ...RegisterOption) {
+	var options registrationOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
 	r.operators[kind] = operator
+	delete(r.pcsReplicaResourceObservers, kind)
+	if observer, ok := operator.(PCSReplicaResourceObserver); ok {
+		r.pcsReplicaResourceObservers[kind] = observer
+	}
+	if options.replicaScoped {
+		r.replicaScopedKinds.Insert(kind)
+	}
 }
 
 // GetOperator gets the operator associated with a kind from the registry.
-func (r *_registry[T]) GetOperator(kind Kind) (Operator[T], error) {
+func (r *_registry[T, S, R]) GetOperator(kind Kind) (Operator[T, S, R], error) {
 	operator, ok := r.operators[kind]
 	if !ok {
 		return nil, fmt.Errorf("operator for kind %s not found", kind)
@@ -124,6 +203,49 @@ func (r *_registry[T]) GetOperator(kind Kind) (Operator[T], error) {
 }
 
 // GetAllOperators gets all operators registered.
-func (r *_registry[T]) GetAllOperators() map[Kind]Operator[T] {
+func (r *_registry[T, S, R]) GetAllOperators() map[Kind]Operator[T, S, R] {
 	return r.operators
+}
+
+// ReplicaScopedKinds returns the kinds whose operators were registered as managing replica-scoped resources.
+func (r *_registry[T, S, R]) ReplicaScopedKinds() sets.Set[Kind] {
+	return r.replicaScopedKinds.Clone()
+}
+
+// ReplicaIndicesWithRemainingResources returns the sorted union of PCS replica
+// indices reported by the registered observers.
+//
+//   - Every replica-scoped operator must have an observer before any observer is called.
+//   - An empty request invokes no observers.
+//   - Observer errors and unrequested indices cause the entire result to be discarded.
+func (r *_registry[T, S, R]) ReplicaIndicesWithRemainingResources(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, pcsReplicaIndices []int) ([]int, error) {
+	for kind := range r.replicaScopedKinds {
+		if _, exists := r.pcsReplicaResourceObservers[kind]; !exists {
+			return nil, groveerr.New(errCodePCSReplicaResourceObserverMissing, OperationObservePCSReplicaResources,
+				fmt.Sprintf("replica-scoped component %s does not implement PCSReplicaResourceObserver", kind))
+		}
+	}
+	if len(pcsReplicaIndices) == 0 {
+		return nil, nil
+	}
+
+	requestedPCSReplicaIndices := sets.New(pcsReplicaIndices...)
+	remainingPCSReplicaIndices := sets.New[int]()
+	for kind, observer := range r.pcsReplicaResourceObservers {
+		pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
+			ctx, pcs, pcsReplicaIndices,
+		)
+		if err != nil {
+			return nil, groveerr.WrapError(err, errCodeObservePCSReplicaResources, OperationObservePCSReplicaResources,
+				fmt.Sprintf("failed to observe resources for component %s of PodCliqueSet %s/%s", kind, pcs.Namespace, pcs.Name))
+		}
+		for _, pcsReplicaIndex := range pcsReplicaIndicesWithRemainingResources {
+			if !requestedPCSReplicaIndices.Has(pcsReplicaIndex) {
+				return nil, groveerr.New(errCodeInvalidPCSReplicaResourceObservation, OperationObservePCSReplicaResources,
+					fmt.Sprintf("component %s reported unrequested PCS replica index %d for PodCliqueSet %s/%s", kind, pcsReplicaIndex, pcs.Namespace, pcs.Name))
+			}
+			remainingPCSReplicaIndices.Insert(pcsReplicaIndex)
+		}
+	}
+	return sets.List(remainingPCSReplicaIndices), nil
 }

@@ -20,7 +20,7 @@ import (
 	"math"
 	"strconv"
 
-	grovecorev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/internal/controller/common/component"
 	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
 	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
@@ -44,14 +44,14 @@ type subStep struct {
 	// the update.
 	dependsOn []string
 	// opensAnchor is true when this sub-step opens an anchor-bearing step, so it creates a new anchor
-	// entry carrying MinAvailable of every standalone PodClique plus anchorPCSGReplicaIndices. It is the
+	// entry carrying standalonePCLQCountsToRoll plus anchorPCSGReplicaIndices. It is the
 	// discriminator between an anchor sub-step and a tail or leftover sub-step, independent of whether the
 	// update includes any PodCliqueScalingGroup.
 	opensAnchor bool
 	// anchorPCSGReplicaIndices are the PodCliqueScalingGroup replica indices the new anchor entry
 	// carries, keyed by PCSG name. It is set only on an anchor sub-step and is empty when the update
-	// includes no PodCliqueScalingGroups. The anchor's standalone PodClique count is not carried here. It
-	// is MinAvailable per PodClique, read from the mvuTemplate when the entry is materialized.
+	// includes no PodCliqueScalingGroups. The anchor's standalone pod counts come from
+	// standalonePCLQCountsToRoll, which excludes components with zero live desired replicas.
 	anchorPCSGReplicaIndices map[string][]int32
 	// subsumeStandalonePCLQCounts are the standalone PodClique pod counts this sub-step adds to an
 	// existing anchor entry, keyed by PodClique name.
@@ -62,25 +62,37 @@ type subStep struct {
 	// new hash outside the anchor, keyed by PCSG name. The indices of one PCSG collapse into a single
 	// tail entry that the PodGang materializer later expands into one PodGang per index.
 	tailPCSGReplicaIndices map[string][]int32
-	// drainStandalonePCLQCounts are the old-hash standalone PodClique pod counts this sub-step takes
-	// down, keyed by PodClique name.
-	drainStandalonePCLQCounts map[string]int32
-	// drainPCSGReplicaIndices are the old-hash PodCliqueScalingGroup replica indices this sub-step takes
-	// down, keyed by PCSG name.
-	drainPCSGReplicaIndices map[string][]int32
+	// standalonePCLQCountsToRoll holds the per-sub-step standalone pod counts to move
+	// from old-hash anchors to current-hash anchors, keyed by PodClique name.
+	// The same quantities drive both old-hash draining and new-hash placement:
+	//   - An anchor sub-step places them in its new anchor.
+	//   - A tail or leftover sub-step adds them to its existing target anchor.
+	//
+	// These are placement counts, not counts of running pods or final replica totals.
+	// Components with zero live desired replicas are omitted, even when MinAvailable
+	// in the PCS template is positive.
+	standalonePCLQCountsToRoll map[string]int32
+	// pcsgReplicaIndicesToRoll holds the PodCliqueScalingGroup replica indices to move
+	// from old-hash entries to current-hash entries, keyed by scaling group name.
+	// The same indices drive both old-hash draining and new-hash placement:
+	//   - An anchor sub-step places them in its new anchor.
+	//   - A tail or leftover sub-step places them in a new tail entry.
+	//
+	// Components with zero live desired replicas are omitted.
+	pcsgReplicaIndicesToRoll map[string][]int32
 }
 
 // String renders the sub-step in a compact single line form for tracing.
 func (s subStep) String() string {
-	return fmt.Sprintf("subStep(epoch=%s opensAnchor=%t anchorPCSG=%v subsumePCLQ=%v subsumeAnchorEpoch=%s tailPCSG=%v drainPCLQ=%v drainPCSG=%v dependsOn=%v)",
-		s.epoch, s.opensAnchor, s.anchorPCSGReplicaIndices, s.subsumeStandalonePCLQCounts, s.subsumeAnchorEpoch, s.tailPCSGReplicaIndices, s.drainStandalonePCLQCounts, s.drainPCSGReplicaIndices, s.dependsOn)
+	return fmt.Sprintf("subStep(epoch=%s opensAnchor=%t anchorPCSG=%v subsumePCLQ=%v subsumeAnchorEpoch=%s tailPCSG=%v rollPCLQ=%v rollPCSG=%v dependsOn=%v)",
+		s.epoch, s.opensAnchor, s.anchorPCSGReplicaIndices, s.subsumeStandalonePCLQCounts, s.subsumeAnchorEpoch, s.tailPCSGReplicaIndices, s.standalonePCLQCountsToRoll, s.pcsgReplicaIndicesToRoll, s.dependsOn)
 }
 
 // drainCountByComponent returns how many replicas of each in-scope component this sub-step takes down.
 func (s subStep) drainCountByComponent() map[string]int32 {
-	drainByComponent := make(map[string]int32, len(s.drainStandalonePCLQCounts)+len(s.drainPCSGReplicaIndices))
-	maps.Copy(drainByComponent, s.drainStandalonePCLQCounts)
-	for componentName, indices := range s.drainPCSGReplicaIndices {
+	drainByComponent := make(map[string]int32, len(s.standalonePCLQCountsToRoll)+len(s.pcsgReplicaIndicesToRoll))
+	maps.Copy(drainByComponent, s.standalonePCLQCountsToRoll)
+	for componentName, indices := range s.pcsgReplicaIndicesToRoll {
 		drainByComponent[componentName] = int32(len(indices))
 	}
 	return drainByComponent
@@ -90,12 +102,12 @@ func (s subStep) drainCountByComponent() map[string]int32 {
 // headroom capping leaves nothing to roll this reconcile, so the roll waits instead of emitting an empty
 // sub-step.
 func (s subStep) drainsNothing() bool {
-	for _, count := range s.drainStandalonePCLQCounts {
+	for _, count := range s.standalonePCLQCountsToRoll {
 		if count > 0 {
 			return false
 		}
 	}
-	for _, indices := range s.drainPCSGReplicaIndices {
+	for _, indices := range s.pcsgReplicaIndicesToRoll {
 		if len(indices) > 0 {
 			return false
 		}
@@ -132,27 +144,33 @@ type subStepPlanner struct {
 	// clk supplies the epoch for a newly emitted sub-step.
 	clk clock.Clock
 	// pcs is the PodCliqueSet being updated, read for its name and generation hash.
-	pcs *grovecorev1alpha1.PodCliqueSet
+	pcs *grovecorev1beta1.PodCliqueSet
 	// pcsReplicaIndex is the PCS replica this planner works on.
 	pcsReplicaIndex int
 	// mvu is the Minimum Updateable Unit template frozen at update start, holding the in-scope
 	// components and their MinAvailable.
 	mvu *mvuTemplate
 	// entries is the current PodGangMap entry set, read-only during planning.
-	entries []grovecorev1alpha1.PodGangEntry
+	entries []grovecorev1beta1.PodGangEntry
 	// desiredReplicas is the child replica count per component (sourced from spec.Replicas), read fresh every
 	// reconcile so a scale operation on a non-updating boundary is absorbed.
 	desiredReplicas map[string]int32
 	// maxUnavailableByComponent bounds how many of a component a single sub-step may take down, from the
 	// current template.
 	maxUnavailableByComponent map[string]int32
-	// runningPodsByCliqueAndAnchor is the running Pod count of each in-scope standalone PodClique on each
-	// anchor, keyed by clique name then anchor epoch. The drain reads it to reclaim missing old-version Pods before taking
-	// down running Pods. It is nil when no standalone PodClique is in scope.
-	runningPodsByCliqueAndAnchor map[string]map[string]int32
+	// standalonePCLQByComponent are the in-scope standalone PodCliques of the replica under update.
+	standalonePCLQByComponent map[string]grovecorev1beta1.PodClique
+	// pcsgReplicaInfos are the per-replica facts of each in-scope PodCliqueScalingGroup under update, keyed
+	// by PCSG component name. The count-anchored budget and the drain ordering both read it.
+	pcsgReplicaInfos map[string][]pcsgReplicaInfo
+	// pclqPodCounts are the standalone Pod counts gathered once from the live Pod list this reconcile. Its
+	// livePodCountsByAnchor drives the Phase-1 reclaim, missing old-version detection, and the
+	// not-Ready-first drain, and its nonTerminatingByPCLQ and newNotReadyByPCLQ feed the count-anchored
+	// MaxUnavailable budget.
+	pclqPodCounts standalonePCLQPodCounts
 	// numMissingOldVersionPodsByPCLQ is the count of missing old-version Pods per in-scope standalone
-	// PodClique, derived at construction from the committed entries and runningPodsByCliqueAndAnchor. The
-	// gate reads it to keep the reclaim free.
+	// PodClique, derived at construction from the committed entries and pclqPodCounts.
+	// The gate reads it to keep the reclaim free.
 	numMissingOldVersionPodsByPCLQ map[string]int32
 	// plan is the step-level decomposition the sub-step methods work against.
 	plan stepPlan
@@ -160,7 +178,7 @@ type subStepPlanner struct {
 
 // newSubStepPlanner builds the planner for one PCS replica from the in-scope live replica counts and the
 // current-template maxUnavailable, and computes the step plan the planner works against.
-func newSubStepPlanner(syncSnap *syncSnapshot, pcsReplicaIndex int, entries []grovecorev1alpha1.PodGangEntry, clk clock.Clock, desiredReplicas map[string]int32, runningPodsByCliqueAndAnchor map[string]map[string]int32) *subStepPlanner {
+func newSubStepPlanner(syncSnap *syncSnapshot, pcsReplicaIndex int, entries []grovecorev1beta1.PodGangEntry, clk clock.Clock, desiredReplicas map[string]int32, standalonePCLQByComponent map[string]grovecorev1beta1.PodClique, pcsgReplicaInfos map[string][]pcsgReplicaInfo, pclqPodCounts standalonePCLQPodCounts) *subStepPlanner {
 	mvu := syncSnap.mvuTemplate
 	minAvailableByComponent := lo.Assign(mvu.standalonePCLQs, mvu.pcsgs)
 	return &subStepPlanner{
@@ -171,8 +189,10 @@ func newSubStepPlanner(syncSnap *syncSnapshot, pcsReplicaIndex int, entries []gr
 		entries:                        entries,
 		desiredReplicas:                desiredReplicas,
 		maxUnavailableByComponent:      componentutils.CoherentMaxUnavailableByComponent(syncSnap.pcs, lo.Keys(minAvailableByComponent)),
-		runningPodsByCliqueAndAnchor:   runningPodsByCliqueAndAnchor,
-		numMissingOldVersionPodsByPCLQ: numMissingOldVersionPodsByStandalonePCLQ(entries, *syncSnap.pcs.Status.CurrentGenerationHash, runningPodsByCliqueAndAnchor),
+		standalonePCLQByComponent:      standalonePCLQByComponent,
+		pcsgReplicaInfos:               pcsgReplicaInfos,
+		pclqPodCounts:                  pclqPodCounts,
+		numMissingOldVersionPodsByPCLQ: numMissingOldVersionPodsByStandalonePCLQ(entries, *syncSnap.pcs.Status.CurrentGenerationHash, pclqPodCounts),
 		plan:                           computeStepPlan(desiredReplicas, mvu),
 	}
 }
@@ -366,7 +386,7 @@ func (p *subStepPlanner) mostRecentAnchorEpoch() (string, error) {
 	)
 	for i := range p.entries {
 		entry := p.entries[i]
-		if entry.PodCliqueSetGenerationHash != pcsCurrentGenerationHash || entry.Role != grovecorev1alpha1.PodGangEntryRoleAnchor {
+		if entry.PodCliqueSetGenerationHash != pcsCurrentGenerationHash || entry.Role != grovecorev1beta1.PodGangEntryRoleAnchor {
 			continue
 		}
 		epochNanos, err := entryEpochNanos(entry)
@@ -388,22 +408,21 @@ func (p *subStepPlanner) mostRecentAnchorEpoch() (string, error) {
 // next reasons only about what the PGM has committed, so a nil return means fully committed, not that the
 // replicas are ready. Whether the committed replicas are ready, and so whether the update is complete, is
 // the orchestrator's determination. The caller invokes next only after the most recently committed
-// sub-step is ready.
-func (p *subStepPlanner) next(planPos planPosition, headroomByComponent map[string]int32) (*subStep, error) {
-	// An open anchor-bearing step, one whose MinAvailable is committed but which has not reached its
-	// target, still has tail to commit.
+// sub-step is ready. The boolean reports that the live inventory requires replanning.
+func (p *subStepPlanner) next(planPos planPosition, headroomByComponent map[string]int32) (*subStep, bool, error) {
 	if p.openAnchorStepHasTailRemaining(planPos) {
-		return p.buildTailSubStep(planPos, headroomByComponent)
+		ss, err := p.buildTailSubStep(planPos, headroomByComponent)
+		return ss, false, err
 	}
-	// No anchor-bearing step is open, so open the next one while any remain unopened.
 	if planPos.anchorBearingStepsDone < p.plan.numAnchorBearingSteps {
-		return p.buildAnchorBearingSubStep(planPos)
+		ss, err := p.buildAnchorBearingSubStep()
+		return ss, ss == nil && err == nil, err
 	}
-	// Every anchor-bearing step is committed, so commit any remaining leftover.
 	if p.anyLeftoverRemaining(planPos.currentHashCountByComponent) {
-		return p.buildLeftoverSubStep(planPos, headroomByComponent)
+		ss, err := p.buildLeftoverSubStep(planPos, headroomByComponent)
+		return ss, false, err
 	}
-	return nil, nil
+	return nil, false, nil
 }
 
 // openAnchorStepHasTailRemaining reports whether an anchor-bearing step is open with tail still to
@@ -434,45 +453,45 @@ func (p *subStepPlanner) openAnchorStepHasTailRemaining(planPos planPosition) bo
 // standalone PodClique pods into the step's anchor and rolls the PodCliqueScalingGroup tail indices.
 //
 // Worked example. Take one PCSG D of a multi-component update whose step count another component caps low,
-// with MinAvailable 2, MaxUnavailable 3, and StepTarget 6. Step k=0's index block is [0, 6), of which the
-// anchor sub-step already committed [0, 2), leaving a tail of 4 indices [2, 6). The tail exceeds
-// MaxUnavailable 3, so it drains over two tail sub-steps. The first commits min(3, 4) = 3 from index
-// (k+1)*6 - 4 = 2, rolling [2, 5). The next commits min(3, 1) = 1 from index (k+1)*6 - 1 = 5, rolling [5, 6).
+// with MinAvailable 2, MaxUnavailable 3, and StepTarget 6. Step k=0 rolls 6 of D. The anchor sub-step
+// already committed MinAvailable 2, leaving a tail of 4. The tail exceeds MaxUnavailable 3, so it drains
+// over two tail sub-steps, the first committing min(3, 4) = 3 and the next min(3, 1) = 1, each choosing the
+// worst-off still-unrolled indices.
 func (p *subStepPlanner) buildTailSubStep(planPos planPosition, headroomByComponent map[string]int32) (*subStep, error) {
-	stepIndex := planPos.anchorBearingStepsDone // 0-based index of the open anchor-bearing step
 	remainingByComponent := make(map[string]int32)
 	for componentName := range p.desiredReplicas {
 		if gap := p.plan.anchorBearingStepTarget[componentName] - planPos.currentAnchorStepCountByComponent[componentName]; gap > 0 {
 			remainingByComponent[componentName] = gap
 		}
 	}
-	// A PCSG's tail indices continue this step's block just past what it has already rolled. The block
-	// ends at (k+1)*target and remaining are still unrolled, so the next unrolled index is
-	// (k+1)*target - remaining.
-	pcsgIndexStartFn := func(pcsgName string, remaining int32) int32 {
-		return (stepIndex+1)*p.plan.anchorBearingStepTarget[pcsgName] - remaining
-	}
-	return p.buildNonAnchorSubStep(newEpoch(p.clk), planPos.mostRecentAnchorEpoch, remainingByComponent, pcsgIndexStartFn, headroomByComponent)
+	return p.buildNonAnchorSubStep(newEpoch(p.clk), planPos.mostRecentAnchorEpoch, remainingByComponent, headroomByComponent)
 }
 
 // buildAnchorBearingSubStep opens the next anchor-bearing step by committing a new anchor entry that
-// carries MinAvailable of every component, allocating each PodCliqueScalingGroup's MinAvailable replica
-// indices from this step's block and draining the old-hash equivalent. The step's tail, if any, is
-// committed later by buildTailSubStep.
-func (p *subStepPlanner) buildAnchorBearingSubStep(planPos planPosition) (*subStep, error) {
+// carries MinAvailable of every component, allocating each PodCliqueScalingGroup's MinAvailable worst-off
+// old replica indices and draining the old-hash equivalent. The step's tail, if any, is committed later by
+// buildTailSubStep. A nil sub-step indicates that the live inventory cannot supply the planned anchor.
+func (p *subStepPlanner) buildAnchorBearingSubStep() (*subStep, error) {
 	dependsOn, err := p.dependsOnLatestEpoch()
 	if err != nil {
 		return nil, err
 	}
-	// This anchor opens the k-th anchor-bearing step and claims the first MinAvailable indices of that
-	// step's block [k*target, (k+1)*target) for each PCSG, so anchors of different steps never collide.
-	stepIndex := planPos.anchorBearingStepsDone
+	// This anchor opens the k-th anchor-bearing step and claims the MinAvailable worst-off old indices for
+	// each PCSG, so an already-unavailable replica rolls before a healthy one. Rolled indices become
+	// current-hash and are excluded next reconcile, so anchors of different steps never collide.
 	anchorPCSGIndices := make(map[string][]int32, len(p.mvu.pcsgs))
 	for pcsgName, minAvailable := range p.mvu.pcsgs {
 		if p.desiredReplicas[pcsgName] == 0 {
 			continue // a scaled-to-zero PodCliqueScalingGroup has no replicas to place in the anchor
 		}
-		anchorPCSGIndices[pcsgName] = lo.RangeFrom(stepIndex*p.plan.anchorBearingStepTarget[pcsgName], int(minAvailable))
+		indices := p.nextOldPCSGIndicesToRoll(pcsgName, minAvailable)
+		// The step plan said an anchor-bearing step remains, which assumes MinAvailable old replicas are
+		// available to roll. If the live inventory can no longer supply it then requeue, so the next reconcile
+		// recomputes the plan rather than opening an anchor that violates the MinAvailable anchor contract.
+		if len(indices) < int(minAvailable) {
+			return nil, nil
+		}
+		anchorPCSGIndices[pcsgName] = indices
 	}
 	anchorStandalonePCLQCounts := make(map[string]int32, len(p.mvu.standalonePCLQs))
 	for pclqName, minAvailable := range p.mvu.standalonePCLQs {
@@ -482,12 +501,12 @@ func (p *subStepPlanner) buildAnchorBearingSubStep(planPos planPosition) (*subSt
 		anchorStandalonePCLQCounts[pclqName] = minAvailable
 	}
 	return &subStep{
-		epoch:                     newEpoch(p.clk),
-		dependsOn:                 dependsOn,
-		opensAnchor:               true,
-		anchorPCSGReplicaIndices:  anchorPCSGIndices,
-		drainStandalonePCLQCounts: anchorStandalonePCLQCounts,
-		drainPCSGReplicaIndices:   anchorPCSGIndices,
+		epoch:                      newEpoch(p.clk),
+		dependsOn:                  dependsOn,
+		opensAnchor:                true,
+		anchorPCSGReplicaIndices:   anchorPCSGIndices,
+		standalonePCLQCountsToRoll: anchorStandalonePCLQCounts,
+		pcsgReplicaIndicesToRoll:   anchorPCSGIndices,
 	}, nil
 }
 
@@ -504,9 +523,8 @@ func (p *subStepPlanner) anyLeftoverRemaining(currentHashCountByComponent map[st
 }
 
 // buildLeftoverSubStep builds one sub-step of the single leftover step, which rolls whatever remains
-// after all anchor-bearing steps. A component's leftover indices sit above every anchor-bearing step's
-// block, [numAnchorBearingSteps*target, replicas), so the next unrolled index is replicas - remaining.
-// Standalone PodClique leftover pods subsume into the most recent anchor.
+// after all anchor-bearing steps. It chooses the worst-off still-unrolled indices of each PodCliqueScalingGroup
+// and subsumes standalone PodClique leftover pods into the most recent anchor.
 func (p *subStepPlanner) buildLeftoverSubStep(planPos planPosition, headroomByComponent map[string]int32) (*subStep, error) {
 	remainingByComponent := make(map[string]int32)
 	for componentName := range p.plan.leftover {
@@ -514,10 +532,7 @@ func (p *subStepPlanner) buildLeftoverSubStep(planPos planPosition, headroomByCo
 			remainingByComponent[componentName] = gap
 		}
 	}
-	pcsgIndexStartFn := func(pcsgName string, remaining int32) int32 {
-		return p.desiredReplicas[pcsgName] - remaining
-	}
-	return p.buildNonAnchorSubStep(newEpoch(p.clk), planPos.mostRecentAnchorEpoch, remainingByComponent, pcsgIndexStartFn, headroomByComponent)
+	return p.buildNonAnchorSubStep(newEpoch(p.clk), planPos.mostRecentAnchorEpoch, remainingByComponent, headroomByComponent)
 }
 
 // buildNonAnchorSubStep assembles a sub-step that adds no anchor, shared by the tail sub-steps of an
@@ -525,10 +540,10 @@ func (p *subStepPlanner) buildLeftoverSubStep(planPos planPosition, headroomByCo
 // sub-step must roll. For each component it rolls a budget of min(MaxUnavailable, remaining), further
 // capped by headroomByComponent so it never takes down more than the component's remaining MaxUnavailable
 // headroom when replicas are already unavailable for unrelated reasons. A nil headroomByComponent disables
-// the headroom cap. A PodCliqueScalingGroup gets tail entries at pcsgIndexStartFn(name, remaining) onward,
-// and a standalone PodClique subsumes that many pods into the anchor at anchorEpoch. The old-hash
-// equivalent is drained in both cases. It returns nil when there is nothing left to roll.
-func (p *subStepPlanner) buildNonAnchorSubStep(epoch, anchorEpoch string, remainingByComponent map[string]int32, pcsgIndexStartFn func(pcsgName string, remaining int32) int32, headroomByComponent map[string]int32) (*subStep, error) {
+// the headroom cap. A PodCliqueScalingGroup gets tail entries for its worst-off still-unrolled indices, and
+// a standalone PodClique subsumes that many pods into the anchor at anchorEpoch. The old-hash equivalent is
+// drained in both cases. It returns nil when there is nothing left to roll.
+func (p *subStepPlanner) buildNonAnchorSubStep(epoch, anchorEpoch string, remainingByComponent map[string]int32, headroomByComponent map[string]int32) (*subStep, error) {
 	if len(remainingByComponent) == 0 {
 		return nil, nil
 	}
@@ -541,9 +556,9 @@ func (p *subStepPlanner) buildNonAnchorSubStep(epoch, anchorEpoch string, remain
 		dependsOn:                   dependsOn,
 		subsumeAnchorEpoch:          anchorEpoch,
 		subsumeStandalonePCLQCounts: map[string]int32{},
-		drainStandalonePCLQCounts:   map[string]int32{},
+		standalonePCLQCountsToRoll:  map[string]int32{},
 		tailPCSGReplicaIndices:      map[string][]int32{},
-		drainPCSGReplicaIndices:     map[string][]int32{},
+		pcsgReplicaIndicesToRoll:    map[string][]int32{},
 	}
 	for componentName, remaining := range remainingByComponent {
 		// rollBudget is how many old-version slots this sub-step drains for the component. It is the
@@ -552,22 +567,39 @@ func (p *subStepPlanner) buildNonAnchorSubStep(epoch, anchorEpoch string, remain
 		//   remaining      : never drain more than the step still has left to roll.
 		//   headroom       : running-Pod takedown headroom plus free missing old-version reclaims (see headroomByComponent).
 		// The maxUnavailable bound also caps the reclaim. When more Pods have died than MaxUnavailable, the
-		// extra missing old-version Pods are reclaimed over later reconciles rather than all at once. This is safe and self
-		// correcting. It only slows recovery from many simultaneous unrelated deaths.
+		// extra missing old-version Pods are reclaimed over later reconciles rather than all at once.
+		// This is safe and self-correcting. It only slows recovery from many simultaneous unrelated deaths.
 		rollBudget := min(p.maxUnavailableByComponent[componentName], remaining)
 		if headroomByComponent != nil {
 			rollBudget = min(rollBudget, headroomByComponent[componentName])
 		}
 		if _, isPCSG := p.mvu.pcsgs[componentName]; isPCSG {
-			indices := lo.RangeFrom(pcsgIndexStartFn(componentName, remaining), int(rollBudget))
+			indices := p.nextOldPCSGIndicesToRoll(componentName, rollBudget)
 			ss.tailPCSGReplicaIndices[componentName] = indices
-			ss.drainPCSGReplicaIndices[componentName] = indices
+			ss.pcsgReplicaIndicesToRoll[componentName] = indices
 		} else {
 			ss.subsumeStandalonePCLQCounts[componentName] = rollBudget
-			ss.drainStandalonePCLQCounts[componentName] = rollBudget
+			ss.standalonePCLQCountsToRoll[componentName] = rollBudget
 		}
 	}
 	return ss, nil
+}
+
+// nextOldPCSGIndicesToRoll returns up to count old (not-yet-rolled) replica indices of a PodCliqueScalingGroup,
+// ordered worst-off first (pending, then unavailable, then ready, ascending by index within each state).
+// These are the indices the next sub-step rolls, so an already-unavailable replica is replaced before a
+// healthy one.
+func (p *subStepPlanner) nextOldPCSGIndicesToRoll(pcsgName string, count int32) []int32 {
+	var infos []componentutils.PCSGReplicaDisruptionInfo
+	for _, info := range p.pcsgReplicaInfos[pcsgName] {
+		if info.atCurrentHash {
+			continue // already rolled to the current generation
+		}
+		infos = append(infos, componentutils.PCSGReplicaDisruptionInfo{Index: info.index, State: info.state})
+	}
+	ordered := componentutils.OrderPCSGReplicaIndicesForDisruption(infos)
+	ordered = ordered[:min(int(count), len(ordered))]
+	return lo.Map(ordered, func(replicaIndex int, _ int) int32 { return int32(replicaIndex) })
 }
 
 // dependsOnLatestEpoch returns the DependsOn slice for a newly emitted sub-step, which is the single

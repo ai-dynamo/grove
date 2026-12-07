@@ -32,6 +32,17 @@ Follow along with this example in the
 For more install options including local and remote K8s clusters, see the
 **→ [Installation Docs](docs/installation.md)**
 
+## Kubernetes Compatibility
+
+Grove validates the following Kubernetes minor release lines in CI:
+
+| Kubernetes | K3s image | CI coverage |
+| :--- | :--- | :--- |
+| `1.34` | `rancher/k3s:v1.34.11-k3s1` | Compatibility smoke suite |
+| `1.35` | `rancher/k3s:v1.35.5-k3s1` | Regular E2E jobs |
+
+The compatibility smoke suite exercises representative installation, scheduling, deletion, update, topology, and resource-sharing paths on the minimum supported version. Full behavioral coverage runs through the regular E2E jobs on Kubernetes 1.35. Scale, AutoMNNVL, startup-ordering, and upgrade tests remain on their dedicated CI targets.
+
 ## Motivation
 
 Modern AI inference workloads need capabilities that Kubernetes natively doesn't provide out-of-the-box:

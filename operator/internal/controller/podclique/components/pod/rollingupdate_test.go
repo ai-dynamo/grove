@@ -23,8 +23,7 @@ import (
 	"time"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
-	grovecorev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
-	"github.com/ai-dynamo/grove/operator/internal/controller/common/component"
+	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
 	"github.com/ai-dynamo/grove/operator/internal/expect"
 	testutils "github.com/ai-dynamo/grove/operator/test/utils"
@@ -44,6 +43,71 @@ const (
 	testOldHash = "old-hash-xyz"
 )
 
+func TestPCLQUpdateProgressMatchesCurrentRevision(t *testing.T) {
+	const generation = "generation-1"
+
+	tests := []struct {
+		name         string
+		pcsHash      *string
+		progress     *grovecorev1beta1.PodCliqueUpdateProgress
+		pclqHash     string
+		wantMatching bool
+	}{
+		{
+			name:    "matches when generation and template revisions agree",
+			pcsHash: ptr.To(generation),
+			progress: &grovecorev1beta1.PodCliqueUpdateProgress{
+				PodCliqueSetGenerationHash: generation,
+				PodTemplateHash:            testNewHash,
+			},
+			pclqHash:     testNewHash,
+			wantMatching: true,
+		},
+		{
+			name:    "does not match when progress targets another PCS generation",
+			pcsHash: ptr.To(generation),
+			progress: &grovecorev1beta1.PodCliqueUpdateProgress{
+				PodCliqueSetGenerationHash: "generation-2",
+				PodTemplateHash:            testNewHash,
+			},
+			pclqHash: testNewHash,
+		},
+		{
+			name:    "does not match before the PCLQ template update is observed",
+			pcsHash: ptr.To(generation),
+			progress: &grovecorev1beta1.PodCliqueUpdateProgress{
+				PodCliqueSetGenerationHash: generation,
+				PodTemplateHash:            testNewHash,
+			},
+			pclqHash: testOldHash,
+		},
+		{
+			name:     "does not match without progress",
+			pcsHash:  ptr.To(generation),
+			pclqHash: testNewHash,
+		},
+		{
+			name:     "does not match without a PCS generation",
+			progress: &grovecorev1beta1.PodCliqueUpdateProgress{PodTemplateHash: testNewHash},
+			pclqHash: testNewHash,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ss := &syncSnapshot{
+				pcs: &grovecorev1beta1.PodCliqueSet{Status: grovecorev1beta1.PodCliqueSetStatus{CurrentGenerationHash: tt.pcsHash}},
+				pclq: &grovecorev1beta1.PodClique{
+					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{apicommon.LabelPodTemplateHash: tt.pclqHash}},
+					Status:     grovecorev1beta1.PodCliqueStatus{UpdateProgress: tt.progress},
+				},
+			}
+
+			assert.Equal(t, tt.wantMatching, pclqUpdateProgressMatchesCurrentRevision(ss))
+		})
+	}
+}
+
 func TestComputeUpdateWork(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -54,6 +118,11 @@ func TestComputeUpdateWork(t *testing.T) {
 		{"old unhealthy (started, not ready)", newTestPod("old-unhealthy-started", testOldHash, withPhase(corev1.PodRunning), withContainerStatus(ptr.To(true), false)), bucketOldUnhealthy},
 		{"old unhealthy (erroneous exit)", newTestPod("old-unhealthy-exit", testOldHash, withPhase(corev1.PodRunning), withErroneousExit()), bucketOldUnhealthy},
 		{"old ready", newTestPod("old-ready", testOldHash, withPhase(corev1.PodRunning), withReadyCondition(), withContainerStatus(ptr.To(true), true)), bucketOldReady},
+		// A Pod that restarted a container at some earlier point keeps a non-zero
+		// LastTerminationState for the rest of its life. While it is Ready it is serving, so it must
+		// go through the ordered budgeted-replacement path rather than the immediate-deletion path.
+		{"old ready despite an earlier erroneous exit", newTestPod("old-ready-restarted", testOldHash, withPhase(corev1.PodRunning), withReadyCondition(), withErroneousExit()), bucketOldReady},
+		{"old ready despite an earlier erroneous exit on a started container", newTestPod("old-ready-restarted-started", testOldHash, withPhase(corev1.PodRunning), withReadyCondition(), withContainerStatus(ptr.To(true), true), withErroneousExit()), bucketOldReady},
 		{"old starting (Started=false)", newTestPod("old-starting-false", testOldHash, withPhase(corev1.PodRunning), withContainerStatus(ptr.To(false), false)), bucketOldStarting},
 		{"old starting (Started=nil)", newTestPod("old-starting-nil", testOldHash, withPhase(corev1.PodRunning), withContainerStatus(nil, false)), bucketOldStarting},
 		{"old uncategorized (no containers)", newTestPod("old-uncategorized", testOldHash, withPhase(corev1.PodRunning)), bucketOldUncategorized},
@@ -66,7 +135,7 @@ func TestComputeUpdateWork(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			sc := &syncSnapshot{
-				pclq:                    &grovecorev1alpha1.PodClique{ObjectMeta: metav1.ObjectMeta{Name: "pclq-1", Namespace: testNamespace}},
+				pclq:                    &grovecorev1beta1.PodClique{ObjectMeta: metav1.ObjectMeta{Name: "pclq-1", Namespace: testNamespace}},
 				existingPCLQPods:        []*corev1.Pod{tt.pod},
 				expectedPodTemplateHash: testNewHash,
 			}
@@ -134,30 +203,36 @@ func TestSelectOldestPods(t *testing.T) {
 }
 
 func TestProcessPendingUpdates(t *testing.T) {
-	pcsWithMaxUnavailable := func(maxUnavailable int32) *grovecorev1alpha1.PodCliqueSet {
+	pcsWithMaxUnavailable := func(maxUnavailable int32) *grovecorev1beta1.PodCliqueSet {
 		return testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, "uid").
-			WithUpdateStrategy(&grovecorev1alpha1.PodCliqueSetUpdateStrategy{Type: grovecorev1alpha1.RollingRecreateStrategy}).
+			WithUpdateStrategy(&grovecorev1beta1.PodCliqueSetUpdateStrategy{Type: grovecorev1beta1.RollingRecreateStrategy}).
 			WithPodCliqueTemplateSpec(testutils.NewPodCliqueTemplateSpecBuilder(testCliqueName).WithMaxUnavailable(maxUnavailable).Build()).
 			Build()
 	}
-	pclqUpdating := func(replicas, minAvailable int32) *grovecorev1alpha1.PodClique {
+	pclqUpdating := func(replicas, minAvailable int32) *grovecorev1beta1.PodClique {
 		return testutils.NewPodCliqueBuilder(testPCSName, "uid", testCliqueName, testNamespace, 0).
 			WithReplicas(replicas).
 			WithMinAvailable(minAvailable).
-			WithOptions(func(p *grovecorev1alpha1.PodClique) {
-				p.Status.UpdateProgress = &grovecorev1alpha1.PodCliqueUpdateProgress{}
+			WithOptions(func(p *grovecorev1beta1.PodClique) {
+				p.Status.UpdateProgress = &grovecorev1beta1.PodCliqueUpdateProgress{
+					PodCliqueSetGenerationHash: "generation-1",
+					PodTemplateHash:            testNewHash,
+				}
 			}).
 			Build()
 	}
 	readyPod := func(name, hash string, ageMinutes int) *corev1.Pod {
 		return newTestPod(name, hash, withPhase(corev1.PodRunning), withReadyCondition(), withAgeMinutes(ageMinutes))
 	}
-	newResource := func(pclq *grovecorev1alpha1.PodClique, pods []*corev1.Pod) (_resource, client.Client) {
+	newResource := func(pclq *grovecorev1beta1.PodClique, pods []*corev1.Pod) (_resource, client.Client) {
 		objs := []client.Object{pclq}
 		for _, p := range pods {
 			objs = append(objs, p)
 		}
-		cl := testutils.NewTestClientBuilder().WithObjects(objs...).Build()
+		cl := testutils.NewTestClientBuilder().
+			WithObjects(objs...).
+			WithStatusSubresource(&grovecorev1beta1.PodClique{}).
+			Build()
 		return _resource{
 			client:            cl,
 			scheme:            cl.Scheme(),
@@ -174,16 +249,21 @@ func TestProcessPendingUpdates(t *testing.T) {
 		}
 		return names
 	}
-	requeueErr := &groveerr.GroveError{Code: groveerr.ErrCodeContinueReconcileAndRequeue, Operation: component.OperationSync}
-
 	t.Run("completes when no old pods remain and desired new pods are ready", func(t *testing.T) {
 		pclq := pclqUpdating(2, 1)
 		pods := []*corev1.Pod{readyPod("new-0", testNewHash, 2), readyPod("new-1", testNewHash, 1)}
-		r, _ := newResource(pclq, pods)
+		r, cl := newResource(pclq, pods)
 		ss := &syncSnapshot{pcs: pcsWithMaxUnavailable(1), pclq: pclq, cliqueName: testCliqueName, expectedPodTemplateHash: testNewHash, existingPCLQPods: pods}
 
 		require.NoError(t, r.processPendingUpdates(context.Background(), logr.Discard(), ss))
-		assert.NotNil(t, pclq.Status.UpdateProgress.UpdateEndedAt, "expected UpdateEndedAt to be set")
+		persistedPCLQ := &grovecorev1beta1.PodClique{}
+		require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(pclq), persistedPCLQ))
+		require.NotNil(t, persistedPCLQ.Status.UpdateProgress)
+		assert.NotNil(t, persistedPCLQ.Status.UpdateProgress.UpdateEndedAt, "expected UpdateEndedAt to be persisted")
+		require.NotNil(t, persistedPCLQ.Status.CurrentPodTemplateHash)
+		assert.Equal(t, testNewHash, *persistedPCLQ.Status.CurrentPodTemplateHash)
+		require.NotNil(t, persistedPCLQ.Status.CurrentPodCliqueSetGenerationHash)
+		assert.Equal(t, "generation-1", *persistedPCLQ.Status.CurrentPodCliqueSetGenerationHash)
 	})
 
 	t.Run("completes when replacements are ready even if an old pod is stuck terminating", func(t *testing.T) {
@@ -206,7 +286,7 @@ func TestProcessPendingUpdates(t *testing.T) {
 		ss := &syncSnapshot{pcs: pcsWithMaxUnavailable(1), pclq: pclq, cliqueName: testCliqueName, expectedPodTemplateHash: testNewHash, existingPCLQPods: pods}
 
 		err := r.processPendingUpdates(context.Background(), logr.Discard(), ss)
-		testutils.AssertGroveError(t, requeueErr, err)
+		assert.True(t, groveerr.IsContinueReconcileAndRequeue(err))
 		assert.Nil(t, pclq.Status.UpdateProgress.UpdateEndedAt)
 		assert.Len(t, remainingPodNames(t, cl), 1)
 	})
@@ -222,7 +302,7 @@ func TestProcessPendingUpdates(t *testing.T) {
 		ss := &syncSnapshot{pcs: pcsWithMaxUnavailable(2), pclq: pclq, cliqueName: testCliqueName, expectedPodTemplateHash: testNewHash, existingPCLQPods: pods}
 
 		err := r.processPendingUpdates(context.Background(), logr.Discard(), ss)
-		testutils.AssertGroveError(t, requeueErr, err)
+		assert.True(t, groveerr.IsContinueReconcileAndRequeue(err))
 		// Budget of 2 and MinAvailable headroom of 2, so the two oldest are deleted and the newest remains.
 		assert.ElementsMatch(t, []string{"old-2"}, remainingPodNames(t, cl))
 	})
@@ -238,7 +318,7 @@ func TestProcessPendingUpdates(t *testing.T) {
 		ss := &syncSnapshot{pcs: pcsWithMaxUnavailable(1), pclq: pclq, cliqueName: testCliqueName, expectedPodTemplateHash: testNewHash, existingPCLQPods: pods}
 
 		err := r.processPendingUpdates(context.Background(), logr.Discard(), ss)
-		testutils.AssertGroveError(t, requeueErr, err)
+		assert.True(t, groveerr.IsContinueReconcileAndRequeue(err))
 		assert.Len(t, remainingPodNames(t, cl), 2, "MinAvailable equal to replicas must not block the roll; MaxUnavailable=1 disrupts one pod")
 	})
 }

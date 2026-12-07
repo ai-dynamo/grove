@@ -23,11 +23,13 @@ import (
 	"strconv"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
-	grovecorev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
+	"github.com/ai-dynamo/grove/operator/internal/constants"
 	"github.com/ai-dynamo/grove/operator/internal/controller/common/component"
 	"github.com/ai-dynamo/grove/operator/internal/controller/podclique/expectations"
 	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
 	"github.com/ai-dynamo/grove/operator/internal/index"
+	"github.com/ai-dynamo/grove/operator/internal/scheduler"
 	"github.com/ai-dynamo/grove/operator/internal/utils"
 	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
 	k8sutils "github.com/ai-dynamo/grove/operator/internal/utils/kubernetes"
@@ -42,7 +44,7 @@ import (
 )
 
 // prepareSyncFlow gathers information in preparation for the sync flow to run.
-func (r _resource) prepareSyncFlow(ctx context.Context, logger logr.Logger, pclq *grovecorev1alpha1.PodClique) (*syncSnapshot, error) {
+func (r _resource) prepareSyncFlow(ctx context.Context, logger logr.Logger, pclq *grovecorev1beta1.PodClique) (*syncSnapshot, error) {
 	var (
 		ss            = &syncSnapshot{pclq: pclq}
 		err           error
@@ -78,7 +80,7 @@ func (r _resource) prepareSyncFlow(ctx context.Context, logger logr.Logger, pclq
 			fmt.Sprintf("failed to extract clique name from PodClique: %v", pclqObjectKey),
 		)
 	}
-	ss.isStandalonePCLQ = componentutils.IsStandalonePCLQ(ss.pcs, ss.cliqueName)
+	ss.isStandalonePCLQ = componentutils.IsStandalonePCLQTemplate(ss.pcs, ss.cliqueName)
 
 	ss.pcsReplicaIndex, err = k8sutils.GetPodCliqueSetReplicaIndex(pclq.ObjectMeta)
 	if err != nil {
@@ -129,7 +131,31 @@ func (r _resource) prepareSyncFlow(ctx context.Context, logger logr.Logger, pclq
 		)
 	}
 
+	ss.finalizer, _ = r.schedRegistry.GetOrDefault(pclq.Spec.PodSpec.SchedulerName).(scheduler.Finalizer)
+	if ss.finalizer != nil {
+		if ss.predecessorPods, err = r.listPredecessorPods(ctx, pclq); err != nil {
+			return nil, groveerr.WrapError(err,
+				errCodeListPod,
+				component.OperationSync,
+				fmt.Sprintf("failed to list pods left by an earlier PodClique %v", pclqObjectKey),
+			)
+		}
+	}
 	return ss, nil
+}
+
+// listPredecessorPods lists the pods that an earlier PodClique of the same name left behind for garbage collection.
+// The PodClique lists its own pods by owner UID, so it does not see these.
+func (r _resource) listPredecessorPods(ctx context.Context, pclq *grovecorev1beta1.PodClique) ([]*corev1.Pod, error) {
+	podList := &corev1.PodList{}
+	if err := r.client.List(ctx, podList, client.InNamespace(pclq.Namespace), client.MatchingLabels{apicommon.LabelPodClique: pclq.Name}); err != nil {
+		return nil, err
+	}
+	predecessorPods := lo.Filter(lo.ToSlicePtr(podList.Items), func(pod *corev1.Pod, _ int) bool {
+		owner := metav1.GetControllerOfNoCopy(pod)
+		return owner != nil && owner.UID != pclq.UID
+	})
+	return predecessorPods, nil
 }
 
 // getAssociatedPodGangName gets the associated PodGang name from PodClique labels.
@@ -186,6 +212,14 @@ func (r _resource) reconcilePCSGLabellessPods(ctx context.Context, logger logr.L
 // runSyncFlow executes the main synchronization logic including pod creation, deletion, updates, and scheduling gate management
 func (r _resource) runSyncFlow(ctx context.Context, logger logr.Logger, ss *syncSnapshot) syncFlowResult {
 	result := syncFlowResult{}
+	if err := r.removeSchedulerFinalizersFromDeletingPods(ctx, ss); err != nil {
+		result.recordError(err)
+	}
+	// Runs before both the standalone distribution and the PodCliqueScalingGroup delta so either path
+	// sees the delete expectation and creates the replacement in the same reconcile.
+	if err := r.deleteTerminalPods(ctx, logger, ss); err != nil {
+		result.recordError(err)
+	}
 	if ss.isStandalonePCLQ {
 		// A standalone PodClique's pods are distributed across one or more anchor PodGangs, so its
 		// pods are reconciled per PodGang against the PodGangMap counts.
@@ -201,8 +235,8 @@ func (r _resource) runSyncFlow(ctx context.Context, logger logr.Logger, ss *sync
 			return result
 		}
 		if repaired {
-			result.recordError(groveerr.New(groveerr.ErrCodeRequeueAfter, component.OperationSync,
-				fmt.Sprintf("repaired pods missing the %s label for PodCliqueScalingGroup PodClique %v, re-queueing", apicommon.LabelPodGang, client.ObjectKeyFromObject(ss.pclq))))
+			result.recordError(groveerr.NewRequeueAfter(component.OperationSync,
+				fmt.Sprintf("repaired pods missing the %s label for PodCliqueScalingGroup PodClique %v, re-queueing", apicommon.LabelPodGang, client.ObjectKeyFromObject(ss.pclq)), constants.ComponentSyncRetryInterval))
 			return result
 		}
 
@@ -226,7 +260,12 @@ func (r _resource) runSyncFlow(ctx context.Context, logger logr.Logger, ss *sync
 	}
 
 	if componentutils.IsPCLQRollingUpdateInProgress(ss.pclq) {
-		if componentutils.IsRollingRecreateUpdateInProgress(ss.pcs) {
+		if !pclqUpdateProgressMatchesCurrentRevision(ss) {
+			result.recordError(groveerr.NewContinueReconcileAndRequeue(
+				component.OperationSync,
+				fmt.Sprintf("PodClique %v update progress does not match the current PCS and PCLQ revisions, requeuing", client.ObjectKeyFromObject(ss.pclq)),
+			))
+		} else if componentutils.IsRollingRecreateUpdateInProgress(ss.pcs) {
 			// RollingRecreate self-paces the roll, deleting old-hash pods within the frozen PodGang.
 			if err := r.processPendingUpdates(ctx, logger, ss); err != nil {
 				result.recordError(err)
@@ -246,6 +285,46 @@ func (r _resource) runSyncFlow(ctx context.Context, logger logr.Logger, ss *sync
 	}
 	result.recordPendingScheduleGatedPods(skippedScheduleGatedPods)
 	return result
+}
+
+// removeSchedulerFinalizersFromDeletingPods removes the scheduler's own finalizers from Pods being deleted,
+// for schedulers that never remove them themselves (see scheduler.Finalizer).
+func (r _resource) removeSchedulerFinalizersFromDeletingPods(ctx context.Context, ss *syncSnapshot) error {
+	finalizer, ok := r.schedRegistry.GetOrDefault(ss.pclq.Spec.PodSpec.SchedulerName).(scheduler.Finalizer)
+	if !ok {
+		return nil
+	}
+	var errs []error
+	for _, pod := range slices.Concat(ss.existingPCLQPods, ss.predecessorPods) {
+		if pod.DeletionTimestamp == nil {
+			continue
+		}
+		if err := finalizer.RemovePodFinalizers(ctx, pod); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if err := errors.Join(errs...); err != nil {
+		return groveerr.WrapError(err,
+			errCodeRemovePodFinalizers,
+			component.OperationSync,
+			fmt.Sprintf("failed to remove scheduler finalizers from deleting Pods of PodClique %v", client.ObjectKeyFromObject(ss.pclq)),
+		)
+	}
+	return nil
+}
+
+// pclqUpdateProgressMatchesCurrentRevision reports whether the PCLQ update progress identifies the
+// same PCS generation and Pod template revision currently observed on the PCS and PCLQ resources.
+// The PCS controller updates these resources independently, so update-specific Pod replacement and
+// completion must wait until all revision markers agree.
+func pclqUpdateProgressMatchesCurrentRevision(ss *syncSnapshot) bool {
+	if ss.pcs.Status.CurrentGenerationHash == nil || ss.pclq.Status.UpdateProgress == nil {
+		return false
+	}
+
+	progress := ss.pclq.Status.UpdateProgress
+	return progress.PodCliqueSetGenerationHash == *ss.pcs.Status.CurrentGenerationHash &&
+		progress.PodTemplateHash == ss.pclq.Labels[apicommon.LabelPodTemplateHash]
 }
 
 // syncPCSGPodIndexLabels backfills and reconciles the group-wide index label on existing PCSG pods.
@@ -307,11 +386,49 @@ func (r _resource) syncPCSGPodIndexLabels(ctx context.Context, ss *syncSnapshot)
 // negative value is pods to delete.
 func (r _resource) computePodCountDelta(ss *syncSnapshot) (int, error) {
 	podsByPodGang, _ := groupPodsByPodGang(ss.existingPCLQPods)
-	reconciledCount, err := r.reconcileLivePodCountWithExpectations(ss.pclq.ObjectMeta, ss.pcsgReplicaPodGangName, podsByPodGang[ss.pcsgReplicaPodGangName])
+	group := podsByPodGang[ss.pcsgReplicaPodGangName]
+	reconciledCount, err := r.reconcileLivePodCountWithExpectations(ss.pclq.ObjectMeta, ss.pcsgReplicaPodGangName, group)
 	if err != nil {
 		return 0, err
 	}
-	return int(ss.pclq.Spec.Replicas) - int(reconciledCount), nil
+	delta, err := r.withholdReplacementsOfUnfinalizedPods(ss, ss.pcsgReplicaPodGangName, group.terminating, ss.pclq.Spec.Replicas-reconciledCount)
+	return int(delta), err
+}
+
+// deleteTerminalPods deletes Pods that have reached a terminal phase. Such a Pod can
+// never run again, yet it still counts towards Spec.Replicas, so leaving it in place
+// keeps the PodClique permanently one replica short. Deleting it lets the usual
+// count reconciliation create a replacement.
+func (r _resource) deleteTerminalPods(ctx context.Context, logger logr.Logger, ss *syncSnapshot) error {
+	deleteTasks := make([]utils.Task, 0, len(ss.existingPCLQPods))
+	for _, pod := range ss.existingPCLQPods {
+		if k8sutils.IsResourceTerminating(pod.ObjectMeta) || !isPodTerminal(pod) {
+			continue
+		}
+		// Logged before the delete so the cause stays visible once the Pod is gone.
+		logger.Info("Deleting Pod in a terminal phase", "pod", client.ObjectKeyFromObject(pod),
+			"phase", pod.Status.Phase, "reason", pod.Status.Reason, "message", pod.Status.Message)
+		deleteTasks = append(deleteTasks, r.createPodDeletionTask(logger, ss.pclq, pod))
+	}
+	if len(deleteTasks) == 0 {
+		return nil
+	}
+	if runResult := utils.RunConcurrentlyWithSlowStart(ctx, logger, 1, deleteTasks); runResult.HasErrors() {
+		err := runResult.GetAggregatedError()
+		pclqObjectKey := client.ObjectKeyFromObject(ss.pclq)
+		logger.Error(err, "failed to delete terminal pods for PCLQ", "runSummary", runResult.GetSummary())
+		return groveerr.WrapError(err,
+			errCodeDeletePod,
+			component.OperationSync,
+			fmt.Sprintf("failed to delete terminal Pods for PodClique %v", pclqObjectKey),
+		)
+	}
+	return nil
+}
+
+// isPodTerminal reports whether the Pod has reached a phase it cannot leave.
+func isPodTerminal(pod *corev1.Pod) bool {
+	return pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded
 }
 
 // deleteExcessPods deletes `diff` number of excess Pods from this PodClique concurrently.
@@ -572,7 +689,7 @@ func removePodGangSchedulingGate(pod *corev1.Pod) bool {
 // createPods creates the specified number of new pods for the PodClique with proper indexing and concurrency control
 func (r _resource) createPods(ctx context.Context, logger logr.Logger, ss *syncSnapshot, numPods int) (int, error) {
 	// Pre-calculate all needed indices to avoid race conditions
-	availableIndices, err := index.GetAvailableIndices(logger, ss.existingPCLQPods, numPods)
+	availableIndices, err := index.GetAvailablePodIndices(logger, ss.existingPCLQPods, numPods)
 	if err != nil {
 		return 0, groveerr.WrapError(err,
 			errCodeGetAvailablePodHostNameIndices,
@@ -591,7 +708,7 @@ func (r _resource) createPods(ctx context.Context, logger logr.Logger, ss *syncS
 		// Get the available Pod host name index. This ensures that we fill the holes in the indices if there are any when creating
 		// new pods.
 		podHostNameIndex := availableIndices[i]
-		createTasks = append(createTasks, r.createPodCreationTask(logger, ss.pcs, ss.pclq, ss.pcsgReplicaPodGangName, expectationsKey, i, podHostNameIndex))
+		createTasks = append(createTasks, r.createPodCreationTask(logger, ss.pcs, ss.pclq, ss.pcsgReplicaPodGangName, expectationsKey, i, podHostNameIndex, ss.pgm))
 	}
 	runResult := utils.RunConcurrentlyWithSlowStart(ctx, logger, 1, createTasks)
 	if runResult.HasErrors() {
@@ -607,15 +724,20 @@ func (r _resource) createPods(ctx context.Context, logger logr.Logger, ss *syncS
 
 // syncSnapshot holds the relevant state required during the sync flow run.
 type syncSnapshot struct {
-	pcs                     *grovecorev1alpha1.PodCliqueSet
-	pclq                    *grovecorev1alpha1.PodClique
+	pcs                     *grovecorev1beta1.PodCliqueSet
+	pclq                    *grovecorev1beta1.PodClique
 	pcsReplicaIndex         int
-	pgm                     *grovecorev1alpha1.PodGangMap
+	pgm                     *grovecorev1beta1.PodGangMap
 	isStandalonePCLQ        bool
 	cliqueName              string
 	pcsgReplicaPodGangName  string
 	existingPCLQPods        []*corev1.Pod
 	expectedPodTemplateHash string
+	// finalizer is nil when the PodClique's scheduler backend does not implement scheduler.Finalizer.
+	finalizer scheduler.Finalizer
+	// predecessorPods are the pods an earlier PodClique of the same name left behind. They are listed only when
+	// finalizer is set.
+	predecessorPods []*corev1.Pod
 }
 
 // syncFlowResult captures the result of a sync flow run.

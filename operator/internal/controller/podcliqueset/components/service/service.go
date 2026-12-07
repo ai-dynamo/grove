@@ -20,10 +20,12 @@ import (
 	"strconv"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
-	grovecorev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/internal/controller/common/component"
+	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/sync"
 	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
 	"github.com/ai-dynamo/grove/operator/internal/utils"
+	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
 	k8sutils "github.com/ai-dynamo/grove/operator/internal/utils/kubernetes"
 
 	"github.com/go-logr/logr"
@@ -31,13 +33,20 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
 const (
-	errSyncPodCliqueSetService   grovecorev1alpha1.ErrorCode = "ERR_SYNC_PODCLIQUESET_SERVICE"
-	errDeletePodCliqueSetService grovecorev1alpha1.ErrorCode = "ERR_DELETE_PODCLIQUESET_SERVICE"
+	errSyncPodCliqueSetService    grovecorev1beta1.ErrorCode = "ERR_SYNC_PODCLIQUESET_SERVICE"
+	errDeletePodCliqueSetService  grovecorev1beta1.ErrorCode = "ERR_DELETE_PODCLIQUESET_SERVICE"
+	errObservePodCliqueSetService grovecorev1beta1.ErrorCode = "ERR_OBSERVE_PODCLIQUESET_SERVICE"
+)
+
+var (
+	_ component.Operator[grovecorev1beta1.PodCliqueSet, pcssync.State, pcssync.Result] = (*_resource)(nil)
+	_ component.PCSReplicaResourceObserver                                             = (*_resource)(nil)
 )
 
 type _resource struct {
@@ -46,7 +55,7 @@ type _resource struct {
 }
 
 // New creates a new Service operator for managing Service resources within PodCliqueSets
-func New(client client.Client, scheme *runtime.Scheme) component.Operator[grovecorev1alpha1.PodCliqueSet] {
+func New(client client.Client, scheme *runtime.Scheme) component.Operator[grovecorev1beta1.PodCliqueSet, pcssync.State, pcssync.Result] {
 	return &_resource{
 		client: client,
 		scheme: scheme,
@@ -71,20 +80,114 @@ func (r _resource) GetExistingResourceNames(ctx context.Context, logger logr.Log
 	return k8sutils.FilterMapOwnedResourceNames(pcsObjMeta, serviceList.Items), nil
 }
 
+// ReplicaIndicesWithRemainingResources returns the requested PCS replica indices
+// that still have headless Services controlled by the PCS. Terminating Services
+// count as remaining.
+func (r _resource) ReplicaIndicesWithRemainingResources(
+	ctx context.Context,
+	pcs *grovecorev1beta1.PodCliqueSet,
+	pcsReplicaIndices []int,
+) ([]int, error) {
+	if len(pcsReplicaIndices) == 0 {
+		return nil, nil
+	}
+
+	servicesByPCSReplicaIndex, err := componentutils.GetHeadlessServicesByPCSReplicaIndex(ctx, r.client, pcs.ObjectMeta)
+	if err != nil {
+		return nil, groveerr.WrapError(
+			err,
+			errObservePodCliqueSetService,
+			component.OperationObservePCSReplicaResources,
+			fmt.Sprintf("failed to observe headless Services for PodCliqueSet %s/%s", pcs.Namespace, pcs.Name),
+		)
+	}
+
+	pcsReplicaIndicesWithRemainingResources := sets.New[int]()
+	for _, pcsReplicaIndex := range pcsReplicaIndices {
+		if len(servicesByPCSReplicaIndex[pcsReplicaIndex]) > 0 {
+			pcsReplicaIndicesWithRemainingResources.Insert(pcsReplicaIndex)
+		}
+	}
+	return sets.List(pcsReplicaIndicesWithRemainingResources), nil
+}
+
 // Sync synchronizes all resources that the Service Operator manages.
-func (r _resource) Sync(ctx context.Context, logger logr.Logger, pcs *grovecorev1alpha1.PodCliqueSet) error {
-	replicaIndexToObjectKeys := getObjectKeys(pcs)
-	tasks := make([]utils.Task, 0, len(replicaIndexToObjectKeys))
-	for replicaIndex, objectKey := range replicaIndexToObjectKeys {
-		createOrUpdateTask := utils.Task{
+func (r _resource) Sync(
+	ctx context.Context,
+	logger logr.Logger,
+	pcs *grovecorev1beta1.PodCliqueSet,
+	state *pcssync.State,
+) (pcssync.Result, error) {
+	existingServicesByPCSReplicaIndex, err := componentutils.GetHeadlessServicesByPCSReplicaIndex(
+		ctx, r.client, pcs.ObjectMeta,
+	)
+	if err != nil {
+		return pcssync.Result{}, err
+	}
+
+	err = r.triggerDeletionOfExcessServices(
+		ctx, logger, pcs, existingServicesByPCSReplicaIndex, state.ExpectedReplicaIndices,
+	)
+	if err != nil {
+		return pcssync.Result{}, err
+	}
+	if err := r.createOrUpdateServices(ctx, logger, pcs, state.ExpectedReplicaIndices); err != nil {
+		return pcssync.Result{}, err
+	}
+
+	return pcssync.Result{}, nil
+}
+
+// triggerDeletionOfExcessServices deletes Services outside the expected PCS replica set.
+func (r _resource) triggerDeletionOfExcessServices(
+	ctx context.Context,
+	logger logr.Logger,
+	pcs *grovecorev1beta1.PodCliqueSet,
+	servicesByPCSReplicaIndex map[int][]corev1.Service,
+	expectedPCSReplicaIndices []int,
+) error {
+	expectedPCSReplicaIndexSet := sets.New(expectedPCSReplicaIndices...)
+	var deleteTasks []utils.Task
+	for pcsReplicaIndex, services := range servicesByPCSReplicaIndex {
+		if expectedPCSReplicaIndexSet.Has(pcsReplicaIndex) {
+			continue
+		}
+		for _, service := range services {
+			serviceObjectKey := client.ObjectKeyFromObject(&service)
+			deleteTasks = append(deleteTasks, utils.Task{
+				Name: fmt.Sprintf("DeletePodCliqueSetService-%s", serviceObjectKey),
+				Fn: func(ctx context.Context) error {
+					return client.IgnoreNotFound(r.client.Delete(ctx, emptyService(serviceObjectKey)))
+				},
+			})
+		}
+	}
+
+	if runResult := utils.RunConcurrentlyAndWait(ctx, logger, deleteTasks); runResult.HasErrors() {
+		return groveerr.WrapError(
+			runResult.GetAggregatedError(),
+			errDeletePodCliqueSetService,
+			component.OperationSync,
+			fmt.Sprintf("Error deleting Headless Services for PodCliqueSet: %v", client.ObjectKeyFromObject(pcs)),
+		)
+	}
+	return nil
+}
+
+// createOrUpdateServices creates or updates headless Services for the expected replica indices.
+func (r _resource) createOrUpdateServices(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, expectedReplicaIndices []int) error {
+	objectKeys := getObjectKeys(pcs, expectedReplicaIndices)
+	tasks := make([]utils.Task, 0, len(objectKeys))
+	for i, objectKey := range objectKeys {
+		replicaIndex := expectedReplicaIndices[i]
+		tasks = append(tasks, utils.Task{
 			Name: fmt.Sprintf("CreateOrUpdatePodCliqueSetService-%s", objectKey),
 			Fn: func(ctx context.Context) error {
 				return r.doCreateOrUpdate(ctx, logger, pcs, replicaIndex, objectKey)
 			},
-		}
-		tasks = append(tasks, createOrUpdateTask)
+		})
 	}
-	if runResult := utils.RunConcurrently(ctx, logger, tasks); runResult.HasErrors() {
+	if runResult := utils.RunConcurrentlyAndWait(ctx, logger, tasks); runResult.HasErrors() {
 		return groveerr.WrapError(runResult.GetAggregatedError(),
 			errSyncPodCliqueSetService,
 			component.OperationSync,
@@ -113,7 +216,7 @@ func (r _resource) Delete(ctx context.Context, logger logr.Logger, pgObjMeta met
 }
 
 // doCreateOrUpdate creates or updates a single headless Service.
-func (r _resource) doCreateOrUpdate(ctx context.Context, logger logr.Logger, pcs *grovecorev1alpha1.PodCliqueSet, pcsReplicaIndex int, svcObjectKey client.ObjectKey) error {
+func (r _resource) doCreateOrUpdate(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, pcsReplicaIndex int, svcObjectKey client.ObjectKey) error {
 	logger.V(1).Info("Running CreateOrUpdate PodCliqueSet Headless Service", "pcsReplicaIndex", pcsReplicaIndex, "objectKey", svcObjectKey)
 	svc := emptyService(svcObjectKey)
 	opResult, err := k8sutils.CreateOrPatchSpec(ctx, r.client, svc, func() error {
@@ -131,17 +234,18 @@ func (r _resource) doCreateOrUpdate(ctx context.Context, logger logr.Logger, pcs
 }
 
 // buildResource configures a headless Service for a PCS replica.
-func (r _resource) buildResource(svc *corev1.Service, pcs *grovecorev1alpha1.PodCliqueSet, pcsReplicaIndex int) error {
+func (r _resource) buildResource(svc *corev1.Service, pcs *grovecorev1beta1.PodCliqueSet, pcsReplicaIndex int) error {
 	svc.Labels = getLabels(pcs.Name, client.ObjectKeyFromObject(svc), pcsReplicaIndex)
 	var publishNotReadyAddresses bool
 	if pcs.Spec.Template.HeadlessServiceConfig != nil {
 		publishNotReadyAddresses = pcs.Spec.Template.HeadlessServiceConfig.PublishNotReadyAddresses
 	}
-	svc.Spec = corev1.ServiceSpec{
-		Selector:                 getLabelSelectorForPodsInAPodCliqueSetReplica(pcs.Name, pcsReplicaIndex),
-		ClusterIP:                "None",
-		PublishNotReadyAddresses: publishNotReadyAddresses,
-	}
+	// Set only the fields Grove owns. Replacing the whole spec would drop the fields the API server
+	// defaults (type, sessionAffinity, clusterIPs, ipFamilies, ipFamilyPolicy, internalTrafficPolicy),
+	// so every sync would see a diff and send a no-op PATCH for each headless Service.
+	svc.Spec.Selector = getLabelSelectorForPodsInAPodCliqueSetReplica(pcs.Name, pcsReplicaIndex)
+	svc.Spec.ClusterIP = corev1.ClusterIPNone
+	svc.Spec.PublishNotReadyAddresses = publishNotReadyAddresses
 
 	if err := controllerutil.SetControllerReference(pcs, svc, r.scheme); err != nil {
 		return err
@@ -184,11 +288,11 @@ func getSelectorLabelsForAllHeadlessServices(pcsName string) map[string]string {
 	)
 }
 
-// getObjectKeys constructs object keys for all headless Services across PCS replicas.
-func getObjectKeys(pcs *grovecorev1alpha1.PodCliqueSet) []client.ObjectKey {
-	objectKeys := make([]client.ObjectKey, 0, pcs.Spec.Replicas)
-	for replicaIndex := range pcs.Spec.Replicas {
-		serviceName := apicommon.GenerateHeadlessServiceName(apicommon.ResourceNameReplica{Name: pcs.Name, Replica: int(replicaIndex)})
+// getObjectKeys constructs object keys for headless Services for the given PCS replica indices.
+func getObjectKeys(pcs *grovecorev1beta1.PodCliqueSet, replicaIndices []int) []client.ObjectKey {
+	objectKeys := make([]client.ObjectKey, 0, len(replicaIndices))
+	for _, replicaIndex := range replicaIndices {
+		serviceName := apicommon.GenerateHeadlessServiceName(apicommon.ResourceNameReplica{Name: pcs.Name, Replica: replicaIndex})
 		objectKeys = append(objectKeys, client.ObjectKey{
 			Name:      serviceName,
 			Namespace: pcs.Namespace,
