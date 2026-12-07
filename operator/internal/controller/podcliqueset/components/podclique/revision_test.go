@@ -20,7 +20,6 @@ import (
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	groveclientscheme "github.com/ai-dynamo/grove/operator/internal/client"
-	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
 	"github.com/ai-dynamo/grove/operator/internal/utils/controllerrevision"
 	testutils "github.com/ai-dynamo/grove/operator/test/utils"
 
@@ -90,16 +89,16 @@ func (f coherentUpdateFixture) runningPCLQ(cliqueName string, replica int32) *gr
 		Build()
 }
 
-// TestCreateOrUpdatePCLQsRebuildsMissingPCLQFromReplicaRevision verifies #941: a missing PodClique of a replica
-// that keeps its running revision is rebuilt from that revision, so the replica does not mix revisions. A replica
-// under update is built from spec.template.
-func TestCreateOrUpdatePCLQsRebuildsMissingPCLQFromReplicaRevision(t *testing.T) {
+// TestCreateOrUpdatePCLQsDuringCoherentUpdate verifies that an existing PodClique of a replica that keeps its running
+// revision keeps its spec and revision, and that a replica under update is built from spec.template.
+func TestCreateOrUpdatePCLQsDuringCoherentUpdate(t *testing.T) {
 	f := newCoherentUpdateFixture(t)
 	leader0 := f.runningPCLQ("leader", 0)
-	cl := testutils.SetupFakeClient(f.pcs, f.oldRevision, f.newRevision, leader0)
+	worker0 := f.runningPCLQ("worker", 0)
+	cl := testutils.SetupFakeClient(f.pcs, f.oldRevision, f.newRevision, leader0, worker0)
 	r := _resource{client: cl, scheme: groveclientscheme.Scheme, eventRecorder: record.NewFakeRecorder(20)}
 
-	require.NoError(t, r.createOrUpdatePCLQs(t.Context(), logr.Discard(), f.pcs, []string{leader0.Name}, []int{0, 1}))
+	require.NoError(t, r.createOrUpdatePCLQs(t.Context(), logr.Discard(), f.pcs, []string{leader0.Name, worker0.Name}, []int{0, 1}))
 
 	get := func(cliqueName string, replica int) *grovecorev1beta1.PodClique {
 		pclq := &grovecorev1beta1.PodClique{}
@@ -107,14 +106,6 @@ func TestCreateOrUpdatePCLQsRebuildsMissingPCLQFromReplicaRevision(t *testing.T)
 		require.NoError(t, cl.Get(t.Context(), client.ObjectKey{Namespace: f.pcs.Namespace, Name: name}, pclq))
 		return pclq
 	}
-	oldTemplate, err := controllerrevision.DecodeTemplate(f.oldRevision.Data.Raw)
-	require.NoError(t, err)
-
-	worker0 := get("worker", 0)
-	assert.Equal(t, oldTemplate.Cliques[1].Spec.PodSpec.Containers[0].Image, worker0.Spec.PodSpec.Containers[0].Image, "replica 0 must not get the new template")
-	assert.Equal(t, f.oldRevision.Name, worker0.Labels[apicommon.LabelPodCliqueSetRevision])
-	assert.Equal(t, "old-generation", worker0.Labels[apicommon.LabelPodCliqueSetGenerationHash])
-	assert.Equal(t, componentutils.ComputePCLQPodTemplateHash(oldTemplate.Cliques[1], oldTemplate.PriorityClassName), worker0.Labels[apicommon.LabelPodTemplateHash])
 
 	preserved := get("leader", 0)
 	assert.Equal(t, leader0.Spec.PodSpec, preserved.Spec.PodSpec, "an existing PodClique of replica 0 keeps its spec")

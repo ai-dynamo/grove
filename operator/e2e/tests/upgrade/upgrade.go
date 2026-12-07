@@ -90,7 +90,7 @@ func runUpgradeTest(t *testing.T, cfg upgradeTest) {
 	if cfg.preUpgrade != nil {
 		cfg.preUpgrade(t, tc)
 	}
-	upgradeGrove(t, tc, groveBuild{}, cfg.customizeHelmValues)
+	upgradeGrove(t, tc, cfg.customizeHelmValues)
 	cfg.postUpgrade(t, tc)
 }
 
@@ -167,36 +167,11 @@ func uninstallGrove(t *testing.T, tc *testctx.TestContext) {
 	}), "uninstall Grove chart")
 }
 
-// groveBuild describes an operator build from the current checkout.
-type groveBuild struct {
-	// version is the image tag and the operator's gitVersion. It defaults to latest.
-	// A different version makes Helm roll the operator to the new images.
-	version string
-	// hashSalt, when set, is mixed into every hash the operator computes.
-	// It simulates a build whose hashing differs, as a k8s.io/api bump can cause.
-	hashSalt string
-}
-
-// ldFlags returns the LD_FLAGS for the build.
-func (b groveBuild) ldFlags() string {
-	ldFlags := "-X github.com/ai-dynamo/grove/operator/internal/version.gitCommit=e2e-upgrade-commit " +
-		"-X github.com/ai-dynamo/grove/operator/internal/version.gitTreeState=clean " +
-		"-X github.com/ai-dynamo/grove/operator/internal/version.buildDate=now " +
-		"-X github.com/ai-dynamo/grove/operator/internal/version.gitVersion=" + b.version
-	if b.hashSalt != "" {
-		ldFlags += " -X github.com/ai-dynamo/grove/operator/internal/utils/kubernetes.hashSalt=" + b.hashSalt
-	}
-	return ldFlags
-}
-
-// upgradeGrove builds the operator from the current checkout and upgrades the Grove release to it.
-func upgradeGrove(t *testing.T, tc *testctx.TestContext, build groveBuild, customizeValues func(map[string]any)) {
+// upgradeGrove handles the upgrade of Grove to the current codebase.
+func upgradeGrove(t *testing.T, tc *testctx.TestContext, customizeValues func(map[string]any)) {
 	t.Helper()
 
-	if build.version == "" {
-		build.version = "latest"
-	}
-	testctx.Logger.Infof("building current Grove operator %s", build.version)
+	testctx.Logger.Info("building current Grove operator")
 
 	rootDir, err := setup.GetOperatorRootDir()
 	require.NoError(t, err, "locate current root directory")
@@ -207,10 +182,13 @@ func upgradeGrove(t *testing.T, tc *testctx.TestContext, build groveBuild, custo
 		PushRepo:         "localhost:5001",
 		PullRepo:         "registry:5001",
 		Env: map[string]string{
-			// Cached artifacts can retain a different version and linker metadata, such as the hash salt.
+			// Cached artifacts can retain a different version and linker metadata.
 			"SKAFFOLD_CACHE_ARTIFACTS": "false",
-			"VERSION":                  build.version,
-			"LD_FLAGS":                 build.ldFlags(),
+			"VERSION":                  "latest",
+			"LD_FLAGS": "-X github.com/ai-dynamo/grove/operator/internal/version.gitCommit=e2e-upgrade-commit " +
+				"-X github.com/ai-dynamo/grove/operator/internal/version.gitTreeState=clean " +
+				"-X github.com/ai-dynamo/grove/operator/internal/version.buildDate=now " +
+				"-X github.com/ai-dynamo/grove/operator/internal/version.gitVersion=latest",
 		},
 		Logger: testctx.Logger,
 	})

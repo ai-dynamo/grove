@@ -108,27 +108,16 @@ func GenerationHash(revision *appsv1.ControllerRevision) string {
 //   - An equivalent revision is reused. It gets the next revision number if it is not the newest.
 //   - Otherwise a revision is created.
 //
-// generationHash is recorded on the revision when it has none. It is the generation hash of the
-// children built from the template.
+// generationHash is recorded on a created revision. It is the generation hash of the children built from the
+// template. A reused revision keeps the one recorded when it was created.
 func EnsureForTemplate(ctx context.Context, cl client.Client, pcs *grovecorev1beta1.PodCliqueSet, revisions []appsv1.ControllerRevision, generationHash string) (*appsv1.ControllerRevision, error) {
 	nextRevision := NextRevisionNumber(revisions)
 	if existing := FindForTemplate(revisions, &pcs.Spec.Template); existing != nil {
 		revision := existing.DeepCopy()
-		needsUpdate := false
-		if revision.Revision != nextRevision-1 {
-			revision.Revision = nextRevision
-			needsUpdate = true
-		}
-		if generationHash != "" && GenerationHash(revision) == "" {
-			if revision.Annotations == nil {
-				revision.Annotations = map[string]string{}
-			}
-			revision.Annotations[apicommon.LabelPodCliqueSetGenerationHash] = generationHash
-			needsUpdate = true
-		}
-		if !needsUpdate {
+		if revision.Revision == nextRevision-1 {
 			return revision, nil
 		}
+		revision.Revision = nextRevision
 		return revision, cl.Update(ctx, revision)
 	}
 	data, err := EncodeTemplate(&pcs.Spec.Template)

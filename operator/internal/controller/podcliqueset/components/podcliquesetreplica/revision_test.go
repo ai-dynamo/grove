@@ -81,11 +81,10 @@ func TestPreparePCSGenerationChangeWithRevisions(t *testing.T) {
 			},
 		},
 		{
-			name: "a replicas edit moves the revision without an update",
+			name: "a replicas edit changes nothing",
 			edit: func(pcs *grovecorev1beta1.PodCliqueSet) {
 				pcs.Spec.Template.Cliques[0].Spec.Replicas = 4
 			},
-			wantNewRevision: true,
 		},
 		{
 			name: "a pod template edit starts an update",

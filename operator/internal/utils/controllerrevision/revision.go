@@ -13,15 +13,17 @@
 // limitations under the License.
 
 // Package controllerrevision encodes and compares PodCliqueSet templates stored in ControllerRevisions.
+// A revision stores only the fields of a template that roll Pods, see NormalizeTemplate.
 package controllerrevision
 
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
+	"strings"
 
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
-
-	apiequality "k8s.io/apimachinery/pkg/api/equality"
 )
 
 type revisionHeader struct {
@@ -33,12 +35,54 @@ type revisionPayload struct {
 	Template grovecorev1beta1.PodCliqueSetTemplateSpec `json:"podCliqueSetTemplateSpec"`
 }
 
-// NormalizeTemplate returns the canonical copy used for revision comparisons currently.
+// NormalizeTemplate returns the fields of template that roll Pods. A revision stores, names and compares only these:
+//   - the priority class name.
+//   - the name, labels, annotations, pod spec and minAvailable of each clique.
+//   - the name and minAvailable of each PodCliqueScalingGroup.
+//
+// Every other field is left zero, so editing it, for example replicas, does not change the revision.
+// Cliques and PodCliqueScalingGroups are sorted by name, so their order does not change it either.
 func NormalizeTemplate(template *grovecorev1beta1.PodCliqueSetTemplateSpec) *grovecorev1beta1.PodCliqueSetTemplateSpec {
-	return template.DeepCopy()
+	normalized := &grovecorev1beta1.PodCliqueSetTemplateSpec{
+		PriorityClassName: template.PriorityClassName,
+		Cliques:           make([]*grovecorev1beta1.PodCliqueTemplateSpec, 0, len(template.Cliques)),
+	}
+	for _, clique := range template.Cliques {
+		if clique == nil {
+			continue
+		}
+		// Admission defaults minAvailable. A missing value falls back to replicas, as in the scheduling configuration.
+		minAvailable := clique.Spec.Replicas
+		if clique.Spec.MinAvailable != nil {
+			minAvailable = *clique.Spec.MinAvailable
+		}
+		normalized.Cliques = append(normalized.Cliques, &grovecorev1beta1.PodCliqueTemplateSpec{
+			Name:        clique.Name,
+			Labels:      maps.Clone(clique.Labels),
+			Annotations: maps.Clone(clique.Annotations),
+			Spec: grovecorev1beta1.PodCliqueSpec{
+				PodSpec:      *clique.Spec.PodSpec.DeepCopy(),
+				MinAvailable: &minAvailable,
+			},
+		})
+	}
+	slices.SortFunc(normalized.Cliques, func(a, b *grovecorev1beta1.PodCliqueTemplateSpec) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	for _, config := range template.PodCliqueScalingGroupConfigs {
+		normalizedConfig := grovecorev1beta1.PodCliqueScalingGroupConfig{Name: config.Name}
+		if config.MinAvailable != nil {
+			normalizedConfig.MinAvailable = new(*config.MinAvailable)
+		}
+		normalized.PodCliqueScalingGroupConfigs = append(normalized.PodCliqueScalingGroupConfigs, normalizedConfig)
+	}
+	slices.SortFunc(normalized.PodCliqueScalingGroupConfigs, func(a, b grovecorev1beta1.PodCliqueScalingGroupConfig) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	return normalized
 }
 
-// EncodeTemplate encodes a versioned PodCliqueSet template snapshot.
+// EncodeTemplate encodes the normalized PodCliqueSet template, see NormalizeTemplate.
 func EncodeTemplate(template *grovecorev1beta1.PodCliqueSetTemplateSpec) ([]byte, error) {
 	payload := revisionPayload{
 		revisionHeader: revisionHeader{APIVersion: grovecorev1beta1.SchemeGroupVersion.String()},
@@ -67,13 +111,4 @@ func DecodeTemplate(data []byte) (*grovecorev1beta1.PodCliqueSetTemplateSpec, er
 		return nil, fmt.Errorf("unsupported PodCliqueSet revision API version %q", payload.APIVersion)
 	}
 	return NormalizeTemplate(&payload.Template), nil
-}
-
-// DataMatchesTemplate compares stored revision data with a normalized template.
-func DataMatchesTemplate(data []byte, normalizedTemplate *grovecorev1beta1.PodCliqueSetTemplateSpec) (bool, error) {
-	storedTemplate, err := DecodeTemplate(data)
-	if err != nil {
-		return false, err
-	}
-	return apiequality.Semantic.DeepEqual(storedTemplate, normalizedTemplate), nil
 }

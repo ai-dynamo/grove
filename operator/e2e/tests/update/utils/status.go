@@ -168,9 +168,18 @@ func AssertNoActiveChildUpdates(tc *testctx.TestContext) {
 	}
 }
 
-// AssertGenerationHashConverged fails the test unless every PodClique and PodCliqueScalingGroup of the
-// workload reports CurrentPodCliqueSetGenerationHash equal to the PodCliqueSet's CurrentGenerationHash.
+// AssertGenerationHashConverged fails the test unless the generation hashes and the revisions of the workload
+// have converged. See AssertLegacyGenerationHashConverged and AssertRevisionsConverged.
 func AssertGenerationHashConverged(tc *testctx.TestContext) {
+	tc.T.Helper()
+	AssertLegacyGenerationHashConverged(tc)
+	AssertRevisionsConverged(tc)
+}
+
+// AssertLegacyGenerationHashConverged fails the test unless every PodClique and PodCliqueScalingGroup of the
+// workload reports CurrentPodCliqueSetGenerationHash equal to the PodCliqueSet's CurrentGenerationHash.
+// It does not check revisions, so it also holds for an operator released before ControllerRevisions.
+func AssertLegacyGenerationHashConverged(tc *testctx.TestContext) {
 	tc.T.Helper()
 	pcs, err := GetPCS(tc, tc.Workload.Name)
 	if err != nil {
@@ -204,7 +213,6 @@ func AssertGenerationHashConverged(tc *testctx.TestContext) {
 			tc.T.Fatalf("PodCliqueScalingGroup %s did not converge to generation hash %s, got %v", pcsg.Name, want, pcsg.Status.CurrentPodCliqueSetGenerationHash)
 		}
 	}
-	AssertRevisionsConverged(tc)
 }
 
 // AssertRevisionsConverged waits until the PodCliqueSet's CurrentRevision equals its UpdateRevision, and every

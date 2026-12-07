@@ -16,12 +16,17 @@ package controllerrevision
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
+	"time"
 
+	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	testutils "github.com/ai-dynamo/grove/operator/test/utils"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/uuid"
 )
 
@@ -77,20 +82,60 @@ func TestDecodeTemplateToleratesUnknownFields(t *testing.T) {
 	assert.Equal(t, *NormalizeTemplate(&pcs.Spec.Template), *decoded)
 }
 
-func TestDataMatchesTemplate(t *testing.T) {
-	pcs := testutils.NewPodCliqueSetBuilder("test", "default", uuid.NewUUID()).
-		WithPodCliqueParameters("worker", 1, nil).
-		Build()
-	data, err := EncodeTemplate(&pcs.Spec.Template)
-	require.NoError(t, err)
+// TestNormalizeTemplate verifies that a revision keeps only the fields that roll Pods.
+func TestNormalizeTemplate(t *testing.T) {
+	newTemplate := func() *grovecorev1beta1.PodCliqueSetTemplateSpec {
+		pcs := testutils.NewPodCliqueSetBuilder("test", "default", uuid.NewUUID()).
+			WithPodCliqueParameters("leader", 1, nil).
+			WithScalingGroupConfig("sg", []string{"worker"}, 2, 1).
+			Build()
+		for _, clique := range pcs.Spec.Template.Cliques {
+			clique.Spec.MinAvailable = new(int32(1))
+		}
+		return &pcs.Spec.Template
+	}
+	base := NormalizeTemplate(newTemplate())
+	tests := []struct {
+		name        string
+		edit        func(template *grovecorev1beta1.PodCliqueSetTemplateSpec)
+		wantChanged bool
+	}{
+		{name: "clique replicas", edit: func(tpl *grovecorev1beta1.PodCliqueSetTemplateSpec) { tpl.Cliques[1].Spec.Replicas = 5 }},
+		{name: "autoscaling", edit: func(tpl *grovecorev1beta1.PodCliqueSetTemplateSpec) {
+			tpl.Cliques[1].Spec.ScaleConfig = &grovecorev1beta1.AutoScalingConfig{MaxReplicas: 4}
+		}},
+		{name: "termination delay", edit: func(tpl *grovecorev1beta1.PodCliqueSetTemplateSpec) {
+			tpl.TerminationDelay = &metav1.Duration{Duration: time.Minute}
+		}},
+		{name: "scaling group replicas", edit: func(tpl *grovecorev1beta1.PodCliqueSetTemplateSpec) {
+			tpl.PodCliqueScalingGroupConfigs[0].Replicas = new(int32(4))
+		}},
+		{name: "clique order", edit: func(tpl *grovecorev1beta1.PodCliqueSetTemplateSpec) { slices.Reverse(tpl.Cliques) }},
+		{name: "pod spec", wantChanged: true, edit: func(tpl *grovecorev1beta1.PodCliqueSetTemplateSpec) {
+			tpl.Cliques[0].Spec.PodSpec.NodeSelector = map[string]string{"pool": "gpu"}
+		}},
+		{name: "clique labels", wantChanged: true, edit: func(tpl *grovecorev1beta1.PodCliqueSetTemplateSpec) {
+			tpl.Cliques[0].Labels = map[string]string{"app": "other"}
+		}},
+		{name: "priority class", wantChanged: true, edit: func(tpl *grovecorev1beta1.PodCliqueSetTemplateSpec) { tpl.PriorityClassName = "high" }},
+		{name: "clique minAvailable", wantChanged: true, edit: func(tpl *grovecorev1beta1.PodCliqueSetTemplateSpec) {
+			tpl.Cliques[1].Spec.MinAvailable = new(int32(2))
+		}},
+		{name: "scaling group minAvailable", wantChanged: true, edit: func(tpl *grovecorev1beta1.PodCliqueSetTemplateSpec) {
+			tpl.PodCliqueScalingGroupConfigs[0].MinAvailable = new(int32(2))
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			template := newTemplate()
+			tc.edit(template)
+			assert.Equal(t, tc.wantChanged, !apiequality.Semantic.DeepEqual(base, NormalizeTemplate(template)))
+		})
+	}
 
-	match, err := DataMatchesTemplate(data, NormalizeTemplate(&pcs.Spec.Template))
-	require.NoError(t, err)
-	assert.True(t, match)
-
-	changed := pcs.Spec.Template.DeepCopy()
-	changed.Cliques[0].Spec.Replicas = pcs.Spec.Template.Cliques[0].Spec.Replicas + 1
-	match, err = DataMatchesTemplate(data, NormalizeTemplate(changed))
-	require.NoError(t, err)
-	assert.False(t, match)
+	// A missing minAvailable falls back to replicas, as in the scheduling configuration.
+	template := newTemplate()
+	template.Cliques[1].Spec.MinAvailable = nil
+	template.Cliques[1].Spec.Replicas = 3
+	assert.Equal(t, int32(3), *NormalizeTemplate(template).Cliques[1].Spec.MinAvailable)
 }

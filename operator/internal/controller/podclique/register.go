@@ -64,7 +64,7 @@ func (r *Reconciler) RegisterWithManager(mgr ctrl.Manager) error {
 					predicate.Or(
 						predicate.GenerationChangedPredicate{},
 						predicate.AnnotationChangedPredicate{},
-						podCliqueTemplateHashChangedPredicate(),
+						podCliqueSetGenerationLabelChangedPredicate(),
 					),
 				),
 			),
@@ -93,14 +93,14 @@ func (r *Reconciler) RegisterWithManager(mgr ctrl.Manager) error {
 		Complete(r)
 }
 
-// podCliqueTemplateHashChangedPredicate admits owner updates that change only the pod template hash or the
-// generation labels. A new generation with the same pod template replaces no Pod, but must still be recorded.
-func podCliqueTemplateHashChangedPredicate() predicate.Predicate {
+// podCliqueSetGenerationLabelChangedPredicate admits owner updates that change the PodCliqueSet generation label.
+// An update that leaves the clique's pod template unchanged changes only this label, not the spec, so the generation
+// of the PodClique does not change. The new generation must still be recorded.
+func podCliqueSetGenerationLabelChangedPredicate() predicate.Predicate {
 	return predicate.Funcs{
 		UpdateFunc: func(updateEvent event.UpdateEvent) bool {
-			oldLabels, newLabels := updateEvent.ObjectOld.GetLabels(), updateEvent.ObjectNew.GetLabels()
-			return oldLabels[apicommon.LabelPodTemplateHash] != newLabels[apicommon.LabelPodTemplateHash] ||
-				oldLabels[apicommon.LabelPodCliqueSetGenerationHash] != newLabels[apicommon.LabelPodCliqueSetGenerationHash]
+			return updateEvent.ObjectOld.GetLabels()[apicommon.LabelPodCliqueSetGenerationHash] !=
+				updateEvent.ObjectNew.GetLabels()[apicommon.LabelPodCliqueSetGenerationHash]
 		},
 	}
 }

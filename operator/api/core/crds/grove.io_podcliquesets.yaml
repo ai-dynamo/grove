@@ -11528,8 +11528,9 @@ spec:
                     type: integer
                 type: object
               updateRevision:
-                description: UpdateRevision is the name of the ControllerRevision
-                  that stores spec.template.
+                description: |-
+                  UpdateRevision is the name of the ControllerRevision that stores the fields of spec.template that roll Pods.
+                  An update moves every replica to it.
                 type: string
               updatedReplicas:
                 default: 0
@@ -22941,8 +22942,9 @@ spec:
                     type: integer
                 type: object
               updateRevision:
-                description: UpdateRevision is the name of the ControllerRevision
-                  that stores spec.template.
+                description: |-
+                  UpdateRevision is the name of the ControllerRevision that stores the fields of spec.template that roll Pods.
+                  An update moves every replica to it.
                 type: string
               updatedReplicas:
                 default: 0

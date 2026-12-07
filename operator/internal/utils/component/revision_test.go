@@ -18,7 +18,6 @@ import (
 	"testing"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
-	apiconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/internal/utils/controllerrevision"
 	testutils "github.com/ai-dynamo/grove/operator/test/utils"
@@ -26,9 +25,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/uuid"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 func newRevisionTestPCS() *grovecorev1beta1.PodCliqueSet {
@@ -176,49 +173,4 @@ func TestResolvePCSGPodTemplateHashes(t *testing.T) {
 		"leader": ComputePCLQPodTemplateHash(pcs.Spec.Template.Cliques[1], pcs.Spec.Template.PriorityClassName),
 	}, hashes)
 	assert.Equal(t, "hash-of-another-build", GetPCLQTemplateHashes(pcsg, hashes)["pcs-0-sg-1-worker"])
-}
-
-func TestResolvePCSReplicaRevisions(t *testing.T) {
-	pcs := newRevisionTestPCS()
-	running := storeRevision(t, pcs, 1)
-	pcs.Spec.Template.Cliques[0].Spec.PodSpec.Containers[0].Image = "other"
-	update := storeRevision(t, pcs, 2)
-	pcs.Status.CurrentGenerationHash = new("new-generation")
-	pcs.Status.UpdateRevision = update.Name
-	// Replica 1 is under the coherent update, replica 0 keeps its running revision.
-	pcs.Status.UpdateProgress = &grovecorev1beta1.PodCliqueSetUpdateProgress{
-		UpdateStartedAt:   metav1.Now(),
-		CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{ReplicaIndex: 1}},
-	}
-	labelled := func(replica int32, revision, generation string) client.Object {
-		return testutils.NewPodCliqueBuilder("pcs", pcs.UID, "leader", "default", replica).
-			WithLabels(map[string]string{
-				apicommon.LabelPodCliqueSetRevision:       revision,
-				apicommon.LabelPodCliqueSetGenerationHash: generation,
-			}).Build()
-	}
-	pcsg := testutils.NewPodCliqueScalingGroupBuilder("pcs-0-sg", "default", "pcs", 0).
-		WithOwnerReference(apiconstants.KindPodCliqueSet, "pcs", pcs.UID).
-		WithLabels(map[string]string{apicommon.LabelPodCliqueSetRevision: running.Name, apicommon.LabelPodCliqueSetGenerationHash: "old-generation"}).
-		Build()
-	cl := testutils.SetupFakeClient(pcs, running, update, labelled(0, running.Name, "old-generation"), labelled(1, running.Name, "old-generation"), pcsg)
-
-	revisions, err := ResolvePCSReplicaRevisions(t.Context(), cl, pcs, []int{0, 1, 2})
-
-	require.NoError(t, err)
-	require.Len(t, revisions, 1, "replica 1 is under update and replica 2 has no resources")
-	assert.Equal(t, running.Name, revisions[0].Name)
-	assert.Equal(t, "old-generation", revisions[0].GenerationHash)
-	assert.NotEqual(t, "other", revisions[0].Template.Cliques[0].Spec.PodSpec.Containers[0].Image, "the running template is returned")
-}
-
-// Without an active update no replica is preserved, so nothing is listed.
-func TestResolvePCSReplicaRevisionsWithoutUpdate(t *testing.T) {
-	pcs := newRevisionTestPCS()
-	cl := testutils.SetupFakeClient(pcs)
-
-	revisions, err := ResolvePCSReplicaRevisions(t.Context(), cl, pcs, []int{0, 1})
-
-	require.NoError(t, err)
-	assert.Empty(t, revisions)
 }

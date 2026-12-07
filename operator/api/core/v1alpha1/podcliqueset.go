@@ -116,7 +116,8 @@ type PodCliqueSetStatus struct {
 	// It moves to UpdateRevision once no update is in progress and every replica is updated.
 	// +optional
 	CurrentRevision string `json:"currentRevision,omitempty"`
-	// UpdateRevision is the name of the ControllerRevision that stores spec.template.
+	// UpdateRevision is the name of the ControllerRevision that stores the fields of spec.template that roll Pods.
+	// An update moves every replica to it.
 	// +optional
 	UpdateRevision string `json:"updateRevision,omitempty"`
 	// UpdateProgress represents the progress of an update.

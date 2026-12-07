@@ -63,7 +63,7 @@ func TestEnsureForTemplateCreatesMissingRevision(t *testing.T) {
 	assert.True(t, metav1.IsControlledBy(&owned[0], pcs))
 	template, err := DecodeTemplate(owned[0].Data.Raw)
 	require.NoError(t, err)
-	assert.Equal(t, pcs.Spec.Template, *template)
+	assert.Equal(t, *NormalizeTemplate(&pcs.Spec.Template), *template)
 }
 
 func TestEnsureForTemplateIsIdempotent(t *testing.T) {
@@ -150,7 +150,7 @@ func TestEnsureForTemplateRecoversFromNameCollision(t *testing.T) {
 	require.Len(t, owned, 1)
 	template, err := DecodeTemplate(owned[0].Data.Raw)
 	require.NoError(t, err)
-	assert.Equal(t, pcs.Spec.Template, *template)
+	assert.Equal(t, *NormalizeTemplate(&pcs.Spec.Template), *template)
 }
 
 // A revision of another PodCliqueSet with the same name is not listed.

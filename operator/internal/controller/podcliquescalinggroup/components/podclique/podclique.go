@@ -486,7 +486,7 @@ func (r _resource) buildResource(logger logr.Logger, ss *syncSnapshot, pcsgRepli
 		)
 	}
 	preserveRevision := pclqExists && componentutils.ShouldPreservePCSReplicaRevision(pcs, pcsReplicaIndex)
-	target := ss.targetRevisionForMember(pclq, pclqExists, preserveRevision)
+	target := ss.targetRevisionForMember(pclq, preserveRevision)
 	pclqTemplateSpec, ok := lo.Find(target.template.Cliques, func(pclqTemplateSpec *grovecorev1beta1.PodCliqueTemplateSpec) bool {
 		return strings.HasSuffix(pclq.Name, pclqTemplateSpec.Name)
 	})

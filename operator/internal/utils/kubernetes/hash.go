@@ -22,17 +22,10 @@ import (
 	"k8s.io/apimachinery/pkg/util/rand"
 )
 
-// hashSalt is mixed into every hash ComputeHash returns. It is empty in release builds.
-// E2E tests set it through LD_FLAGS to build an operator whose hashing differs, as a k8s.io/api bump can cause.
-var hashSalt string
-
 // ComputeHash computes a deterministic hash from the supplied values.
 func ComputeHash[T any](values ...T) string {
 	hasher := fnv.New64a()
 	hasher.Reset()
-	if hashSalt != "" {
-		_, _ = fmt.Fprint(hasher, hashSalt)
-	}
 	for _, value := range values {
 		_, _ = fmt.Fprintf(hasher, "%v", dump.ForHash(value))
 	}

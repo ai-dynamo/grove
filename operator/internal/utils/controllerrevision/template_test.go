@@ -116,25 +116,6 @@ func TestCliqueTemplatesEqual(t *testing.T) {
 	assert.False(t, CliqueTemplatesEqual(nil, &base, base.Cliques[0].Name))
 }
 
-func TestPodTemplatesEqual(t *testing.T) {
-	base := testutils.NewPodCliqueSetBuilder("test", "default", uuid.NewUUID()).
-		WithPodCliqueParameters("worker", 1, nil).
-		WithPodCliqueParameters("leader", 1, nil).
-		Build().Spec.Template
-
-	replicasOnly := base.DeepCopy()
-	replicasOnly.Cliques[1].Spec.Replicas = 3
-	assert.True(t, PodTemplatesEqual(&base, replicasOnly))
-
-	imageChanged := base.DeepCopy()
-	imageChanged.Cliques[1].Spec.PodSpec.Containers[0].Image = "other"
-	assert.False(t, PodTemplatesEqual(&base, imageChanged))
-
-	fewerCliques := base.DeepCopy()
-	fewerCliques.Cliques = fewerCliques.Cliques[:1]
-	assert.False(t, PodTemplatesEqual(&base, fewerCliques))
-}
-
 func TestGetTemplate(t *testing.T) {
 	pcs := testutils.NewPodCliqueSetBuilder("test", "default", uuid.NewUUID()).
 		WithPodCliqueParameters("worker", 1, nil).

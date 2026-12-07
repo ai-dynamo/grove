@@ -125,7 +125,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	return reconcileSpecFlowResult.Result()
 }
 
-// ensureGenerationStatusExpectationSatisfied waits for the last persisted generation hashes before any spec work.
+// ensureGenerationStatusExpectationSatisfied waits for the last persisted generation hashes and update revision
+// before any spec work.
 func (r *Reconciler) ensureGenerationStatusExpectationSatisfied(pcs *grovecorev1beta1.PodCliqueSet) ctrlcommon.ReconcileStepResult {
 	if r.pcsGenerationStatusExpectations.ClearIfSatisfied(pcs.ObjectMeta, pcs.Status.CurrentGenerationHash, pcs.Status.AppliedSchedulingConfigurationHash, pcs.Status.UpdateRevision) {
 		return ctrlcommon.ContinueReconcile()

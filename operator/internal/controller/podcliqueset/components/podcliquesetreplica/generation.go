@@ -36,9 +36,9 @@ const errCodeSyncControllerRevision grovecorev1beta1.ErrorCode = "ERR_SYNC_CONTR
 
 // generationChange describes how spec.template relates to the current update target.
 type generationChange struct {
-	// revisionChanged reports that spec.template is no longer stored in UpdateRevision.
+	// revisionChanged reports that UpdateRevision must be recorded again.
 	revisionChanged bool
-	// startUpdate reports that the change replaces Pods or replicas.
+	// startUpdate reports that the change replaces Pods or replicas. It implies revisionChanged.
 	startUpdate bool
 	// previousTemplate is the template of the previous UpdateRevision. It is nil when that revision is unknown.
 	previousTemplate *grovecorev1beta1.PodCliqueSetTemplateSpec
@@ -93,10 +93,11 @@ func (r *_resource) preparePCSGenerationChange(ctx context.Context, pcs *groveco
 }
 
 // detectGenerationChange decides whether spec.template starts an update.
-//   - With a known UpdateRevision, an update starts only when a pod template or the scheduling configuration differs
-//     semantically from it. Other edits, such as replicas, only move UpdateRevision.
+//   - With a known UpdateRevision, the normalized spec.template is compared semantically with it. A revision keeps
+//     only pod templates and the scheduling configuration, so a difference starts an update. Other edits, such as
+//     replicas, change nothing.
 //   - Without one, the PodCliqueSet was last reconciled by an operator without revisions, or the revision is gone.
-//     The generation hashes decide.
+//     The generation hashes decide. Without an update, only UpdateRevision is recorded.
 func (r *_resource) detectGenerationChange(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, legacyGenerationHash, schedulingConfigurationHash, combinedGenerationHash string) (generationChange, error) {
 	if pcs.Status.UpdateRevision != "" {
 		previous, err := controllerrevision.GetTemplate(ctx, r.client, pcs, pcs.Status.UpdateRevision)
@@ -105,9 +106,7 @@ func (r *_resource) detectGenerationChange(ctx context.Context, pcs *grovecorev1
 			if apiequality.Semantic.DeepEqual(previous, controllerrevision.NormalizeTemplate(&pcs.Spec.Template)) {
 				return generationChange{}, nil
 			}
-			startUpdate := !controllerrevision.PodTemplatesEqual(previous, &pcs.Spec.Template) ||
-				computeSchedulingConfigurationHash(buildSchedulingConfig(previous)) != schedulingConfigurationHash
-			return generationChange{revisionChanged: true, startUpdate: startUpdate, previousTemplate: previous}, nil
+			return generationChange{revisionChanged: true, startUpdate: true, previousTemplate: previous}, nil
 		case !apierrors.IsNotFound(err):
 			return generationChange{}, err
 		}

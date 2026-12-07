@@ -192,14 +192,20 @@ func TestMapPodCliqueSetToPCLQs(t *testing.T) {
 	}, requests)
 }
 
-func TestPodCliqueTemplateHashChangedPredicate(t *testing.T) {
-	pred := podCliqueTemplateHashChangedPredicate()
-	oldPCLQ := &grovecorev1beta1.PodClique{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{apicommon.LabelPodTemplateHash: "old"}}}
-	newPCLQ := oldPCLQ.DeepCopy()
-	newPCLQ.Labels[apicommon.LabelPodTemplateHash] = "new"
+func TestPodCliqueSetGenerationLabelChangedPredicate(t *testing.T) {
+	pred := podCliqueSetGenerationLabelChangedPredicate()
+	oldPCLQ := &grovecorev1beta1.PodClique{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+		apicommon.LabelPodCliqueSetGenerationHash: "old-generation",
+		apicommon.LabelPodTemplateHash:            "old-hash",
+	}}}
+	newGeneration := oldPCLQ.DeepCopy()
+	newGeneration.Labels[apicommon.LabelPodCliqueSetGenerationHash] = "new-generation"
+	newHashOnly := oldPCLQ.DeepCopy()
+	newHashOnly.Labels[apicommon.LabelPodTemplateHash] = "new-hash"
 
-	assert.True(t, pred.Update(event.UpdateEvent{ObjectOld: oldPCLQ, ObjectNew: newPCLQ}))
-	assert.False(t, pred.Update(event.UpdateEvent{ObjectOld: newPCLQ, ObjectNew: newPCLQ.DeepCopy()}))
+	assert.True(t, pred.Update(event.UpdateEvent{ObjectOld: oldPCLQ, ObjectNew: newGeneration}))
+	assert.False(t, pred.Update(event.UpdateEvent{ObjectOld: oldPCLQ, ObjectNew: newHashOnly}), "a hash label change alone is not admitted")
+	assert.False(t, pred.Update(event.UpdateEvent{ObjectOld: oldPCLQ, ObjectNew: oldPCLQ.DeepCopy()}))
 }
 
 // TestPodCliqueSetPredicateCurrentlyUpdatingReplicaChanges verifies that the PodCliqueSet

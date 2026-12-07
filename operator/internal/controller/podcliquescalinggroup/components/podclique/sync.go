@@ -54,11 +54,9 @@ type syncSnapshot struct {
 	expectationsStoreKey           string
 	expectedPCLQFQNsPerPCSGReplica map[int][]string
 	expectedPCLQPodTemplateHashMap map[string]string
-	// latestRevision is spec.template. Members of a PodCliqueSet replica that is not preserved run it.
+	// latestRevision is spec.template. New members, and members of a PodCliqueSet replica that is not preserved,
+	// are built from it.
 	latestRevision memberRevision
-	// preservedRevision is the revision on the PodCliqueScalingGroup while the PodCliqueSet replica keeps running it.
-	// A new member is built from it, so it matches the other members. It is nil otherwise.
-	preservedRevision *memberRevision
 	// templatesByRevision holds the templates of the revisions on the existing members.
 	templatesByRevision map[string]*grovecorev1beta1.PodCliqueSetTemplateSpec
 }
@@ -78,9 +76,8 @@ type memberRevision struct {
 // targetRevisionForMember returns the revision a member PodClique is built from.
 //   - A preserved member keeps its spec and hash. Its labels and annotations come from the revision it was built
 //     from, when known.
-//   - A new member of a preserved replica is built from preservedRevision, when known.
 //   - Every other member is built from spec.template.
-func (ss *syncSnapshot) targetRevisionForMember(pclq *grovecorev1beta1.PodClique, pclqExists, preserveRevision bool) memberRevision {
+func (ss *syncSnapshot) targetRevisionForMember(pclq *grovecorev1beta1.PodClique, preserveRevision bool) memberRevision {
 	latest := ss.latestRevision
 	if latest.template == nil {
 		latest = memberRevision{
@@ -94,10 +91,6 @@ func (ss *syncSnapshot) targetRevisionForMember(pclq *grovecorev1beta1.PodClique
 		if template, ok := ss.templatesByRevision[name]; ok {
 			return memberRevision{name: name, template: template, generationHash: latest.generationHash, hashByClique: latest.hashByClique}
 		}
-		return latest
-	}
-	if !pclqExists && ss.preservedRevision != nil {
-		return *ss.preservedRevision
 	}
 	return latest
 }
@@ -147,28 +140,6 @@ func (r _resource) resolveMemberRevisions(ctx context.Context, ss *syncSnapshot)
 		}
 		ss.templatesByRevision[name] = template
 	}
-
-	ss.preservedRevision = nil
-	name := pcsg.Labels[apicommon.LabelPodCliqueSetRevision]
-	if name == "" || name == pcs.Status.UpdateRevision || !componentutils.ShouldPreservePCSReplicaRevision(pcs, ss.pcsReplicaIndex) {
-		return nil
-	}
-	template, err := controllerrevision.GetTemplate(ctx, r.client, pcs, name)
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return wrap(err, fmt.Sprintf("failed to get ControllerRevision %s", name))
-	}
-	preservedHashByClique, err := componentutils.ResolvePCSGPodTemplateHashes(ctx, r.client, pcs, template, pcsg, ss.existingPCLQs)
-	if err != nil {
-		return wrap(err, fmt.Sprintf("failed to resolve the pod template hashes of ControllerRevision %s", name))
-	}
-	generationHash := pcsg.Labels[apicommon.LabelPodCliqueSetGenerationHash]
-	if generationHash == "" {
-		generationHash = ptr.Deref(pcsg.Status.CurrentPodCliqueSetGenerationHash, *pcs.Status.CurrentGenerationHash)
-	}
-	ss.preservedRevision = &memberRevision{name: name, template: template, generationHash: generationHash, hashByClique: preservedHashByClique}
 	return nil
 }
 

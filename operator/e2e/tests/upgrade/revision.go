@@ -73,8 +73,7 @@ func (h workloadHashes) requireUnchanged(t *testing.T, tc *testctx.TestContext) 
 
 // waitForRevisionsConverged waits until the workload's PodCliqueSet has an update revision that is also its
 // current revision, and every PodClique and PodCliqueScalingGroup is labelled with it.
-// It returns the PodCliqueSet.
-func waitForRevisionsConverged(t *testing.T, tc *testctx.TestContext) *grovev1beta1.PodCliqueSet {
+func waitForRevisionsConverged(t *testing.T, tc *testctx.TestContext) {
 	t.Helper()
 	pcsKey := types.NamespacedName{Namespace: tc.Workload.Namespace, Name: tc.Workload.Name}
 	pcs := &grovev1beta1.PodCliqueSet{}
@@ -88,7 +87,6 @@ func waitForRevisionsConverged(t *testing.T, tc *testctx.TestContext) *grovev1be
 			return lastErr == nil, nil
 		})
 	require.NoErrorf(t, err, "revisions did not converge: %v", lastErr)
-	return pcs
 }
 
 // revisionsConverged returns why the revisions of pcs and its children have not converged, or nil.

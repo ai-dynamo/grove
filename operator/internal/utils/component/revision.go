@@ -18,7 +18,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
@@ -137,87 +136,6 @@ func ResolvePCSGPodTemplateHashes(ctx context.Context, reader client.Reader, pcs
 		hashes[cliqueName] = resolved
 	}
 	return hashes, nil
-}
-
-// PCSReplicaRevision is a revision that the resources of a PodCliqueSet replica run.
-type PCSReplicaRevision struct {
-	// Name is the ControllerRevision name.
-	Name string
-	// Template is the PodCliqueSet template stored in the revision.
-	Template *grovecorev1beta1.PodCliqueSetTemplateSpec
-	// GenerationHash is the PodCliqueSet generation of the replica's resources. It is empty when unknown.
-	GenerationHash string
-}
-
-// ResolvePCSReplicaRevisions returns, for each preserved replica in pcsReplicaIndices, the revision that its
-// existing PodCliques and PodCliqueScalingGroups were built from. A missing resource of the replica is rebuilt from
-// it, so the replica does not mix revisions. A replica is omitted, and built from spec.template, when it is not
-// preserved, none of its resources carries a revision, or that revision is UpdateRevision or no longer exists.
-func ResolvePCSReplicaRevisions(ctx context.Context, cl client.Client, pcs *grovecorev1beta1.PodCliqueSet, pcsReplicaIndices []int) (map[int]PCSReplicaRevision, error) {
-	preserved := make(map[int]struct{}, len(pcsReplicaIndices))
-	for _, pcsReplicaIndex := range pcsReplicaIndices {
-		if ShouldPreservePCSReplicaRevision(pcs, pcsReplicaIndex) {
-			preserved[pcsReplicaIndex] = struct{}{}
-		}
-	}
-	if len(preserved) == 0 {
-		return nil, nil
-	}
-	pclqs, err := ListPCLQsMatchingLabels(ctx, cl, pcs.Namespace, apicommon.GetDefaultLabelsForPodCliqueSetManagedResources(pcs.Name))
-	if err != nil {
-		return nil, err
-	}
-	pcsgs, err := GetPCSGsForPCS(ctx, cl, pcs.ObjectMeta)
-	if err != nil {
-		return nil, err
-	}
-	// Count the revision and generation of the replica's resources. They agree unless a write was interrupted.
-	type revisionKey struct{ name, generationHash string }
-	counts := make(map[int]map[revisionKey]int, len(preserved))
-	observe := func(labels map[string]string, terminating bool) {
-		if terminating || labels[apicommon.LabelPodCliqueSetRevision] == "" {
-			return
-		}
-		pcsReplicaIndex, err := strconv.Atoi(labels[apicommon.LabelPodCliqueSetReplicaIndex])
-		if err != nil {
-			return
-		}
-		if _, ok := preserved[pcsReplicaIndex]; !ok {
-			return
-		}
-		if counts[pcsReplicaIndex] == nil {
-			counts[pcsReplicaIndex] = map[revisionKey]int{}
-		}
-		counts[pcsReplicaIndex][revisionKey{labels[apicommon.LabelPodCliqueSetRevision], labels[apicommon.LabelPodCliqueSetGenerationHash]}]++
-	}
-	for i := range pclqs {
-		observe(pclqs[i].Labels, k8sutils.IsResourceTerminating(pclqs[i].ObjectMeta))
-	}
-	for i := range pcsgs {
-		observe(pcsgs[i].Labels, k8sutils.IsResourceTerminating(pcsgs[i].ObjectMeta))
-	}
-	revisions := make(map[int]PCSReplicaRevision, len(counts))
-	for pcsReplicaIndex, countByRevision := range counts {
-		var chosen revisionKey
-		chosenCount := 0
-		for key, count := range countByRevision {
-			if count > chosenCount || (count == chosenCount && key.name < chosen.name) {
-				chosen, chosenCount = key, count
-			}
-		}
-		if chosen.name == pcs.Status.UpdateRevision {
-			continue
-		}
-		template, err := controllerrevision.GetTemplate(ctx, cl, pcs, chosen.name)
-		if apierrors.IsNotFound(err) {
-			continue
-		}
-		if err != nil {
-			return nil, fmt.Errorf("could not get ControllerRevision %s of PodCliqueSet %v: %w", chosen.name, client.ObjectKeyFromObject(pcs), err)
-		}
-		revisions[pcsReplicaIndex] = PCSReplicaRevision{Name: chosen.name, Template: template, GenerationHash: chosen.generationHash}
-	}
-	return revisions, nil
 }
 
 // findCliqueTemplate returns the named clique of template, or nil.

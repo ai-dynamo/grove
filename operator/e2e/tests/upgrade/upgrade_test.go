@@ -92,10 +92,9 @@ func (s *podSurvivalUpgrade) deployWorkload(t *testing.T, tc *testctx.TestContex
 
 // verifyAdopted waits for the upgraded operator to record the revisions of the workload, then asserts that
 // no pod was replaced and no hash label changed.
-func (s *podSurvivalUpgrade) verifyAdopted(t *testing.T, tc *testctx.TestContext) *grovev1beta1.PodCliqueSet {
-	pcs := waitForRevisionsConverged(t, tc)
+func (s *podSurvivalUpgrade) verifyAdopted(t *testing.T, tc *testctx.TestContext) {
+	waitForRevisionsConverged(t, tc)
 	s.hashesBeforeUpgrade.requireUnchanged(t, tc)
-	return pcs
 }
 
 // verifyPodsSurvive checks that the grove.io CRDs store this checkout's version alongside whatever the
@@ -112,31 +111,6 @@ func (s *podSurvivalUpgrade) verifyPodsSurvive(t *testing.T, tc *testctx.TestCon
 	verifyPodUIDsUnchanged(t, tc, s.podsBeforeUpgrade)
 	s.hashesBeforeUpgrade.requireUnchanged(t, tc)
 	waitForRevisionsConverged(t, tc)
-}
-
-// verifyPodsSurviveChangedHashing checks the workload is adopted by the operator built from the current
-// checkout. It then upgrades again, to a build whose hashing differs, and scales the workload.
-// No pre-upgrade pod may be replaced and no hash label may change. The new replica's PodCliques must get
-// hashes that differ from the existing replica's, which shows the second build hashes differently.
-func (s *podSurvivalUpgrade) verifyPodsSurviveChangedHashing(t *testing.T, tc *testctx.TestContext) {
-	revision := s.verifyAdopted(t, tc).Status.UpdateRevision
-
-	testctx.Logger.Info("upgrading to a Grove operator whose hashing differs")
-	upgradeGrove(t, tc, groveBuild{version: "hash-salted", hashSalt: "e2e-vupg6"}, nil)
-
-	tc.ScalePCSAndWait(s.workload.Name, 2, 4, 0)
-	require.NoError(t, tc.WaitForReadyPods(4), "scaled workload pods not ready")
-	pcs := waitForRevisionsConverged(t, tc)
-	require.Equal(t, revision, pcs.Status.UpdateRevision, "update revision changed although the template did not")
-	s.hashesBeforeUpgrade.requireUnchanged(t, tc)
-
-	hashes := captureWorkloadHashes(t, tc)
-	for _, clique := range []string{"bootstrap", "worker"} {
-		existing := hashes.podCliques[fmt.Sprintf("%s-0-%s", s.workload.Name, clique)]
-		added := hashes.podCliques[fmt.Sprintf("%s-1-%s", s.workload.Name, clique)]
-		require.NotEmpty(t, added, "PodClique %s of the new replica has no hash label", clique)
-		require.NotEqual(t, existing, added, "PodClique %s of the new replica has the existing replica's hash: the build does not hash differently", clique)
-	}
 }
 
 // Test_VUPG1_UpgradeFromLatestGitHubRelease verifies that a workload's pods created with the latest released
@@ -166,38 +140,6 @@ func Test_VUPG1_UpgradeFromLatestGitHubRelease(t *testing.T) {
 		prepareOpts:     []testctx.TestOption{testctx.WithWorkload(s.workload)},
 		preUpgrade:      s.deployWorkload,
 		postUpgrade:     s.verifyPodsSurvive,
-	})
-}
-
-// Test_VUPG6_UpgradeWithChangedHashing verifies #709: an operator upgrade whose hashing differs, as a
-// k8s.io/api bump can cause, does not replace pods. The workload is created on the latest release and
-// adopted by the operator built from the current checkout. Adoption compares hashes, so it runs on a
-// build that hashes like the release. A second upgrade then moves to a build with a hash salt. That
-// build decides updates from ControllerRevisions only.
-//
-// The initial version of Grove to install can be controlled with GROVE_UPGRADE_FROM_VERSION.
-func Test_VUPG6_UpgradeWithChangedHashing(t *testing.T) {
-	fromVersion := os.Getenv("GROVE_UPGRADE_FROM_VERSION")
-	if fromVersion == "" {
-		fromVersion = latestGitHubRelease(t)
-	}
-
-	s := &podSurvivalUpgrade{
-		fromVersion: fromVersion,
-		workload: &testctx.WorkloadConfig{
-			Name:         "upgrade-survivor",
-			YAMLPath:     "../../yaml/upgrade.yaml",
-			Namespace:    "default",
-			ExpectedPods: 2,
-		},
-	}
-
-	runUpgradeTest(t, upgradeTest{
-		fromVersion:     s.fromVersion,
-		nodeWorkerCount: 1,
-		prepareOpts:     []testctx.TestOption{testctx.WithWorkload(s.workload)},
-		preUpgrade:      s.deployWorkload,
-		postUpgrade:     s.verifyPodsSurviveChangedHashing,
 	})
 }
 
@@ -350,7 +292,8 @@ func Test_VUPG3_LegacyGenerationRetentionPreservesStandaloneScaling(t *testing.T
 						beforePods, err = tc.ListPods()
 						require.NoError(t, err)
 						require.Len(t, beforePods.Items, 6)
-						updateutils.AssertGenerationHashConverged(tc)
+						// The released operator records no revisions.
+						updateutils.AssertLegacyGenerationHashConverged(tc)
 						updateutils.AssertNoActiveChildUpdates(tc)
 					},
 					postUpgrade: func(t *testing.T, tc *testctx.TestContext) {

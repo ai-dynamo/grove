@@ -61,7 +61,7 @@ func TestBuildResourcePreservesUnreconciledPriorGeneration(t *testing.T) {
 	child := &grovecorev1beta1.PodClique{ObjectMeta: metav1.ObjectMeta{Name: "pcs-1-worker", Namespace: "default"}}
 	r := _resource{scheme: groveclientscheme.Scheme}
 	build := func(c *grovecorev1beta1.PodClique, index int, exists bool) {
-		require.NoError(t, r.buildResource(t.Context(), logr.Discard(), pcs, index, exists, nil, c))
+		require.NoError(t, r.buildResource(t.Context(), logr.Discard(), pcs, index, exists, c))
 	}
 
 	build(child, 1, false)
@@ -155,7 +155,7 @@ func TestBuildResourceGenerationAndRevision(t *testing.T) {
 				Status: grovecorev1beta1.PodCliqueStatus{CurrentPodCliqueSetGenerationHash: tc.statusHash}}
 			before := child.DeepCopy()
 			r := _resource{scheme: groveclientscheme.Scheme}
-			require.NoError(t, r.buildResource(t.Context(), logr.Discard(), pcs, tc.index, tc.exists, nil, child))
+			require.NoError(t, r.buildResource(t.Context(), logr.Discard(), pcs, tc.index, tc.exists, child))
 			assert.Equal(t, tc.wantMarker, child.Labels[apicommon.LabelPodCliqueSetGenerationHash])
 			if tc.wantMarker == "" {
 				assert.NotContains(t, child.Labels, apicommon.LabelPodCliqueSetGenerationHash)
@@ -192,7 +192,7 @@ func TestBuildResourceReportsMissingTemplate(t *testing.T) {
 	originalPCLQ := pclq.DeepCopy()
 	r := _resource{scheme: groveclientscheme.Scheme}
 
-	err := r.buildResource(t.Context(), logr.Discard(), pcs, 0, false, nil, pclq)
+	err := r.buildResource(t.Context(), logr.Discard(), pcs, 0, false, pclq)
 
 	var templateError *groveerr.GroveError
 	require.ErrorAs(t, err, &templateError)
@@ -219,7 +219,7 @@ func TestBuildResourceReportsControllerReferenceError(t *testing.T) {
 	originalPCLQ := pclq.DeepCopy()
 	r := _resource{scheme: groveclientscheme.Scheme}
 
-	err := r.buildResource(t.Context(), logr.Discard(), pcs, 0, true, nil, pclq)
+	err := r.buildResource(t.Context(), logr.Discard(), pcs, 0, true, pclq)
 
 	var referenceError *groveerr.GroveError
 	require.ErrorAs(t, err, &referenceError)
@@ -1132,7 +1132,7 @@ func TestBuildResource_MNNVLInjection(t *testing.T) {
 				eventRecorder: record.NewFakeRecorder(10),
 			}
 
-			err := operator.buildResource(t.Context(), logr.Discard(), pcs, pcsReplica, false, nil, pclq)
+			err := operator.buildResource(t.Context(), logr.Discard(), pcs, pcsReplica, false, pclq)
 			require.NoError(t, err)
 
 			// Verify pod-level claims
@@ -1187,7 +1187,7 @@ func TestBuildResource_StripsTopologyAnnotation(t *testing.T) {
 	}
 
 	operator := &_resource{scheme: groveclientscheme.Scheme}
-	err := operator.buildResource(t.Context(), logr.Discard(), pcs, 0, false, nil, pclq)
+	err := operator.buildResource(t.Context(), logr.Discard(), pcs, 0, false, pclq)
 	require.NoError(t, err)
 	require.NotNil(t, pclq.Annotations)
 	assert.Equal(t, "yes", pclq.Annotations["example.com/keep"])
@@ -1242,7 +1242,7 @@ func TestBuildResource_PreservesRevisionForReplicaNotUnderCoherentUpdate(t *test
 
 			operator := &_resource{scheme: groveclientscheme.Scheme}
 
-			err := operator.buildResource(t.Context(), logr.Discard(), pcs, tc.pcsReplica, true, nil, pclq)
+			err := operator.buildResource(t.Context(), logr.Discard(), pcs, tc.pcsReplica, true, pclq)
 			require.NoError(t, err)
 
 			if tc.expectPreserved {
@@ -1295,7 +1295,7 @@ func TestBuildResource_DoesNotWriteStartsAfter(t *testing.T) {
 	// pcsReplica 1 is not the replica under update, so it is preserved. Reconcile twice; the controller must
 	// leave StartsAfter untouched both times.
 	for i := range 2 {
-		err := operator.buildResource(t.Context(), logr.Discard(), pcs, pcsReplica, true, nil, pclq)
+		err := operator.buildResource(t.Context(), logr.Discard(), pcs, pcsReplica, true, pclq)
 		require.NoError(t, err, "reconcile %d", i)
 		assert.Equal(t, staleStartsAfter, pclq.Spec.StartsAfter, "reconcile %d", i)
 	}
