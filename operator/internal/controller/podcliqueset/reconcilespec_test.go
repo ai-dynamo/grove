@@ -46,6 +46,7 @@ import (
 
 	groveschedulerv1alpha1 "github.com/ai-dynamo/grove/scheduler/api/core/v1alpha1"
 	"github.com/go-logr/logr"
+	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -66,6 +67,98 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
+
+// TestReconcileSpecLastErrors verifies error recovery, failed clearing, and steady-state writes.
+func TestReconcileSpecLastErrors(t *testing.T) {
+	t.Parallel()
+	pcs := testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, "uid").Build()
+	pcs.Finalizers = []string{apiconstants.FinalizerPodCliqueSet}
+	pcs.Generation = 3
+	pcs.Status.ObservedGeneration = new(int64(3))
+	pcs.Status.UpdatedReplicas = 2
+	wantStatus := pcs.Status.DeepCopy()
+
+	var (
+		clearErr      error
+		statusPatches int
+		syncErr       error
+	)
+
+	cl := interceptor.NewClient(testutils.SetupFakeClient(pcs), interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, cl client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			statusPatches++
+			if clearErr != nil && len(obj.(*grovecorev1beta1.PodCliqueSet).Status.LastErrors) == 0 {
+				return clearErr
+			}
+			return cl.SubResource(subResource).Patch(ctx, obj, patch, opts...)
+		},
+	})
+	operator := componentSyncTestOperator{sync: func(context.Context, logr.Logger, *grovecorev1beta1.PodCliqueSet, *pcssync.State) (pcssync.Result, error) {
+		return pcssync.Result{}, syncErr
+	}}
+	registry := component.NewOperatorRegistry[grovecorev1beta1.PodCliqueSet, pcssync.State, pcssync.Result]()
+	for _, kind := range []component.Kind{component.KindPodGang} {
+		registry.Register(kind, operator)
+	}
+	r := &Reconciler{
+		client:                  cl,
+		operatorRegistry:        registry,
+		reconcileStatusRecorder: ctrlcommon.NewReconcileErrorRecorder(cl),
+	}
+	firstFailure := &groveerr.GroveError{
+		Code: "ERR_TEST_SYNC", Operation: component.OperationSync,
+		Message: "first attempt failed", ObservedAt: time.Unix(100, 0).UTC(),
+	}
+	retryFailure := &groveerr.GroveError{
+		Code: "ERR_TEST_RETRY", Operation: component.OperationSync,
+		Message: "retry failed", ObservedAt: time.Unix(200, 0).UTC(),
+	}
+	clearFailure := errors.New("status patch failed")
+
+	// These are consecutive attempts on the same resource, not independent test cases.
+	for _, attempt := range []struct {
+		name        string
+		syncErr     error
+		clearErr    error
+		wantPatches int
+	}{
+		{name: "records failure", syncErr: firstFailure, wantPatches: 1},
+		{name: "records a failing retry", syncErr: retryFailure, wantPatches: 1},
+		{name: "clears errors after success", wantPatches: 1},
+		{name: "records another failure", syncErr: firstFailure, wantPatches: 1},
+		{name: "returns a failed clear without losing stored errors", clearErr: clearFailure, wantPatches: 1},
+		{name: "retries clearing errors", wantPatches: 1},
+		{name: "skips clearing an empty list"},
+	} {
+		syncErr = attempt.syncErr
+		clearErr = attempt.clearErr
+		statusPatches = 0
+		fresh := &grovecorev1beta1.PodCliqueSet{}
+		require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(pcs), fresh))
+
+		step := r.reconcileSpec(t.Context(), logr.Discard(), fresh, &pcssync.State{})
+
+		_, err := step.Result()
+		switch {
+		case attempt.syncErr != nil:
+			require.ErrorIs(t, err, attempt.syncErr, attempt.name)
+			wantStatus.LastErrors = groveerr.MapToLastErrors(step.GetErrors())
+		case attempt.clearErr != nil:
+			require.ErrorIs(t, err, attempt.clearErr, attempt.name)
+		default:
+			require.NoError(t, err, attempt.name)
+			wantStatus.LastErrors = nil
+		}
+		assert.Equal(t, err != nil, step.NeedsRequeue(), attempt.name)
+		assert.Equal(t, err != nil, ctrlcommon.ShortCircuitReconcileFlow(step), attempt.name)
+		stored := &grovecorev1beta1.PodCliqueSet{}
+		require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(pcs), stored))
+		if diff := cmp.Diff(*wantStatus, stored.Status); diff != "" {
+			t.Errorf("%s: persisted status mismatch (-want +got):\n%s", attempt.name, diff)
+		}
+		assert.Equal(t, attempt.wantPatches, statusPatches, attempt.name)
+	}
+}
 
 // TestGetCleanedUpPCSReplicaIndices verifies that ordinary scale-in requires
 // every observation scope and passes the same PCS replica indices to each scope.
