@@ -144,16 +144,19 @@ func (r _resource) resolveMemberRevisions(ctx context.Context, ss *syncSnapshot)
 }
 
 // relabelUnchangedPCLQs moves the existing members of a PodCliqueSet replica that is not preserved to UpdateRevision
-// when their pod template hash stays the same. Only the revision label changes, so their Pods are kept. Members with
-// another hash keep their revision until the update replaces them.
+// and the current generation when their pod template hash stays the same. Only labels change, so their Pods are kept.
+// The PodClique controller records the generation once it sees the label. Members with another hash keep their labels
+// until the update replaces them.
 func (r _resource) relabelUnchangedPCLQs(ctx context.Context, logger logr.Logger, ss *syncSnapshot) error {
-	target := ss.latestRevision.name
-	if target == "" || componentutils.ShouldPreservePCSReplicaRevision(ss.pcs, ss.pcsReplicaIndex) {
+	target := ss.latestRevision
+	if target.name == "" || componentutils.ShouldPreservePCSReplicaRevision(ss.pcs, ss.pcsReplicaIndex) {
 		return nil
 	}
 	for i := range ss.existingPCLQs {
 		pclq := &ss.existingPCLQs[i]
-		if k8sutils.IsResourceTerminating(pclq.ObjectMeta) || pclq.Labels[apicommon.LabelPodCliqueSetRevision] == target {
+		if k8sutils.IsResourceTerminating(pclq.ObjectMeta) ||
+			(pclq.Labels[apicommon.LabelPodCliqueSetRevision] == target.name &&
+				pclq.Labels[apicommon.LabelPodCliqueSetGenerationHash] == target.generationHash) {
 			continue
 		}
 		expectedHash, ok := ss.expectedPCLQPodTemplateHashMap[pclq.Name]
@@ -164,12 +167,14 @@ func (r _resource) relabelUnchangedPCLQs(ctx context.Context, logger logr.Logger
 		if pclq.Labels == nil {
 			pclq.Labels = map[string]string{}
 		}
-		pclq.Labels[apicommon.LabelPodCliqueSetRevision] = target
+		pclq.Labels[apicommon.LabelPodCliqueSetRevision] = target.name
+		componentutils.SetMaterializedPCSGenerationHash(&pclq.ObjectMeta, target.generationHash)
 		if err := r.client.Patch(ctx, pclq, patch); err != nil {
 			return groveerr.WrapError(err, errCodeRelabelPodClique, component.OperationSync,
-				fmt.Sprintf("failed to set label %s on PodClique %v", apicommon.LabelPodCliqueSetRevision, client.ObjectKeyFromObject(pclq)))
+				fmt.Sprintf("failed to move PodClique %v to the update revision", client.ObjectKeyFromObject(pclq)))
 		}
-		logger.V(1).Info("Moved PodClique to the update revision without replacing its Pods", "pclq", client.ObjectKeyFromObject(pclq), "revision", target)
+		logger.V(1).Info("Moved PodClique to the update revision without replacing its Pods", "pclq", client.ObjectKeyFromObject(pclq),
+			"revision", target.name, "generationHash", target.generationHash)
 	}
 	return nil
 }

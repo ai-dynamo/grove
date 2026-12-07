@@ -355,8 +355,8 @@ func TestReconcileStandalonePCLQDistributionEarlyReturn(t *testing.T) {
 		{
 			name: "requeues while the under-update replica's PodClique template has not propagated",
 			ss: &syncSnapshot{
-				pcs: pcsCoherentUpdating(), pcsReplicaIndex: testPCSReplicaIndex, pclq: pclqWithHash("old-hash"), cliqueName: testCliqueName,
-				expectedPodTemplateHash: "new-hash",
+				pcs: pcsCoherentUpdating(), pcsReplicaIndex: testPCSReplicaIndex, pclq: pclqAtGeneration("old-generation"), cliqueName: testCliqueName,
+				expectedPodTemplateHash: "hash",
 				pgm:                     pgmWithEntries(anchorEntryWithCliques(testAnchor0Epoch, map[string]int32{testCliqueName: 1})),
 			},
 		},
@@ -791,23 +791,45 @@ func pclqWithReplicas(replicas int32) *grovecorev1beta1.PodClique {
 	}
 }
 
-// pclqWithHash returns a standalone PodClique carrying the given pod-template-hash label.
-func pclqWithHash(hash string) *grovecorev1beta1.PodClique {
-	return testutils.NewPodCliqueBuilder(testPCSName, "uid", testCliqueName, testNamespace, int32(testPCSReplicaIndex)).
-		WithReplicas(1).
-		WithLabels(map[string]string{apicommon.LabelPodTemplateHash: hash}).
-		Build()
-}
-
-// pcsCoherentUpdating returns a Coherent-strategy PodCliqueSet with an in-progress update whose
-// CurrentlyUpdating names testPCSReplicaIndex, so IsPCSReplicaUnderCoherentUpdate is true for it.
+// pcsCoherentUpdating returns a Coherent-strategy PodCliqueSet at generation new-generation with an in-progress
+// update whose CurrentlyUpdating names testPCSReplicaIndex, so IsPCSReplicaUnderCoherentUpdate is true for it.
 func pcsCoherentUpdating() *grovecorev1beta1.PodCliqueSet {
 	return testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, "uid").
 		WithUpdateStrategy(&grovecorev1beta1.PodCliqueSetUpdateStrategy{Type: grovecorev1beta1.CoherentStrategy}).
+		WithPodCliqueSetGenerationHash(ptr.To("new-generation")).
 		WithUpdateProgress(&grovecorev1beta1.PodCliqueSetUpdateProgress{
 			UpdateStartedAt:   metav1.Now(),
 			CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{ReplicaIndex: int32(testPCSReplicaIndex)}},
 		}).Build()
+}
+
+// pclqAtGeneration returns a PodClique the owner wrote for generation, with pod template hash "hash".
+func pclqAtGeneration(generation string) *grovecorev1beta1.PodClique {
+	return testutils.NewPodCliqueBuilder(testPCSName, "uid", testCliqueName, testNamespace, int32(testPCSReplicaIndex)).
+		WithReplicas(1).
+		WithLabels(map[string]string{
+			apicommon.LabelPodTemplateHash:            "hash",
+			apicommon.LabelPodCliqueSetGenerationHash: generation,
+		}).
+		Build()
+}
+
+// TestReconcileStandalonePCLQDistributionProceedsOnceTemplatePropagated verifies the coherent-update wait ends once
+// the owner has written the PodClique for the current generation. The pod template hash label always equals the
+// expected hash, so only the generation label shows that the template is current.
+func TestReconcileStandalonePCLQDistributionProceedsOnceTemplatePropagated(t *testing.T) {
+	ss := &syncSnapshot{
+		pcs: pcsCoherentUpdating(), pcsReplicaIndex: testPCSReplicaIndex, pclq: pclqAtGeneration("new-generation"), cliqueName: testCliqueName,
+		expectedPodTemplateHash: "hash",
+		// No anchor entry for the clique, so the distribution stops at the next check with a different requeue.
+		pgm: pgmWithEntries(),
+	}
+	r := &_resource{client: testutils.NewTestClientBuilder().Build()}
+
+	err := r.reconcileStandalonePCLQDistribution(context.Background(), logr.Discard(), ss)
+
+	require.True(t, groveerr.IsRequeueAfter(err))
+	assert.NotContains(t, err.Error(), "template not yet propagated")
 }
 
 // listPodsForPodGang lists pods in the test namespace carrying the given PodGang label.
