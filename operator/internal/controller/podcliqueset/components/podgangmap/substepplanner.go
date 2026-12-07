@@ -604,8 +604,13 @@ func (p *subStepPlanner) nextOldPCSGIndicesToRoll(pcsgName string, count int32) 
 
 // dependsOnLatestEpoch returns the DependsOn slice for a newly emitted sub-step, which is the single
 // latest current-hash epoch, or nil for the first sub-step of the update when no current-hash entry exists yet.
+// An empty ScaleOut entry has no PodGang to schedule, so it is skipped. A rolled back update returns to a generation
+// whose empty ScaleOut entry can still exist, and depending on it would gate the sub-step's Pods forever.
 func (p *subStepPlanner) dependsOnLatestEpoch() ([]string, error) {
-	latestEpoch, err := componentutils.LatestEpochForGenerationHash(p.entries, *p.pcs.Status.CurrentGenerationHash)
+	nonEmptyEntries := lo.Filter(p.entries, func(entry grovecorev1beta1.PodGangEntry, _ int) bool {
+		return entry.Role != grovecorev1beta1.PodGangEntryRoleScaleOut || !isPodGangEntryEmpty(entry)
+	})
+	latestEpoch, err := componentutils.LatestEpochForGenerationHash(nonEmptyEntries, *p.pcs.Status.CurrentGenerationHash)
 	if err != nil {
 		return nil, groveerr.WrapError(err, errCodeInvalidEpoch, component.OperationSync,
 			fmt.Sprintf("failed to derive the DependsOn epoch for PodCliqueSet %s", p.pcs.Name))

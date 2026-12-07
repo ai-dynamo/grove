@@ -27,37 +27,69 @@ import (
 	k8sutils "github.com/ai-dynamo/grove/operator/internal/utils/kubernetes"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // ResolvePodTemplateHash returns the pod-template-hash label of a PodClique of cliqueName built from template.
-// existingLabels are the labels of an existing PodClique of the same clique, or nil.
-//   - The existing hash is kept when the clique has the same pod template in the revision on existingLabels and
-//     in template. A change of the hash function, as a dependency upgrade can cause, then replaces no Pods.
-//   - Otherwise the hash is computed. This includes a PodClique without a revision label, and a revision that
-//     no longer exists.
-func ResolvePodTemplateHash(ctx context.Context, reader client.Reader, pcs *grovecorev1beta1.PodCliqueSet, template *grovecorev1beta1.PodCliqueSetTemplateSpec, cliqueName string, existingLabels map[string]string) (string, error) {
+// existing is the existing PodClique of the same clique, or nil. A hash of existing is kept when the clique has the
+// same pod template in the revision of that hash and in template. Two hashes are tried, in order:
+//   - The hash every Pod converged to, in a revision of the generation they converged to. It replaces no Pod.
+//   - The label hash, in the revision on the revision label.
+//
+// Pods are then kept when the hash function changes, as a dependency upgrade can cause, and when an update is
+// rolled back before it replaced them. Otherwise the hash is computed.
+func ResolvePodTemplateHash(ctx context.Context, reader client.Reader, pcs *grovecorev1beta1.PodCliqueSet, template *grovecorev1beta1.PodCliqueSetTemplateSpec, cliqueName string, existing *grovecorev1beta1.PodClique) (string, error) {
 	cliqueTemplate := findCliqueTemplate(template, cliqueName)
 	if cliqueTemplate == nil {
 		return "", fmt.Errorf("pod clique template not found for cliqueName: %s", cliqueName)
 	}
 	computedHash := ComputePCLQPodTemplateHash(cliqueTemplate, template.PriorityClassName)
-	existingHash := existingLabels[apicommon.LabelPodTemplateHash]
-	existingRevision := existingLabels[apicommon.LabelPodCliqueSetRevision]
-	if existingHash == "" || existingRevision == "" || existingHash == computedHash {
+	if existing == nil {
 		return computedHash, nil
 	}
-	existingTemplate, err := controllerrevision.GetTemplate(ctx, reader, pcs, existingRevision)
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			return computedHash, nil
-		}
-		return "", fmt.Errorf("could not get ControllerRevision %s of PodCliqueSet %v: %w", existingRevision, client.ObjectKeyFromObject(pcs), err)
+	convergedHash := ptr.Deref(existing.Status.CurrentPodTemplateHash, "")
+	convergedGeneration := ptr.Deref(existing.Status.CurrentPodCliqueSetGenerationHash, "")
+	if convergedHash == computedHash {
+		return computedHash, nil
 	}
-	if controllerrevision.CliqueTemplatesEqual(existingTemplate, template, cliqueName) {
-		return existingHash, nil
+	if convergedHash != "" && convergedGeneration != "" {
+		revisions, err := controllerrevision.ListOwned(ctx, reader, pcs)
+		if err != nil {
+			return "", fmt.Errorf("could not list ControllerRevisions of PodCliqueSet %v: %w", client.ObjectKeyFromObject(pcs), err)
+		}
+		if revision := controllerrevision.FindByGenerationHash(revisions, convergedGeneration); revision != nil {
+			keep, err := isCliqueUnchangedInRevision(ctx, reader, pcs, template, cliqueName, revision.Name)
+			if err != nil || keep {
+				return convergedHash, err
+			}
+		}
+	}
+	labelHash := existing.Labels[apicommon.LabelPodTemplateHash]
+	if labelHash == "" || labelHash == computedHash {
+		return computedHash, nil
+	}
+	keep, err := isCliqueUnchangedInRevision(ctx, reader, pcs, template, cliqueName, existing.Labels[apicommon.LabelPodCliqueSetRevision])
+	if err != nil || keep {
+		return labelHash, err
 	}
 	return computedHash, nil
+}
+
+// isCliqueUnchangedInRevision reports whether the named clique has the same pod template in the named revision and
+// in template. An empty or missing revision counts as changed.
+func isCliqueUnchangedInRevision(ctx context.Context, reader client.Reader, pcs *grovecorev1beta1.PodCliqueSet, template *grovecorev1beta1.PodCliqueSetTemplateSpec, cliqueName, revisionName string) (bool, error) {
+	if revisionName == "" {
+		return false, nil
+	}
+	revisionTemplate, err := controllerrevision.GetTemplate(ctx, reader, pcs, revisionName)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("could not get ControllerRevision %s of PodCliqueSet %v: %w", revisionName, client.ObjectKeyFromObject(pcs), err)
+	}
+	return controllerrevision.CliqueTemplatesEqual(revisionTemplate, template, cliqueName), nil
 }
 
 // ResolvePCSGPodTemplateHashes returns the pod-template-hash of the members of each clique of the
@@ -86,10 +118,11 @@ func ResolvePCSGPodTemplateHashes(ctx context.Context, reader client.Reader, pcs
 		slices.SortFunc(members, func(a, b *grovecorev1beta1.PodClique) int { return strings.Compare(a.Name, b.Name) })
 		resolved := ""
 		for _, member := range members {
-			hash, err := ResolvePodTemplateHash(ctx, reader, pcs, template, cliqueName, member.Labels)
+			hash, err := ResolvePodTemplateHash(ctx, reader, pcs, template, cliqueName, member)
 			if err != nil {
 				return nil, err
 			}
+			// Members are not relabelled in place, so only a hash a member is labelled with can be shared.
 			if hash == member.Labels[apicommon.LabelPodTemplateHash] {
 				resolved = hash
 				break

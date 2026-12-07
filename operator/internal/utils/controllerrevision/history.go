@@ -73,6 +73,21 @@ func FindForTemplate(revisions []appsv1.ControllerRevision, template *grovecorev
 	return found
 }
 
+// FindByGenerationHash returns the newest revision recorded with generationHash, or nil. Revisions of one generation
+// share their pod templates and scheduling configuration.
+func FindByGenerationHash(revisions []appsv1.ControllerRevision, generationHash string) *appsv1.ControllerRevision {
+	var found *appsv1.ControllerRevision
+	for i := range revisions {
+		if GenerationHash(&revisions[i]) != generationHash {
+			continue
+		}
+		if found == nil || revisions[i].Revision > found.Revision {
+			found = &revisions[i]
+		}
+	}
+	return found
+}
+
 // NextRevisionNumber returns the number that the next new revision gets.
 func NextRevisionNumber(revisions []appsv1.ControllerRevision) int64 {
 	var next int64 = 1

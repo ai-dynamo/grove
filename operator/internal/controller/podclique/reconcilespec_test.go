@@ -340,6 +340,46 @@ func TestShouldResetOrTriggerUpdate(t *testing.T) {
 			expected: false,
 		},
 		{
+			name: "carried_forward_hash_resets_an_update_of_the_same_generation",
+			pcs: &grovecorev1beta1.PodCliqueSet{
+				Status: grovecorev1beta1.PodCliqueSetStatus{CurrentGenerationHash: ptr.To("gen")},
+			},
+			pclq: &grovecorev1beta1.PodClique{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+					apicommon.LabelPodCliqueSetGenerationHash: "gen",
+					apicommon.LabelPodTemplateHash:            "carried-hash",
+				}},
+				Status: grovecorev1beta1.PodCliqueStatus{
+					UpdateProgress: &grovecorev1beta1.PodCliqueUpdateProgress{
+						UpdateStartedAt:            metav1.Now(),
+						PodCliqueSetGenerationHash: "gen",
+						PodTemplateHash:            "computed-hash",
+					},
+				},
+			},
+			expected: true,
+		},
+		{
+			name: "update_of_the_current_generation_and_hash_continues",
+			pcs: &grovecorev1beta1.PodCliqueSet{
+				Status: grovecorev1beta1.PodCliqueSetStatus{CurrentGenerationHash: ptr.To("gen")},
+			},
+			pclq: &grovecorev1beta1.PodClique{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+					apicommon.LabelPodCliqueSetGenerationHash: "gen",
+					apicommon.LabelPodTemplateHash:            "carried-hash",
+				}},
+				Status: grovecorev1beta1.PodCliqueStatus{
+					UpdateProgress: &grovecorev1beta1.PodCliqueUpdateProgress{
+						UpdateStartedAt:            metav1.Now(),
+						PodCliqueSetGenerationHash: "gen",
+						PodTemplateHash:            "carried-hash",
+					},
+				},
+			},
+			expected: false,
+		},
+		{
 			name: "first_ever_update_required",
 			pcs: &grovecorev1beta1.PodCliqueSet{
 				Status: grovecorev1beta1.PodCliqueSetStatus{

@@ -440,7 +440,7 @@ func (r _resource) setPodCliqueObjectMeta(ctx context.Context, pcs *grovecorev1b
 	podTemplateHash, revision := runningPodTemplateHash, runningRevision
 	if !preserveRevision || runningPodTemplateHash == "" {
 		var err error
-		podTemplateHash, err = componentutils.ResolvePodTemplateHash(ctx, r.client, pcs, target.Template, pclqTemplate.Name, pclq.Labels)
+		podTemplateHash, err = componentutils.ResolvePodTemplateHash(ctx, r.client, pcs, target.Template, pclqTemplate.Name, pclq)
 		if err != nil {
 			return groveerr.WrapError(err, errCodeResolvePCSReplicaRevision, component.OperationSync,
 				fmt.Sprintf("Error resolving the pod template hash for PodClique: %v", pclqObjectKey),

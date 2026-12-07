@@ -181,17 +181,29 @@ func shouldResetOrTriggerUpdate(pcs *grovecorev1beta1.PodCliqueSet, pclq *grovec
 		return true
 	}
 
-	// PCLQ is undergoing an update for a different PCS generation hash
-	// Irrespective of whether the pod template hash has changed or not, the in-progress update is stale and needs to be
-	// reset in order to set the correct updateProgress.PodCliqueSetGenerationHash
-	inProgressPCLQUpdateNotStale := componentutils.IsPCLQRollingUpdateInProgress(pclq) && pclq.Status.UpdateProgress.PodCliqueSetGenerationHash == *pcs.Status.CurrentGenerationHash
+	// PCLQ is undergoing an update for a different PCS generation hash or pod template hash.
+	// Irrespective of whether the pod template hash has changed or not, an update for another generation is stale and
+	// needs to be reset in order to set the correct updateProgress.PodCliqueSetGenerationHash. The owner can also
+	// carry a different hash forward within a generation, for example when an update is rolled back before it
+	// replaced the Pods, so an update that targets another hash is stale too.
+	targetsCurrentRevision := pclq.Status.UpdateProgress != nil &&
+		pclq.Status.UpdateProgress.PodCliqueSetGenerationHash == *pcs.Status.CurrentGenerationHash &&
+		updateTargetsCurrentPodTemplateHash(pcs, pclq)
+	inProgressPCLQUpdateNotStale := componentutils.IsPCLQRollingUpdateInProgress(pclq) && targetsCurrentRevision
 	// PCLQ had an update in the past but that was for an older PCS generation hash.
-	lastCompletedUpdateIsNotStale := componentutils.IsLastPCLQUpdateCompleted(pclq) && pclq.Status.UpdateProgress.PodCliqueSetGenerationHash == *pcs.Status.CurrentGenerationHash
+	lastCompletedUpdateIsNotStale := componentutils.IsLastPCLQUpdateCompleted(pclq) && targetsCurrentRevision
 	if inProgressPCLQUpdateNotStale || lastCompletedUpdateIsNotStale {
 		return false
 	}
 
 	return true
+}
+
+// updateTargetsCurrentPodTemplateHash reports whether the PodClique's update targets the pod template hash of the
+// current generation. A hash that cannot be determined does not make the update stale.
+func updateTargetsCurrentPodTemplateHash(pcs *grovecorev1beta1.PodCliqueSet, pclq *grovecorev1beta1.PodClique) bool {
+	targetPodTemplateHash, err := componentutils.GetPCLQTargetPodTemplateHash(pcs, pclq)
+	return err != nil || targetPodTemplateHash == "" || pclq.Status.UpdateProgress.PodTemplateHash == targetPodTemplateHash
 }
 
 // initOrResetUpdate initializes or resets the update progress status for the PodClique

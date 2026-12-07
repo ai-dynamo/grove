@@ -53,18 +53,56 @@ func storeRevision(t *testing.T, pcs *grovecorev1beta1.PodCliqueSet, number int6
 func TestResolvePodTemplateHash(t *testing.T) {
 	pcs := newRevisionTestPCS()
 	revision := storeRevision(t, pcs, 1)
+	revision.Annotations = map[string]string{apicommon.LabelPodCliqueSetGenerationHash: "original-generation"}
 	computed := ComputePCLQPodTemplateHash(pcs.Spec.Template.Cliques[0], pcs.Spec.Template.PriorityClassName)
 	changed := pcs.DeepCopy()
 	changed.Spec.Template.Cliques[0].Spec.PodSpec.Containers[0].Image = "other"
 	changedHash := ComputePCLQPodTemplateHash(changed.Spec.Template.Cliques[0], changed.Spec.Template.PriorityClassName)
-	cl := testutils.SetupFakeClient(pcs, revision)
+	changedRevision := storeRevision(t, changed, 2)
+	cl := testutils.SetupFakeClient(pcs, revision, changedRevision)
 
 	tests := []struct {
 		name           string
 		template       *grovecorev1beta1.PodCliqueSetTemplateSpec
 		existingLabels map[string]string
-		want           string
+		// convergedHash and convergedGeneration are the hash and generation all Pods converged to.
+		convergedHash       string
+		convergedGeneration string
+		want                string
 	}{
+		{
+			name:     "a rolled back update keeps the hash its Pods converged to",
+			template: &pcs.Spec.Template,
+			existingLabels: map[string]string{
+				apicommon.LabelPodTemplateHash:      "hash-of-the-superseded-update",
+				apicommon.LabelPodCliqueSetRevision: changedRevision.Name,
+			},
+			convergedHash:       "hash-of-another-build",
+			convergedGeneration: "original-generation",
+			want:                "hash-of-another-build",
+		},
+		{
+			name:     "the hash Pods converged to wins over an equivalent label hash",
+			template: &pcs.Spec.Template,
+			existingLabels: map[string]string{
+				apicommon.LabelPodTemplateHash:      "hash-computed-from-another-spelling",
+				apicommon.LabelPodCliqueSetRevision: revision.Name,
+			},
+			convergedHash:       "hash-of-another-build",
+			convergedGeneration: "original-generation",
+			want:                "hash-of-another-build",
+		},
+		{
+			name:     "Pods of another generation are not carried forward",
+			template: &pcs.Spec.Template,
+			existingLabels: map[string]string{
+				apicommon.LabelPodTemplateHash:      "hash-of-the-superseded-update",
+				apicommon.LabelPodCliqueSetRevision: changedRevision.Name,
+			},
+			convergedHash:       "hash-of-another-build",
+			convergedGeneration: "unknown-generation",
+			want:                computed,
+		},
 		{name: "a new PodClique gets the computed hash", template: &pcs.Spec.Template, want: computed},
 		{
 			name:     "an unchanged pod template keeps a hash computed differently",
@@ -102,7 +140,15 @@ func TestResolvePodTemplateHash(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			hash, err := ResolvePodTemplateHash(t.Context(), cl, pcs, tc.template, "worker", tc.existingLabels)
+			var existing *grovecorev1beta1.PodClique
+			if tc.existingLabels != nil {
+				existing = testutils.NewPodCliqueBuilder("pcs", pcs.UID, "worker", "default", 0).WithLabels(tc.existingLabels).Build()
+				if tc.convergedHash != "" {
+					existing.Status.CurrentPodTemplateHash = &tc.convergedHash
+					existing.Status.CurrentPodCliqueSetGenerationHash = &tc.convergedGeneration
+				}
+			}
+			hash, err := ResolvePodTemplateHash(t.Context(), cl, pcs, tc.template, "worker", existing)
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, hash)
 		})
