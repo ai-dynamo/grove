@@ -67,6 +67,14 @@ type PodCliqueSetSpec struct {
 	// PodCliqueScalingGroups.
 	// +optional
 	UpdateStrategy *PodCliqueSetUpdateStrategy `json:"updateStrategy,omitempty"`
+	// RevisionHistoryLimit is the maximum number of most recent unused ControllerRevisions to retain.
+	// Revisions referenced by status.currentRevision, status.updateRevision, or managed child resources
+	// do not count toward this limit and are not pruned while referenced.
+	// Defaults to 10.
+	// +optional
+	// +kubebuilder:default=10
+	// +kubebuilder:validation:Minimum=0
+	RevisionHistoryLimit *int32 `json:"revisionHistoryLimit,omitempty"`
 	// Template describes the template spec for PodGangs that will be created in the PodCliqueSet.
 	Template PodCliqueSetTemplateSpec `json:"template"`
 }
@@ -95,9 +103,11 @@ type PodCliqueSetStatus struct {
 	// PodGang is a unit of scale and this selector is used by HPA to scale the PodGang based on metrics captured for
 	// the pods that match this selector.
 	Selector *string `json:"hpaPodSelector,omitempty"`
-	// CurrentGenerationHash identifies the generation that replicas are updated to.
-	// It changes only when an update starts. An update starts when UpdateRevision changes a pod template or the
-	// scheduling configuration.
+	// CurrentGenerationHash is a content-derived hash that identifies the target pod templates and scheduling
+	// configuration of PodCliqueSet replicas. It is unrelated to metadata.generation, which tracks every change to
+	// the desired state: CurrentGenerationHash can remain unchanged across object generations, and a rollback can
+	// reuse the hash recorded by an earlier revision. It changes only when an update starts. An update starts when
+	// UpdateRevision changes a pod template or the scheduling configuration.
 	CurrentGenerationHash *string `json:"currentGenerationHash,omitempty"`
 	// AppliedSchedulingConfigurationHash identifies the scheduling configuration
 	// fully realized by all expected PodCliqueSet replicas. The scheduling
@@ -107,12 +117,18 @@ type PodCliqueSetStatus struct {
 	// hashing was introduced.
 	// +optional
 	AppliedSchedulingConfigurationHash *string `json:"appliedSchedulingConfigurationHash,omitempty"`
-	// CurrentRevision is the name of the ControllerRevision that every replica runs.
-	// It moves to UpdateRevision once no update is in progress and every replica is updated.
+	// CurrentRevision references the last pod templates and scheduling configuration fully applied across all
+	// PodCliqueSet replicas. Its value is the metadata.name of the ControllerRevision owned by this
+	// PodCliqueSet that stores this configuration. Updating or recreating an individual replica does not
+	// change CurrentRevision. CurrentRevision is set to UpdateRevision only after all replicas have reached
+	// the target configuration and no update is in progress.
 	// +optional
 	CurrentRevision string `json:"currentRevision,omitempty"`
-	// UpdateRevision is the name of the ControllerRevision that stores the fields of spec.template that roll Pods.
-	// An update moves every replica to it.
+	// UpdateRevision references the target pod templates and scheduling configuration
+	// for PodCliqueSet replicas. Its value is the metadata.name of the ControllerRevision
+	// owned by this PodCliqueSet that stores this configuration. Setting UpdateRevision does
+	// not mean that replicas have been updated or recreated. CurrentRevision is set to UpdateRevision
+	// only after all replicas have reached the target configuration and no update is in progress.
 	// +optional
 	UpdateRevision string `json:"updateRevision,omitempty"`
 	// UpdateProgress represents the progress of an update.

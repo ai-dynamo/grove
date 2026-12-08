@@ -78,7 +78,7 @@ func ownedRevisionNumbers(t *testing.T, cl client.Client, pcs *grovecorev1beta1.
 	return numbers
 }
 
-func TestCleanupControllerRevisionsKeepsTenBeforeUpdateRevision(t *testing.T) {
+func TestCleanupControllerRevisionsKeepsTenUnusedRevisions(t *testing.T) {
 	for _, count := range []int64{10, 11, 12, 15} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
 			pcs, revisions := newRevisionHistory(t, count)
@@ -100,6 +100,77 @@ func TestCleanupControllerRevisionsKeepsTenBeforeUpdateRevision(t *testing.T) {
 			assert.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(foreign), &appsv1.ControllerRevision{}))
 		})
 	}
+}
+
+// A rollback renumbers an existing revision, so revision numbers can have holes. Only the count of unused revisions
+// decides what is deleted, not the distance of their numbers from UpdateRevision.
+func TestCleanupControllerRevisionsWithSparseRevisionNumbers(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		numbers  []int64
+		expected []int64
+	}{
+		{name: "fewer unused revisions than the limit", numbers: []int64{1, 4, 7, 12, 15, 20}, expected: []int64{1, 4, 7, 12, 15, 20}},
+		{name: "more unused revisions than the limit", numbers: []int64{1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 40},
+			expected: []int64{5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 40}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pcs, revisions := newRevisionHistory(t, int64(len(tc.numbers)))
+			for i, number := range tc.numbers {
+				revisions[i].Revision = number
+			}
+			fakeClient := testutils.SetupFakeClient(revisionObjects(pcs, revisions)...)
+			r := &Reconciler{client: fakeClient}
+
+			require.False(t, r.cleanupControllerRevisions(t.Context(), logr.Discard(), pcs).HasErrors())
+			assert.Equal(t, tc.expected, ownedRevisionNumbers(t, fakeClient, pcs))
+		})
+	}
+}
+
+func TestCleanupControllerRevisionsHonorsRevisionHistoryLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		limit    *int32
+		count    int64
+		expected []int64
+	}{
+		{name: "nil defaults to 10", limit: nil, count: 13, expected: []int64{3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}},
+		{name: "zero deletes all unused", limit: new(int32(0)), count: 5, expected: []int64{5}},
+		{name: "custom limit smaller than history", limit: new(int32(2)), count: 6, expected: []int64{4, 5, 6}},
+		{name: "custom limit equal to unused count", limit: new(int32(4)), count: 5, expected: []int64{1, 2, 3, 4, 5}},
+		{name: "custom limit larger than history", limit: new(int32(20)), count: 15, expected: []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}},
+		{name: "negative clamped to zero", limit: new(int32(-1)), count: 5, expected: []int64{5}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pcs, revisions := newRevisionHistory(t, tc.count)
+			pcs.Spec.RevisionHistoryLimit = tc.limit
+			fakeClient := testutils.SetupFakeClient(revisionObjects(pcs, revisions)...)
+			r := &Reconciler{client: fakeClient}
+
+			require.False(t, r.cleanupControllerRevisions(t.Context(), logr.Discard(), pcs).HasErrors())
+			assert.Equal(t, tc.expected, ownedRevisionNumbers(t, fakeClient, pcs))
+		})
+	}
+}
+
+// Even with revisionHistoryLimit set to 0, UpdateRevision, CurrentRevision, and child-referenced revisions are kept.
+func TestCleanupControllerRevisionsZeroLimitKeepsReferencedRevisions(t *testing.T) {
+	pcs, revisions := newRevisionHistory(t, 5)
+	pcs.Spec.RevisionHistoryLimit = new(int32(0))
+	pcs.Status.CurrentRevision = revisions[0].Name
+	pclq := testutils.NewPodCliqueBuilder(testPCSName, pcs.UID, "worker", testNamespace, 0).
+		WithLabels(map[string]string{apicommon.LabelPodCliqueSetRevision: revisions[1].Name}).
+		Build()
+	pcsg := testutils.NewPodCliqueScalingGroupBuilder(testPCSName+"-0-sga", testNamespace, testPCSName, 0).
+		WithOwnerReference(apiconstants.KindPodCliqueSet, testPCSName, pcs.UID).
+		WithLabels(map[string]string{apicommon.LabelPodCliqueSetRevision: revisions[2].Name}).
+		Build()
+	fakeClient := testutils.SetupFakeClient(revisionObjects(pcs, revisions, pclq, pcsg)...)
+	r := &Reconciler{client: fakeClient}
+
+	require.False(t, r.cleanupControllerRevisions(t.Context(), logr.Discard(), pcs).HasErrors())
+	assert.Equal(t, []int64{1, 2, 3, 5}, ownedRevisionNumbers(t, fakeClient, pcs))
 }
 
 func TestCleanupControllerRevisionsDefersWhileUpdateInProgress(t *testing.T) {

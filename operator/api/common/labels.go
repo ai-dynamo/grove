@@ -58,7 +58,9 @@ const (
 	// LabelPodTemplateHash is a key for a label that sets the hash of the PodSpec. This label will be set on a PodClique and will be shared by all pods in the PodClique.
 	LabelPodTemplateHash = "grove.io/pod-template-hash"
 	// LabelPodCliqueSetRevision records the PodCliqueSet ControllerRevision whose template a PodClique or
-	// PodCliqueScalingGroup was built from. It is not set on Pods, because it can move without replacing them.
+	// PodCliqueScalingGroup was built from. The label can reference a new revision without replacing Pods when the
+	// resource's pod template is unchanged. It is not propagated to Pods because existing Pod labels are not
+	// synchronized when only the parent resource's revision changes.
 	LabelPodCliqueSetRevision = "grove.io/podcliqueset-revision"
 	// LabelControllerRevisionDataHash records the hash used to name a ControllerRevision.
 	LabelControllerRevisionDataHash = "controller.kubernetes.io/hash"

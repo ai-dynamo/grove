@@ -2412,6 +2412,54 @@ func TestValidatePodNameConstraints(t *testing.T) {
 	}
 }
 
+func TestValidateRevisionHistoryLimit(t *testing.T) {
+	for _, tc := range []struct {
+		description string
+		limit       *int32
+		wantErr     bool
+	}{
+		{description: "nil accepted", limit: nil},
+		{description: "zero accepted", limit: ptr.To[int32](0)},
+		{description: "positive accepted", limit: ptr.To[int32](5)},
+		{description: "negative rejected", limit: ptr.To[int32](-1), wantErr: true},
+	} {
+		t.Run(tc.description, func(t *testing.T) {
+			pcs := createTestPodCliqueSet("pcs-rev-limit")
+			pcs.Spec.RevisionHistoryLimit = tc.limit
+			validator := newPCSValidator(pcs, admissionv1.Create, defaultTASConfig(),
+				groveconfigv1beta1.SchedulerConfiguration{
+					Profiles:           []groveconfigv1beta1.SchedulerProfile{{Name: groveconfigv1beta1.SchedulerNameKube}},
+					DefaultProfileName: string(groveconfigv1beta1.SchedulerNameKube),
+				}, nil, testutils.NewDefaultFakeRegistry())
+
+			_, errs := validator.validate()
+			if !tc.wantErr {
+				assert.Empty(t, errs)
+				return
+			}
+			require.Len(t, errs, 1)
+			assert.Equal(t, field.ErrorTypeInvalid, errs[0].Type)
+			assert.Equal(t, "spec.revisionHistoryLimit", errs[0].Field)
+		})
+	}
+
+	t.Run("mutable on update", func(t *testing.T) {
+		oldPCS := createTestPodCliqueSet("pcs-rev-limit")
+		oldPCS.Spec.RevisionHistoryLimit = ptr.To[int32](10)
+		newPCS := oldPCS.DeepCopy()
+		newPCS.Spec.RevisionHistoryLimit = ptr.To[int32](3)
+		validator := newPCSValidator(newPCS, admissionv1.Update, defaultTASConfig(),
+			groveconfigv1beta1.SchedulerConfiguration{
+				Profiles:           []groveconfigv1beta1.SchedulerProfile{{Name: groveconfigv1beta1.SchedulerNameKube}},
+				DefaultProfileName: string(groveconfigv1beta1.SchedulerNameKube),
+			}, nil, testutils.NewDefaultFakeRegistry())
+
+		_, errs := validator.validate()
+		assert.Empty(t, errs)
+		assert.NoError(t, validator.validateUpdate(oldPCS))
+	})
+}
+
 // ---------------------------- Helper Functions ----------------------------
 
 // defaultTASConfig returns a default TAS configuration with TAS disabled.

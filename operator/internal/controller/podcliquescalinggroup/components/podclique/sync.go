@@ -143,10 +143,12 @@ func (r _resource) resolveMemberRevisions(ctx context.Context, ss *syncSnapshot)
 	return nil
 }
 
-// relabelUnchangedPCLQs moves the existing members of a PodCliqueSet replica that is not preserved to UpdateRevision
-// and the current generation when their pod template hash stays the same. Only labels change, so their Pods are kept.
-// The PodClique controller records the generation once it sees the label. Members with another hash keep their labels
-// until the update replaces them.
+// relabelUnchangedPCLQs sets the revision label to UpdateRevision, and the materialized-generation label to
+// CurrentGenerationHash, on this PCSG's member PodCliques whose pod-template hash already matches the target hash.
+// Only these two labels are changed. PodClique specs and existing Pods are left unchanged. Terminating member
+// PodCliques are skipped. The PodClique controller advances its applied-generation status once it observes the
+// materialized-generation label, so the update completes for these members without replacing their Pods.
+// It does nothing if the owning PCS replica must retain its previous revision.
 func (r _resource) relabelUnchangedPCLQs(ctx context.Context, logger logr.Logger, ss *syncSnapshot) error {
 	target := ss.latestRevision
 	if target.name == "" || componentutils.ShouldPreservePCSReplicaRevision(ss.pcs, ss.pcsReplicaIndex) {

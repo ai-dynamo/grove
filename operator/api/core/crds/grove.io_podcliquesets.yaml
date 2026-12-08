@@ -89,6 +89,16 @@ spec:
                 description: Replicas is the number of desired replicas of the PodCliqueSet.
                 format: int32
                 type: integer
+              revisionHistoryLimit:
+                default: 10
+                description: |-
+                  RevisionHistoryLimit is the maximum number of most recent unused ControllerRevisions to retain.
+                  Revisions referenced by status.currentRevision, status.updateRevision, or managed child resources
+                  do not count toward this limit and are not pruned while referenced.
+                  Defaults to 10.
+                format: int32
+                minimum: 0
+                type: integer
               template:
                 description: Template describes the template spec for PodGangs that
                   will be created in the PodCliqueSet.
@@ -11169,14 +11179,19 @@ spec:
                 type: array
               currentGenerationHash:
                 description: |-
-                  CurrentGenerationHash identifies the generation that replicas are updated to.
-                  It changes only when an update starts. An update starts when UpdateRevision changes a pod template or the
-                  scheduling configuration.
+                  CurrentGenerationHash is a content-derived hash that identifies the target pod templates and scheduling
+                  configuration of PodCliqueSet replicas. It is unrelated to metadata.generation, which tracks every change to
+                  the desired state: CurrentGenerationHash can remain unchanged across object generations, and a rollback can
+                  reuse the hash recorded by an earlier revision. It changes only when an update starts. An update starts when
+                  UpdateRevision changes a pod template or the scheduling configuration.
                 type: string
               currentRevision:
                 description: |-
-                  CurrentRevision is the name of the ControllerRevision that every replica runs.
-                  It moves to UpdateRevision once no update is in progress and every replica is updated.
+                  CurrentRevision references the last pod templates and scheduling configuration fully applied across all
+                  PodCliqueSet replicas. Its value is the metadata.name of the ControllerRevision owned by this
+                  PodCliqueSet that stores this configuration. Updating or recreating an individual replica does not
+                  change CurrentRevision. CurrentRevision is set to UpdateRevision only after all replicas have reached
+                  the target configuration and no update is in progress.
                 type: string
               hpaPodSelector:
                 description: |-
@@ -11529,8 +11544,11 @@ spec:
                 type: object
               updateRevision:
                 description: |-
-                  UpdateRevision is the name of the ControllerRevision that stores the fields of spec.template that roll Pods.
-                  An update moves every replica to it.
+                  UpdateRevision references the target pod templates and scheduling configuration
+                  for PodCliqueSet replicas. Its value is the metadata.name of the ControllerRevision
+                  owned by this PodCliqueSet that stores this configuration. Setting UpdateRevision does
+                  not mean that replicas have been updated or recreated. CurrentRevision is set to UpdateRevision
+                  only after all replicas have reached the target configuration and no update is in progress.
                 type: string
               updatedReplicas:
                 default: 0
@@ -11635,6 +11653,16 @@ spec:
                 default: 0
                 description: Replicas is the number of desired replicas of the PodCliqueSet.
                 format: int32
+                type: integer
+              revisionHistoryLimit:
+                default: 10
+                description: |-
+                  RevisionHistoryLimit is the maximum number of most recent unused ControllerRevisions to retain.
+                  Revisions referenced by status.currentRevision, status.updateRevision, or managed child resources
+                  do not count toward this limit and are not pruned while referenced.
+                  Defaults to 10.
+                format: int32
+                minimum: 0
                 type: integer
               template:
                 description: Template describes the template spec for PodGangs that
@@ -22667,14 +22695,19 @@ spec:
                 type: array
               currentGenerationHash:
                 description: |-
-                  CurrentGenerationHash identifies the generation that replicas are updated to.
-                  It changes only when an update starts. An update starts when UpdateRevision changes a pod template or the
-                  scheduling configuration.
+                  CurrentGenerationHash is a content-derived hash that identifies the target pod templates and scheduling
+                  configuration of PodCliqueSet replicas. It is unrelated to metadata.generation, which tracks every change to
+                  the desired state: CurrentGenerationHash can remain unchanged across object generations, and a rollback can
+                  reuse the hash recorded by an earlier revision. It changes only when an update starts. An update starts when
+                  UpdateRevision changes a pod template or the scheduling configuration.
                 type: string
               currentRevision:
                 description: |-
-                  CurrentRevision is the name of the ControllerRevision that every replica runs.
-                  It moves to UpdateRevision once no update is in progress and every replica is updated.
+                  CurrentRevision references the last pod templates and scheduling configuration fully applied across all
+                  PodCliqueSet replicas. Its value is the metadata.name of the ControllerRevision owned by this
+                  PodCliqueSet that stores this configuration. Updating or recreating an individual replica does not
+                  change CurrentRevision. CurrentRevision is set to UpdateRevision only after all replicas have reached
+                  the target configuration and no update is in progress.
                 type: string
               hpaPodSelector:
                 description: |-
@@ -22943,8 +22976,11 @@ spec:
                 type: object
               updateRevision:
                 description: |-
-                  UpdateRevision is the name of the ControllerRevision that stores the fields of spec.template that roll Pods.
-                  An update moves every replica to it.
+                  UpdateRevision references the target pod templates and scheduling configuration
+                  for PodCliqueSet replicas. Its value is the metadata.name of the ControllerRevision
+                  owned by this PodCliqueSet that stores this configuration. Setting UpdateRevision does
+                  not mean that replicas have been updated or recreated. CurrentRevision is set to UpdateRevision
+                  only after all replicas have reached the target configuration and no update is in progress.
                 type: string
               updatedReplicas:
                 default: 0

@@ -15,9 +15,11 @@
 package podcliqueset
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
@@ -31,9 +33,16 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// previousControllerRevisionsToKeep is the number of revisions kept before UpdateRevision.
-// It is kept at 10 for now. We can make this configurable at some point.
-const previousControllerRevisionsToKeep int64 = 10
+// defaultRevisionHistoryLimit is the number of unused revisions kept when spec.revisionHistoryLimit is unset.
+const defaultRevisionHistoryLimit int32 = 10
+
+// revisionHistoryLimit returns the maximum number of unused ControllerRevisions to retain for pcs.
+func revisionHistoryLimit(pcs *grovecorev1beta1.PodCliqueSet) int {
+	if pcs.Spec.RevisionHistoryLimit == nil {
+		return int(defaultRevisionHistoryLimit)
+	}
+	return max(0, int(*pcs.Spec.RevisionHistoryLimit))
+}
 
 // cleanupControllerRevisions prunes the revision history of the PodCliqueSet. The PodCliqueSetReplica component
 // creates revisions. History is retained while an update is in progress.
@@ -55,40 +64,52 @@ func (r *Reconciler) cleanupControllerRevisions(ctx context.Context, logger logr
 	return ctrlcommon.ContinueReconcile()
 }
 
-// deleteStaleRevisions deletes revisions older than the ten revision numbers before UpdateRevision.
-// It never deletes UpdateRevision, CurrentRevision, or a revision a PodClique or PodCliqueScalingGroup references.
+// deleteStaleRevisions keeps the newest revisionHistoryLimit unused revisions, and deletes the older ones.
+// A revision is unused if it is not UpdateRevision, not CurrentRevision, and not referenced by a PodClique or
+// PodCliqueScalingGroup; those are never deleted. Revisions are ordered by their revision number. A rollback renumbers
+// an existing revision, so revision numbers can have holes, and only the count of unused revisions is honored.
 func (r *Reconciler) deleteStaleRevisions(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, revisions []appsv1.ControllerRevision) (int, error) {
-	var updateRevisionNumber int64 = -1
-	for i := range revisions {
-		if revisions[i].Name == pcs.Status.UpdateRevision {
-			updateRevisionNumber = revisions[i].Revision
-		}
-	}
-	oldestToKeep := updateRevisionNumber - previousControllerRevisionsToKeep
-	if updateRevisionNumber < 0 || oldestToKeep <= 0 {
+	if !slices.ContainsFunc(revisions, func(revision appsv1.ControllerRevision) bool {
+		return revision.Name == pcs.Status.UpdateRevision
+	}) {
 		return 0, nil
 	}
+	limit := revisionHistoryLimit(pcs)
 	candidates := make([]*appsv1.ControllerRevision, 0, len(revisions))
 	for i := range revisions {
 		revision := &revisions[i]
-		if revision.Name == pcs.Status.UpdateRevision || revision.Name == pcs.Status.CurrentRevision || revision.Revision >= oldestToKeep {
+		if revision.Name == pcs.Status.UpdateRevision || revision.Name == pcs.Status.CurrentRevision {
 			continue
 		}
 		candidates = append(candidates, revision)
 	}
-	if len(candidates) == 0 {
+	// Avoid listing the children when there is nothing to delete.
+	if len(candidates) <= limit {
 		return 0, nil
 	}
 	referenced, err := r.listReferencedRevisionNames(ctx, pcs)
 	if err != nil {
 		return 0, err
 	}
+	candidates = slices.DeleteFunc(candidates, func(revision *appsv1.ControllerRevision) bool {
+		return referenced.Has(revision.Name)
+	})
+	excess := len(candidates) - limit
+	if excess <= 0 {
+		return 0, nil
+	}
+	slices.SortFunc(candidates, func(a, b *appsv1.ControllerRevision) int {
+		if c := cmp.Compare(a.Revision, b.Revision); c != 0 {
+			return c
+		}
+		if c := a.CreationTimestamp.Compare(b.CreationTimestamp.Time); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Name, b.Name)
+	})
 	var deleteErrors []error
 	deleted := 0
-	for _, revision := range candidates {
-		if referenced.Has(revision.Name) {
-			continue
-		}
+	for _, revision := range candidates[:excess] {
 		// Refuse to delete revisions updated since they were listed, or if the cache is not up to date.
 		preconditions := client.Preconditions{UID: &revision.UID, ResourceVersion: &revision.ResourceVersion}
 		if err := client.IgnoreNotFound(r.client.Delete(ctx, revision, preconditions)); err != nil {
