@@ -558,6 +558,100 @@ func TestPodCliqueScalingGroupConfigValidation(t *testing.T) {
 	}
 }
 
+// TestHPANameCollisionValidation tests that an autoscaled PodClique and an autoscaled PodCliqueScalingGroup cannot
+// share a name, since the operator would give both the same HorizontalPodAutoscaler.
+func TestHPANameCollisionValidation(t *testing.T) {
+	scaleConfig := func() *grovecorev1beta1.AutoScalingConfig {
+		return &grovecorev1beta1.AutoScalingConfig{MinReplicas: ptr.To(int32(1)), MaxReplicas: 3}
+	}
+	// newPCS returns a PodCliqueSet with a standalone clique "prefill" and a scaling group "prefill" made of the
+	// clique "pworker", each autoscaled when asked.
+	newPCS := func(cliqueAutoscaled, scalingGroupAutoscaled bool) *grovecorev1beta1.PodCliqueSet {
+		pcs := createTestPodCliqueSet("inference")
+		prefill := createPodCliqueTemplate("prefill")
+		if cliqueAutoscaled {
+			prefill.Spec.ScaleConfig = scaleConfig()
+		}
+		pcs.Spec.Template.Cliques = append(pcs.Spec.Template.Cliques, prefill, createPodCliqueTemplate("pworker"))
+		scalingGroup := grovecorev1beta1.PodCliqueScalingGroupConfig{
+			Name:         "prefill",
+			CliqueNames:  []string{"pworker"},
+			Replicas:     ptr.To(int32(1)),
+			MinAvailable: ptr.To(int32(1)),
+		}
+		if scalingGroupAutoscaled {
+			scalingGroup.ScaleConfig = scaleConfig()
+		}
+		pcs.Spec.Template.PodCliqueScalingGroupConfigs = []grovecorev1beta1.PodCliqueScalingGroupConfig{scalingGroup}
+		return pcs
+	}
+	newValidator := func(pcs *grovecorev1beta1.PodCliqueSet, operation admissionv1.Operation) *pcsValidator {
+		return newPCSValidator(pcs, operation, defaultTASConfig(),
+			groveconfigv1beta1.SchedulerConfiguration{
+				Profiles:           []groveconfigv1beta1.SchedulerProfile{{Name: groveconfigv1beta1.SchedulerNameKube}},
+				DefaultProfileName: string(groveconfigv1beta1.SchedulerNameKube),
+			}, nil, testutils.NewDefaultFakeRegistry())
+	}
+	collisionError := []testutils.ErrorMatcher{
+		{ErrorType: field.ErrorTypeInvalid, Field: "spec.template.podCliqueScalingGroups[0].name"},
+	}
+
+	t.Run("create", func(t *testing.T) {
+		testCases := []struct {
+			description            string
+			cliqueAutoscaled       bool
+			scalingGroupAutoscaled bool
+			errorMatchers          []testutils.ErrorMatcher
+		}{
+			{description: "both autoscaled is rejected", cliqueAutoscaled: true, scalingGroupAutoscaled: true, errorMatchers: collisionError},
+			{description: "only the clique autoscaled is allowed", cliqueAutoscaled: true},
+			{description: "only the scaling group autoscaled is allowed", scalingGroupAutoscaled: true},
+			{description: "neither autoscaled is allowed"},
+		}
+		for _, tc := range testCases {
+			t.Run(tc.description, func(t *testing.T) {
+				_, errs := newValidator(newPCS(tc.cliqueAutoscaled, tc.scalingGroupAutoscaled), admissionv1.Create).validate()
+				if tc.errorMatchers != nil {
+					testutils.AssertErrorMatches(t, errs, tc.errorMatchers)
+				} else {
+					assert.NoError(t, errs.ToAggregate())
+				}
+			})
+		}
+	})
+
+	t.Run("create with different names is allowed", func(t *testing.T) {
+		pcs := newPCS(true, true)
+		pcs.Spec.Template.PodCliqueScalingGroupConfigs[0].Name = "prefill-group"
+		_, errs := newValidator(pcs, admissionv1.Create).validate()
+		assert.NoError(t, errs.ToAggregate())
+	})
+
+	t.Run("update that adds the second scaleConfig is rejected", func(t *testing.T) {
+		v := newValidator(newPCS(true, true), admissionv1.Update)
+		_, errs := v.validate()
+		require.NoError(t, errs.ToAggregate())
+		err := v.validateUpdate(newPCS(true, false))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "spec.template.podCliqueScalingGroups[0].name")
+		assert.Contains(t, err.Error(), "HorizontalPodAutoscaler inference-<replica>-prefill")
+	})
+
+	t.Run("update of a PodCliqueSet that already had the collision is allowed", func(t *testing.T) {
+		v := newValidator(newPCS(true, true), admissionv1.Update)
+		_, errs := v.validate()
+		require.NoError(t, errs.ToAggregate())
+		assert.NoError(t, v.validateUpdate(newPCS(true, true)))
+	})
+
+	t.Run("update that removes one scaleConfig is allowed", func(t *testing.T) {
+		v := newValidator(newPCS(true, false), admissionv1.Update)
+		_, errs := v.validate()
+		require.NoError(t, errs.ToAggregate())
+		assert.NoError(t, v.validateUpdate(newPCS(true, true)))
+	})
+}
+
 func TestPodCliqueUpdateValidation(t *testing.T) {
 	testCases := []struct {
 		name           string

@@ -422,7 +422,55 @@ func (v *pcsValidator) validatePodCliqueScalingGroupConfigs(fldPath *field.Path)
 		}
 	}
 
+	// On update, validatePodCliqueSetTemplateSpecUpdate checks this against the old PodCliqueSet instead.
+	if v.operation == admissionv1.Create {
+		allErrs = append(allErrs, validateHPANameCollisions(v.pcs, nil, fldPath)...)
+	}
+
 	return allErrs
+}
+
+// validateHPANameCollisions rejects a PodCliqueScalingGroup that sets scaleConfig and has the same name as a PodClique
+// that also sets scaleConfig. The operator names the HorizontalPodAutoscaler of both <pcs>-<replica>-<name>, so the two
+// would overwrite each other's scale target on every sync, and only the one written last would be autoscaled.
+// If oldPCS is set, a collision that oldPCS already had is not reported, so that a PodCliqueSet admitted before this
+// check can still be updated, for example to remove one of the two scaleConfigs.
+func validateHPANameCollisions(pcs, oldPCS *grovecorev1beta1.PodCliqueSet, fldPath *field.Path) field.ErrorList {
+	allErrs := field.ErrorList{}
+	collisions := hpaNameCollisions(pcs)
+	if collisions.Len() == 0 {
+		return allErrs
+	}
+	alreadyColliding := sets.New[string]()
+	if oldPCS != nil {
+		alreadyColliding = hpaNameCollisions(oldPCS)
+	}
+	for i, scalingGroupConfig := range pcs.Spec.Template.PodCliqueScalingGroupConfigs {
+		if !collisions.Has(scalingGroupConfig.Name) || alreadyColliding.Has(scalingGroupConfig.Name) {
+			continue
+		}
+		allErrs = append(allErrs, field.Invalid(fldPath.Index(i).Child("name"), scalingGroupConfig.Name,
+			fmt.Sprintf("a PodClique with the same name also sets scaleConfig, and both would use the HorizontalPodAutoscaler %s-<replica>-%s; rename one of them or remove one of the scaleConfigs",
+				pcs.Name, scalingGroupConfig.Name)))
+	}
+	return allErrs
+}
+
+// hpaNameCollisions returns the names that both an autoscaled PodClique and an autoscaled PodCliqueScalingGroup of pcs use.
+func hpaNameCollisions(pcs *grovecorev1beta1.PodCliqueSet) sets.Set[string] {
+	autoscaledCliqueNames := sets.New[string]()
+	for _, cliqueTemplateSpec := range pcs.Spec.Template.Cliques {
+		if cliqueTemplateSpec != nil && cliqueTemplateSpec.Spec.ScaleConfig != nil {
+			autoscaledCliqueNames.Insert(cliqueTemplateSpec.Name)
+		}
+	}
+	collisions := sets.New[string]()
+	for _, scalingGroupConfig := range pcs.Spec.Template.PodCliqueScalingGroupConfigs {
+		if scalingGroupConfig.ScaleConfig != nil && autoscaledCliqueNames.Has(scalingGroupConfig.Name) {
+			collisions.Insert(scalingGroupConfig.Name)
+		}
+	}
+	return collisions
 }
 
 // validateTerminationDelay validates that terminationDelay is set and greater than zero.
@@ -729,6 +777,7 @@ func (v *pcsValidator) validatePodCliqueSetTemplateSpecUpdate(oldPCS *grovecorev
 	allErrs = append(allErrs, v.validatePodCliqueUpdate(oldPCS, fldPath.Child("cliques"))...)
 	allErrs = append(allErrs, apivalidation.ValidateImmutableField(v.pcs.Spec.Template.StartupType, oldPCS.Spec.Template.StartupType, fldPath.Child("cliqueStartupType"))...)
 	allErrs = append(allErrs, v.validatePodCliqueScalingGroupConfigsUpdate(oldPCS, fldPath.Child("podCliqueScalingGroups"))...)
+	allErrs = append(allErrs, validateHPANameCollisions(v.pcs, oldPCS, fldPath.Child("podCliqueScalingGroups"))...)
 	allErrs = append(allErrs, v.validateTopologyConstraintsUpdate(oldPCS)...)
 	allErrs = append(allErrs, apivalidation.ValidateImmutableField(v.pcs.Spec.Template.ResourceClaimTemplates, oldPCS.Spec.Template.ResourceClaimTemplates, fldPath.Child("resourceClaimTemplates"))...)
 	allErrs = append(allErrs, apivalidation.ValidateImmutableField(v.pcs.Spec.Template.ResourceSharing, oldPCS.Spec.Template.ResourceSharing, fldPath.Child("resourceSharing"))...)
