@@ -75,8 +75,8 @@ Kubernetes defines these semantics for containers (exit code), pods (`restartPol
 
 - Define two logical terminal states, `Succeeded` and `Failed`, for every Grove resource and every replica of a Grove resource, and surface them as status conditions.
 - Define a uniform termination policy on PCS, PCSG and PodClique with two scopes:
-  - **Resource scope:** an availability policy (`MinAvailableBreached` plus a breach tolerance) for long-running resources, or a completion policy (`MinSucceededAchieved`) for completion-aware resources.
-  - **Replica scope:** success and failure rules evaluated over the terminal states of the replica's children.
+  - **Resource scope:** an availability policy (`MinAvailableBreached` plus a breach tolerance) for long-running resources, or a completion policy (`MinSucceededAchieved`, with optional required replica indexes) for completion-aware resources.
+  - **Replica scope:** success and failure evaluation over the completed terminal states of all children of a replica, or a declared `target` subset of children.
 - Define resource-scope and replica-scope restart policies (`Always` or `Limit`, separately for success and failure) that apply only once the resource or replica is terminal, and a `Completed` signal that stops all restarts below a resource or replica whose restart limit is exhausted.
 - Split `MinAvailable` into `init.minReplicas` (gang scheduling), `rollingUpdate.minReplicas` (minimum update unit) and `termination.resource.availability.minReplicas` (availability floor).
 - Support completion-aware workloads by allowing `Never`/`OnFailure` pod restart policies.
@@ -124,7 +124,7 @@ The **ancestors** of a resource or replica are every resource and replica on the
 
 Two kinds of state are tracked at every level:
 
-- **Replica state** is derived from the terminal states of the replica's children, using the replica **success** and **failure** policies. If both are satisfied, the failure policy takes precedence. A PCLQ replica's state follows its pod's phase directly (rule 5b).
+- **Replica state** is derived from the completed terminal states of the replica's children — all children when `replica.target` is nil, or the children named in `replica.target` when set: the replica is `Succeeded` when all evaluated children have completed `Succeeded`, and `Failed` when any evaluated child has completed `Failed`. A PCLQ replica's state follows its pod's phase directly (rule 5b).
 - **Resource state** is derived from two conditions over its replicas:
   - `MinAvailableBreached`, from the availability policy;
   - `MinSucceededAchieved`, from the completion policy.
@@ -213,7 +213,7 @@ Then my pipeline can wait on a single `Completed` condition and read `Succeeded`
 
 #### Story 3: Leader-driven completion
 
-As a user running an MPI-style job in a PCSG, I want a replica to be `Succeeded` as soon as the leader PodClique succeeds, regardless of whether workers exit cleanly, and `Failed` as soon as the leader fails (`replica.success.rules: [{target: [leader]}]`, `replica.failure.rules: [{target: [leader]}]`).
+As a user running an MPI-style job in a PCSG, I want a replica to be `Succeeded` as soon as the leader PodClique succeeds, regardless of whether workers exit cleanly, and `Failed` as soon as the leader fails (`replica.target: [leader]`). For a single multi-replica PodClique where rank 0 coordinates the group, I want the PodClique to complete based on pod index 0 (`completion.mustSucceededIndexes: ["0"]`).
 
 #### Story 4: Keeping a failed replica for inspection
 
@@ -256,7 +256,7 @@ These rules are normative. The rest of this GREP refers to them by number, and [
 - **2d.** For a PCSG, a replica is one group of its member PCLQs, and its children are those PCLQs.
 - **2e.** For a PCS, a replica is one copy of the whole workload, and its children are its standalone PCLQs and its PCSGs.
 - **2f.** A resource's terminal state is defined by its availability and completion policies.
-- **2g.** A replica's terminal state is defined by its success and failure policies over its children.
+- **2g.** A replica's terminal state is derived from the completed terminal states of its children, optionally scoped by `replica.target`.
 - **2h.** There are two terminal states: `Succeeded` and `Failed`.
 - **2i.** A restart policy at resource or replica scope applies only once the resource or replica is terminal.
 - **2j.** A terminal resource or replica that restarts becomes non-terminal.
@@ -278,9 +278,9 @@ A resource's terminal state is derived from the `MinAvailableBreached` and `MinS
   - **3b.ii.** A completion-aware resource must not set `availability`.
   - **3b.iii.** A long-running resource must not set `completion`.
   - **3b.iv.** When `completion` is nil, `MinSucceededAchieved` is permanently `Unknown`.
-- **3c.** When at least `minSucceeded` replicas have completed `Succeeded`, `MinSucceededAchieved` is `True`.
+- **3c.** When at least `minSucceeded` replicas have completed `Succeeded` **and** every replica index listed in `mustSucceededIndexes` (if set) has completed `Succeeded`, `MinSucceededAchieved` is `True`.
   - **3c.i.** The resource then becomes `Succeeded`.
-- **3d.** When more than `spec.replicas − minSucceeded` replicas have completed `Failed`, `MinSucceededAchieved` is `False`.
+- **3d.** When more than `spec.replicas − minSucceeded` replicas have completed `Failed` **or** any replica index listed in `mustSucceededIndexes` (if set) has completed `Failed`, `MinSucceededAchieved` is `False`.
   - **3d.i.** The resource then becomes `Failed`.
 - **3e.** While the resource is not terminal, `MinSucceededAchieved` is `Unknown`.
 - **3f.** A terminal resource applies its resource restart policy.
@@ -291,11 +291,11 @@ A resource's terminal state is derived from the `MinAvailableBreached` and `MinS
 
 **4. Replica terminal states**
 
-A replica's terminal state is derived from the terminal states of its children.
+A replica's terminal state is derived from the completed terminal states of its children.
 
-- **4a.** A replica becomes terminal when the completed terminal states of its children satisfy its success or failure policy.
-  - **4a.i.** The success policy is a set of `And`/`Or` rules over children that must have completed `Succeeded`. If absent, all children must have completed `Succeeded`.
-  - **4a.ii.** The failure policy is a set of `And`/`Or` rules over children that must have completed `Failed`. If absent, one child that completed `Failed` is enough. If both policies are satisfied, the failure policy wins.
+- **4a.** A replica's evaluation set is all of its children when `replica.target` is nil, or the subset of children named by `replica.target` when non-nil (skipping scaled-to-zero children; an empty effective evaluation set never terminates the replica).
+  - **4a.i.** The replica becomes `Succeeded` when the evaluation set is non-empty and all children in it have completed `Succeeded`.
+  - **4a.ii.** The replica becomes `Failed` when any child in the evaluation set has completed `Failed`. Because each child has at most one terminal state (rule 2k), 4a.i and 4a.ii are mutually exclusive.
 - **4b.** A terminal replica does not count as available.
 - **4c.** A terminal replica applies its replica restart policy.
   - **4c.i.** Restarting immediately recreates all its children.
@@ -326,9 +326,9 @@ A replica's terminal state is derived from the terminal states of its children.
 **6. PodCliqueScalingGroups**
 
 - **6a.** A PCSG replica's parent resource is its PCSG. A PCSG's parent resource is the PCS, and its parent replica is its PCS replica.
-- **6b.** A PCSG replica's terminal state is derived from its member PCLQs:
-  - **6b.i.** a member PCLQ in terminal state `Succeeded` is evaluated against the PCSG replica success policy;
-  - **6b.ii.** a member PCLQ in terminal state `Failed` is evaluated against the PCSG replica failure policy.
+- **6b.** A PCSG replica's terminal state is derived from its member PCLQs (scoped to `replica.target` when set, or all member PCLQs when nil):
+  - **6b.i.** the replica becomes `Succeeded` when all evaluated member PCLQs have completed `Succeeded` (rule 4a.i);
+  - **6b.ii.** the replica becomes `Failed` when any evaluated member PCLQ has completed `Failed` (rule 4a.ii).
 - **6c.** A terminal PCSG replica does not count as available.
 - **6d.** A terminal PCSG replica applies the PCSG replica restart policy.
   - **6d.i.** Restarting immediately recreates all its member PCLQs.
@@ -343,9 +343,9 @@ A replica's terminal state is derived from the terminal states of its children.
 **7. PodCliqueSets**
 
 - **7a.** A PCS replica's parent resource is the PCS.
-- **7b.** A PCS replica's terminal state is derived from its standalone PCLQs and PCSGs:
-  - **7b.i.** a child in terminal state `Succeeded` is evaluated against the PCS replica success policy;
-  - **7b.ii.** a child in terminal state `Failed` is evaluated against the PCS replica failure policy.
+- **7b.** A PCS replica's terminal state is derived from its standalone PCLQs and PCSGs (scoped to `replica.target` when set, or all children when nil):
+  - **7b.i.** the replica becomes `Succeeded` when all evaluated children have completed `Succeeded` (rule 4a.i);
+  - **7b.ii.** the replica becomes `Failed` when any evaluated child has completed `Failed` (rule 4a.ii).
 - **7c.** A terminal PCS replica does not count as available.
 - **7d.** A terminal PCS replica applies the PCS replica restart policy.
   - **7d.i.** Restarting immediately recreates all its standalone PCLQs and PCSGs.
@@ -463,11 +463,19 @@ type AvailabilityPolicy struct {
 }
 
 type CompletionPolicy struct {
-	// MinSucceeded is the number (in [1, spec.replicas]), or percentage of spec.replicas rounded up
-	// (in [1%, 100%]), of replicas that must have completed Succeeded for the resource to succeed.
-	// Defaults to spec.replicas.
+	// MinSucceeded is the number (in [max(1, len(targeted)), spec.replicas]), or percentage of
+	// spec.replicas rounded up (in [1%, 100%], resolving to at least len(targeted)), of replicas
+	// that must have completed Succeeded for the resource to succeed.
+	// Defaults to the number of indexes targeted by MustSucceededIndexes when set, otherwise spec.replicas.
 	// +optional
 	MinSucceeded *intstr.IntOrString `json:"minSucceeded,omitempty"`
+	// MustSucceededIndexes names specific replica indexes that must complete Succeeded for the
+	// resource to succeed; if any listed index completes Failed, the resource fails immediately.
+	// Each entry is a non-negative integer ("0") or inclusive range ("0-2") within [0, spec.replicas-1],
+	// with no duplicates or overlapping ranges.
+	// +kubebuilder:validation:MinItems=1
+	// +optional
+	MustSucceededIndexes []string `json:"mustSucceededIndexes,omitempty"`
 }
 
 type RestartSpec struct {
@@ -491,15 +499,16 @@ type RestartPolicy struct {
 }
 
 type ReplicaTerminationSpec struct {
-	// Success is evaluated over children that have completed. Nil means all children must have
-	// completed Succeeded. Not allowed on a PodClique.
+	// Target restricts replica success and failure evaluation to the named subset of children
+	// (standalone clique and PCSG names for a PCS, member clique names for a PCSG).
+	// When nil, evaluation spans all children. When non-nil, it must be non-empty and contain
+	// unique child names. A replica becomes Succeeded when all evaluated children have completed
+	// Succeeded, and Failed when any evaluated child has completed Failed.
+	// Not allowed on a PodClique. Immutable after creation.
+	// +kubebuilder:validation:MinItems=1
+	// +listType=set
 	// +optional
-	Success *ReplicaTerminalPolicy `json:"success,omitempty"`
-	// Failure is evaluated over children that have completed. Nil means one child that completed
-	// Failed fails the replica. Not allowed on a PodClique.
-	// If both policies are satisfied, Failure takes precedence.
-	// +optional
-	Failure *ReplicaTerminalPolicy `json:"failure,omitempty"`
+	Target []string `json:"target,omitempty"`
 	// Restart is the replica restart policy, applied once a replica is terminal unless an ancestor is
 	// Completed. When the limit is exhausted, the replica's children get the grove.io/completed
 	// annotation. Outcomes default to Always on a long-running resource and to
@@ -507,31 +516,9 @@ type ReplicaTerminationSpec struct {
 	// +optional
 	Restart *RestartSpec `json:"restart,omitempty"`
 }
-
-type ReplicaTerminalPolicy struct {
-	// Operator combines Rules: Or is satisfied when any rule is satisfied, And when every rule is.
-	// Defaults to Or.
-	// +optional
-	Operator *RuleOperator `json:"operator,omitempty"`
-	// +kubebuilder:validation:MinItems=1
-	Rules []TerminalRule `json:"rules"`
-}
-
-// +kubebuilder:validation:Enum={And,Or}
-type RuleOperator string
-
-type TerminalRule struct {
-	// Target names children of the replica: clique and PCSG names for a PCS, member clique names
-	// for a PCSG.
-	// +kubebuilder:validation:MinItems=1
-	Target []string `json:"target"`
-	// Operator: And requires every target, Or requires any target. Defaults to And.
-	// +optional
-	Operator *RuleOperator `json:"operator,omitempty"`
-}
 ```
 
-A completion-aware PCS for batch inference (Stories 2 and 3). The `model` PCSG holds the 10 instances, and its replica policies target its member clique `leader`. CA resources default to no restarts, so a failed `worker` or `leader` PodClique completes at once and fails its PCSG replica, which retries up to 3 times:
+A completion-aware PCS for batch inference (Stories 2 and 3). The `model` PCSG holds the 10 instances, and `replica.target: [leader]` scopes each `model` replica's success and failure evaluation to its `leader` member clique. CA resources default to no restarts, so when `leader` completes `Failed` (whether from its own failure or after detecting a `worker` error), its `model` replica fails and retries up to 3 times; when `leader` completes `Succeeded`, the `model` replica succeeds regardless of worker exit state:
 
 ```yaml
 apiVersion: grove.io/v1beta2
@@ -553,9 +540,7 @@ spec:
             completion:
               minSucceeded: 80%
           replica:
-            success:
-              rules:
-                - target: [leader]
+            target: [leader]
             restart:
               onFailure: {policy: Limit, limit: 3}
     cliques:
@@ -571,7 +556,7 @@ spec:
           podSpec: {restartPolicy: Never, containers: [...]}
 ```
 
-The PCS declares `completion: {}` itself (one replica, `minSucceeded: 1`), because an LR PCS cannot succeed through CA children alone (see [Validation](#validation)). Its single replica succeeds when the `model` PCSG completes `Succeeded`, under the default success policy. The defaulting webhook fills in `completion: {}` on both cliques, because every descendant of a CA resource is CA.
+The PCS declares `completion: {}` itself (one replica, `minSucceeded: 1`), because an LR PCS cannot succeed through CA children alone (see [Validation](#validation)). Its single replica succeeds when the `model` PCSG completes `Succeeded`, under the default evaluation over all children (`target: nil`). The defaulting webhook fills in `completion: {}` on both cliques, because every descendant of a CA resource is CA.
 
 ### Status changes
 
@@ -600,7 +585,7 @@ Conditions:
 | `Succeeded` (new) | Terminal state `Succeeded` | Terminal state `Failed` | Not terminal |
 | `Completed` (new) | Terminal with the restart limit exhausted | Not terminal, restarting, or held by a completed ancestor | — |
 | `MinAvailableBreached` (existing) | Available replicas below `availability.minReplicas` | At or above it, or `availability` is nil (permanently False) | Not yet first scheduled (PodClique) or first available (PCSG, PCS), or update in progress (as today) |
-| `MinSucceededAchieved` (new) | Completed `Succeeded` replicas at least `minSucceeded` | Completed `Failed` replicas exceed `spec.replicas − minSucceeded` | Neither yet, or `completion` is nil (permanently Unknown) |
+| `MinSucceededAchieved` (new) | Completed `Succeeded` replicas at least `minSucceeded` and every index in `mustSucceededIndexes` (if set) completed `Succeeded` | Completed `Failed` replicas exceed `spec.replicas − minSucceeded` or any index in `mustSucceededIndexes` (if set) completed `Failed` | Neither yet, or `completion` is nil (permanently Unknown) |
 | `GangRestartInProgress` (new; generalizes `GangTerminationInProgress`) | A gang restart is in flight, until all replicas are recreated | Otherwise | — |
 
 Reasons:
@@ -619,7 +604,7 @@ Reasons:
 | `GangRestartInProgress` | `True` | `GangRestarting` |
 | `GangRestartInProgress` | `False` | `NotInProgress` |
 
-The condition messages carry the counts, for example "8/10 replicas succeeded (minSucceeded 8)".
+The condition messages carry the counts and any failed required indexes, for example `"8/10 replicas succeeded (minSucceeded 8)"` or `"required replica index 0 completed Failed"`.
 
 ### Per-replica state
 
@@ -740,21 +725,17 @@ If a pod vanishes without a trace — for example through force deletion (`--gra
 
 Applying the rules to the current controllers exposes several details the rules leave to the design. This GREP resolves them as follows.
 
-1. **Only completed children and replicas count.** Rules 3c, 3d and 4a count only completed terminal states. A terminal child that restarts becomes non-terminal again almost at once (rule 2j), so counting it would depend on reconcile timing, and two levels could restart for the same failure. A replica's success and failure policies therefore see a child resource as `Succeeded` or `Failed` only once it has `Completed=True`. Within one controller the order is explicit: in each reconcile, Grove first decides every replica restart, then evaluates the resource, so `MinSucceededAchieved` counts only completed replicas. Availability (rule 4b) still counts every terminal replica as unavailable.
+1. **Only completed children and replicas count.** Rules 3c, 3d and 4a count only completed terminal states. A terminal child that restarts becomes non-terminal again almost at once (rule 2j), so counting it would depend on reconcile timing, and two levels could restart for the same failure. Replica terminal-state evaluation therefore sees a child resource as `Succeeded` or `Failed` only once it has `Completed=True`. Within one controller the order is explicit: in each reconcile, Grove first decides every replica restart, then evaluates the resource, so `MinSucceededAchieved` counts only completed replicas. Availability (rule 4b) still counts every terminal replica as unavailable.
 2. **Checking the ancestors.** A controller reads at most three objects from its informer cache to check rules 3f.iii and 4c.iii: the resource itself (its `Completed` condition and Completed annotation), its PCSG for a member PCLQ, and its PCS. A completed PCS replica is visible below it through the Completed annotation on its PCSGs and standalone PCLQs, and a completed PCSG replica through the annotation on its member PCLQs. No controller needs to write to objects it does not own, except for the annotation on direct children.
 3. **External pod deletion is a replica failure.** Rule 5b.iii makes the PodClique replica `Failed`, and its `onFailure` policy decides whether the pod is recreated and whether a restart is consumed. This covers eviction, preemption and node loss. Grove's own deletions are excluded (see [Pod deletion attribution](#pod-deletion-attribution)). Deleting the pod of a replica that is already terminal or completed does not change its state.
-4. **PodClique replicas follow the pod phase only.** Rule 5b maps pod phases directly to replica states, so `replica.success` and `replica.failure` are rejected on a PodClique. A pod that ends in phase `Failed`, for example after an out-of-memory kill with `restartPolicy: Never`, makes the replica `Failed`.
+4. **PodClique replicas follow the pod phase only.** Rule 5b maps pod phases directly to replica states, so `replica.target` is rejected on a PodClique. A pod that ends in phase `Failed`, for example after an out-of-memory kill with `restartPolicy: Never`, makes the replica `Failed`. Requiring specific pod indexes to succeed for a PodClique as a whole is a resource-scope completion policy and uses `completion.mustSucceededIndexes` instead.
 5. **Unified child availability (LR and CA children).** A child resource's availability to its parent is defined uniformly by its mode:
    - **CA child:** counts as available unless it has completed `Failed`. A running or `Succeeded` CA child — including after `ttlAfterFinished` deletes its pods — therefore never reduces its LR parent's availability (see [Mixed-mode resources](#mixed-mode-resources)).
    - **LR child with `availability` set:** counts as available for `MinAvailableBreached` unless it is `Failed`, or its `MinAvailableBreached` is `True` or still in an awaiting state (clarification 15); `Unknown (UpdateInProgress)` still counts as available. For parent `availableReplicas` status counts and PCSG replica ready checks, the child must have at least `availability.minReplicas` ready replicas (while a PodClique's own `MinAvailableBreached` continues to count `readyOrStartingPods`, as today).
    - **LR child with `availability: nil`:** its own `MinAvailableBreached` is permanently `False`, while its parent evaluates both availability and `availableReplicas` against a ready threshold of `init.minReplicas`, so a child with zero ready pods does not falsely report as available.
 6. **`MinAvailableBreached` during updates.** A non-terminal resource may have `MinAvailableBreached=True` for up to `breachTolerance` (rule 3a.i). As today, the condition is `Unknown` with reason `UpdateInProgress` while an update is in progress, which suspends the tolerance timer. A resource that has not left its awaiting state (clarification 15) keeps its awaiting reason during an update, so the update does not count as its first availability.
-7. **Rule combination.** Combining operators work at two levels:
-   - within a rule, `operator` combines the targets and defaults to `And`;
-   - across rules, the policy-level `operator` combines the rules and defaults to `Or`, matching Kubernetes Job `successPolicy`.
-
-   With the defaults, `{A,B}` and `{X,Y}` read as "A and B succeeded, **or** X and Y succeeded". The `Or` default lets a failure policy list independent triggers, such as "leader failed" or "both workers failed".
-8. **Scaled-to-zero children** neither block the default success policy nor trigger the default failure policy. A PCLQ or PCSG at `replicas: 0` is skipped, consistent with today's `MinAvailableBreached` handling.
+7. **Scope and mutual exclusivity of `replica.target`.** Both success (all evaluated children completed `Succeeded`) and failure (any evaluated child completed `Failed`) operate over the same evaluation set: all children when `replica.target` is nil, or the listed children when non-nil. Because terminal states are sticky (rule 2k), success and failure are mutually exclusive — no precedence tie-breaker is needed. Children outside `replica.target` never trigger replica success or failure on their own, though they are still recreated when the replica restarts and deleted when its TTL expires.
+8. **Scaled-to-zero children** are skipped when forming a replica's evaluation set (both when `replica.target` is nil and when it is non-nil), consistent with today's `MinAvailableBreached` handling. They neither block replica success nor trigger replica failure. If skipping scaled-to-zero children leaves the evaluation set empty, the replica does not vacuously become `Succeeded` or `Failed`.
 9. **Restart limits are per replica index** for replica restarts and per resource for gang restarts. Counters reset when an ancestor restarts.
 10. **A gang restart supersedes replica restarts.** If a resource gang-restarts, replica restarts pending in the same reconcile are dropped and no replica restart is counted. Likewise, a child whose parent replica is being recreated is deleted, and its own restart is moot.
 11. **A completed resource or replica stops managing what is below it.** Its terminal descendants are held, and its non-terminal descendants keep running, without restarts, until an ancestor restart recreates them or the TTL deletes them. This is what Story 4 needs.
@@ -777,7 +758,7 @@ Defaulting materializes explicit values into the stored object, so `kubectl get 
 | `podSpec.restartPolicy` (PCLQ) | `Always` (only value allowed on new `v1beta2` objects) | `Never` (`Never` or `OnFailure` allowed) |
 | `availability` | nil (always set on objects converted from `v1alpha1` or `v1beta1`) | nil (required) |
 | `availability.minReplicas`, `breachTolerance` | `1` (on PCS, PCSG and PCLQ), `4h` | — |
-| `completion` | nil (it is what makes the resource LR) | `{minSucceeded: spec.replicas}`; also filled in on every descendant of a CA resource that omits it |
+| `completion` | nil (it is what makes the resource LR) | `{minSucceeded: spec.replicas}` when `mustSucceededIndexes` is nil, or `{minSucceeded: len(targeted)}` when `mustSucceededIndexes` is set; also filled in on every descendant of a CA resource that omits it |
 | `init.minReplicas` (PCSG and PCLQ only) | `availability.minReplicas` if set, else `1` | `spec.replicas` |
 | `rollingUpdate.minReplicas` (standalone PCLQ and PCSG only) | Under `Coherent`: `availability.minReplicas` if set, else `1`. Not allowed under other strategies | Under `Coherent`: `1` |
 | `rollingUpdate.maxUnavailable` (standalone PCLQ and PCSG only) | Resolved at runtime when nil: `rollingUpdate.minReplicas` under `Coherent`, `1` under `RollingRecreate` (as in PR #1017) | Same as LR |
@@ -791,17 +772,18 @@ Defaulting materializes explicit values into the stored object, so `kubectl get 
 
 - `1 ≤ availability.minReplicas ≤ init.minReplicas ≤ replicas`, and `1 ≤ rollingUpdate.minReplicas ≤ min(init.minReplicas, replicas)` on PCSG and PCLQ. On a PCS, `1 ≤ availability.minReplicas ≤ spec.replicas`. `replicas` is the template's, and these rules hold on every write. A live LR PodClique or PCSG can still be scaled below `init.minReplicas` or `rollingUpdate.minReplicas` through `/scale`, down to the scale guard's floor.
 - `autoScalingConfig.minReplicas ≥ availability.minReplicas`, or `≥ 1` when `availability` is nil (today it is `≥ minAvailable`).
-- `completion.minSucceeded` must be an integer in `[1, spec.replicas]` or a percentage in `[1%, 100%]`.
+- `completion.mustSucceededIndexes`, when non-nil, must be non-empty (`MinItems=1`); each entry must parse as a single non-negative decimal integer (`"i"`) or inclusive range (`"start-end"` with `start ≤ end`), every referenced index must lie in `[0, spec.replicas − 1]`, and no index may be duplicated or covered by overlapping ranges.
+- `completion.minSucceeded` must be an integer in `[max(1, len(targeted)), spec.replicas]` or a percentage in `[1%, 100%]` whose rounded-up value is at least `len(targeted)` (where `len(targeted)` is the number of replica indexes targeted by `completion.mustSucceededIndexes`, or `0` when nil).
 - The existing `RollingUpdateConfiguration` rules stay, with `minReplicas` taking the place of `minAvailable`:
   - `rollingUpdate` is rejected on a PodClique template that is a member of a PCSG.
   - `rollingUpdate.maxUnavailable` must be an integer `≥ 1` or a percentage in `[1%, 100%]`. There is no upper bound against `replicas` ([#884](https://github.com/ai-dynamo/grove/pull/884)): the live PodClique or PCSG is scaled independently of the template through `/scale`, and the controllers already cap disruption at the replicas that remain.
   - Under `Coherent`, the resolved `rollingUpdate.maxUnavailable` must be at least `rollingUpdate.minReplicas`. Admission resolves a percentage against the template's `spec.replicas`. Because a percentage changes with scaling, the controllers resolve it against the live `spec.replicas` and use `max(resolved maxUnavailable, effectiveMinReplicas)` at run time.
   - `rollingUpdate.minReplicas` is only allowed when `updateStrategy.type` is `Coherent`. It is rejected under `RollingRecreate` and under `OnDelete`, where all of `rollingUpdate` is rejected, as today.
 - `RestartPolicy.limit` is only allowed with `policy: Limit`, and must be `≥ 0`. `ttlAfterFinished` must be `≥ 0`.
-- `replica.success` and `replica.failure` are rejected on a PodClique.
-- `TerminalRule.target` entries must name existing children of the replica at that level.
+- `replica.target` is rejected on a PodClique.
+- When `replica.target` is non-nil on a PCS or PCSG, it must be non-empty (`MinItems=1`), contain no duplicates, and every entry must name an existing child of the replica at that level (standalone PodClique or PCSG names on a PCS; member PodClique names on a PCSG).
 - **Mode inheritance:** every descendant of a CA resource must be CA. Because the defaulting webhook fills in `completion` on descendants that omit it, this only rejects descendants that are explicitly LR, such as a PodClique with `podSpec.restartPolicy: Always`.
-- **An LR replica must not be able to succeed through CA children alone.** Grove evaluates the replica success policy with every CA child `Succeeded` and every LR child non-terminal, and rejects the spec if the policy is satisfied. Otherwise a completed warm-up would make a serving replica `Succeeded`, and the default `onSuccess: Always` would recreate it in a loop. The same check rejects an LR resource whose replicas have only CA children under the default success policy; such a resource should declare `completion` itself.
+- **An LR replica must not be able to succeed through CA children alone.** On an LR resource, the evaluation set (all children when `replica.target` is nil, or the children listed in `replica.target` when non-nil) must contain at least one LR child. Otherwise, once every CA child in scope completes `Succeeded`, the LR replica would become `Succeeded`, and the default `onSuccess: Always` would recreate it in a loop. An LR resource whose replicas have only CA children is rejected under this rule and should declare `completion` itself.
 - **A CA resource:**
   - rejects `availability`;
   - rejects `autoScalingConfig`/`scaleConfig`;
@@ -814,7 +796,7 @@ Defaulting materializes explicit values into the stored object, so `kubectl get 
   - **`availability.minReplicas`** is updated in place on every PodClique and PCSG of the template, including replicas that a `Coherent` update has not reached yet. No pod is restarted. `MinAvailableBreached` is evaluated against the new floor: raising it above what is available sets the condition `True`, and gang termination follows after `breachTolerance`. Lowering it can clear a breach.
   - **`rollingUpdate.minReplicas`** takes effect at the next `Coherent` update and is not part of any pod-template or generation hash, so changing it rolls no pods. It cannot be changed while a `Coherent` update is in progress, so that one update always uses one unit. For the same reason, `updateStrategy.type` cannot be changed away from `Coherent` while such an update is in progress.
   - Requests made through `v1alpha1` or `v1beta1` continue to expose only `minAvailable`; changing `minAvailable` updates all three fields together through conversion and triggers PCS replica recreation as in PR #1017.
-- **Immutable fields:** `completion` is immutable, and `spec.replicas` is immutable on CA resources. Adding or removing `availability` is rejected, because it switches gang termination on or off for the resource. Because `rollingUpdate.minReplicas` is only allowed under `Coherent`, a request that changes `updateStrategy.type` to `Coherent` may add it (otherwise the defaulting webhook fills it in), and a request that changes it away from `Coherent` must remove it.
+- **Immutable fields:** `completion` (including `minSucceeded` and `mustSucceededIndexes`), `replica.target`, and `spec.replicas` on CA resources are immutable. Adding or removing `availability` is rejected, because it switches gang termination on or off for the resource. Because `rollingUpdate.minReplicas` is only allowed under `Coherent`, a request that changes `updateStrategy.type` to `Coherent` may add it (otherwise the defaulting webhook fills it in), and a request that changes it away from `Coherent` must remove it.
 - **Mutable fields:** restart specs, `breachTolerance` and `ttlAfterFinished`. `rollingUpdate.maxUnavailable` and `rollingUpdate.progressDeadline` stay mutable, as in `v1beta1`.
 - **Scale guard:** on LR resources, `spec.replicas` must be `0` or `≥ availability.minReplicas` (today it is `≥ minAvailable`); when `availability` is nil, the floor is `1`, as for `autoScalingConfig.minReplicas`. On CA resources, `/scale` changes are rejected. When an LR resource is scaled below `init.minReplicas`, the anchor `PodGroup.minReplicas` is clamped to `min(init.minReplicas, replicas)`, base-anchor PCSG replica indices in `PodGangMap` are drained (and re-added on scale-out), and `startsAfter` dependency counts are clamped to live gang pod counts. When an LR component is scaled below `rollingUpdate.minReplicas`, a `Coherent` update clamps its effective MVU unit to `min(rollingUpdate.minReplicas, liveReplicas)` (see [Interaction with existing features](#interaction-with-existing-features)).
 
@@ -845,8 +827,8 @@ stateDiagram-v2
 |---|---|
 | created → `Pending` | The replica's children are created. Pods are schedule-gated until the PodGang exists. |
 | `Pending` → `Running` (ready) | The replica's children are available. |
-| `Pending` / `Running` → `Succeeded` (success) | The success policy is satisfied by children that have completed `Succeeded` (including when the replica was never ready, such as a fast batch pod exiting 0 or a leader succeeding early). For a PCLQ replica: the pod is in phase `Succeeded`. |
-| `Pending` / `Running` → `Failed` (failure) | The failure policy is satisfied by children that have completed `Failed` (including before the replica ever became ready, such as an init failure, a startup crash with `restartPolicy: Never`, an external pod deletion while pending, or a `warmup` failure); it takes precedence over the success policy. For a PCLQ replica: the pod is in phase `Failed`, or was deleted outside Grove. |
+| `Pending` / `Running` → `Succeeded` (success) | Every child in the evaluation set (`replica.target` when set, otherwise all children; non-empty after skipping scaled-to-zero children) has completed `Succeeded` (including when the replica was never ready, such as a fast batch pod exiting 0 or a leader succeeding early). For a PCLQ replica: the pod is in phase `Succeeded`. |
+| `Pending` / `Running` → `Failed` (failure) | Any child in the evaluation set (`replica.target` when set, otherwise all children) has completed `Failed` (including before the replica ever became ready, such as an init failure, a startup crash with `restartPolicy: Never`, an external pod deletion while pending, or a `warmup` failure). For a PCLQ replica: the pod is in phase `Failed`, or was deleted outside Grove. |
 | → `Recreating` (restart) | `onSuccess` or `onFailure` permits a restart and no ancestor is completed. The shard records `restartCount++` and `restartPhase: Deleting`, deletes the old children, transitions to `Creating`, and creates the new children. |
 | `Recreating` → `Pending` | All new children exist and `restartPhase` is cleared in the shard. |
 | → `Completed` (limit exhausted) | No restart is left. The shard records `terminalState` and `completedAt`, and the Completed annotation is set on live children. |
@@ -885,8 +867,8 @@ stateDiagram-v2
 | `InProgress` → `Breached` (breach) | LR only: `MinAvailableBreached=True`, evaluated only after the resource has been available once. |
 | `Breached` → `InProgress` (recovered) | Availability recovers within `breachTolerance`. |
 | `Breached` → `Failed` (tolerance exceeded) | `MinAvailableBreached` has been `True` for longer than `breachTolerance`. |
-| `InProgress` → `Succeeded` (minSucceeded met) | CA only: `MinSucceededAchieved=True`. |
-| `InProgress` → `Failed` (minSucceeded impossible) | CA only: `MinSucceededAchieved=False`. |
+| `InProgress` → `Succeeded` (minSucceeded met) | CA only: `MinSucceededAchieved=True` (at least `minSucceeded` completed `Succeeded` and every index in `mustSucceededIndexes`, if set, completed `Succeeded`). |
+| `InProgress` → `Failed` (minSucceeded impossible) | CA only: `MinSucceededAchieved=False` (more than `spec.replicas − minSucceeded` completed `Failed` or any index in `mustSucceededIndexes`, if set, completed `Failed`). |
 | → `GangRestarting` (restart) | `onSuccess` or `onFailure` permits a restart and no ancestor is completed. |
 | `GangRestarting` → `InProgress` | All replicas have been recreated. `restartCount` is incremented and replica counters are reset. |
 | → `Completed` (limit exhausted) | No restart is left. `Completed=True`. |
@@ -916,7 +898,7 @@ Each controller evaluates its own resource and replicas, and reads its direct ch
 
 Two signals cross levels, both written by the level that completes:
 
-- **Upwards**, a child's `Completed=True` together with its `Succeeded` condition, which feeds the parent replica's success and failure policies.
+- **Upwards**, a child's `Completed=True` together with its `Succeeded` condition, which feeds the parent replica's terminal-state evaluation.
 - **Downwards**, the `Completed` condition and the Completed annotation, which stop every restart below.
 
 A failure moves up one level each time a level completes, and stops at the first level that restarts:
@@ -961,7 +943,8 @@ if Completed=True:
         return
     # Within TTL window: keep HeldReplicas and RestartSuppressed events current for remaining replicas
     for each replica r that is not completed in its shard:
-        if r's completed children satisfy failurePolicy or successPolicy:
+        evalChildren = activeChildren(r, replica.target)   # all non-zero-replica children if target is nil, else listed subset
+        if any c in evalChildren completed Failed or (evalChildren non-empty and all c in evalChildren completed Succeeded):
             count r in HeldReplicas; emit RestartSuppressed (if newly held)
     requeue at CompletedAt + ttlAfterFinished
     return
@@ -981,8 +964,10 @@ for each replica r:
         create any missing children for r
         if all expected children exist: clear r.restartPhase
         continue
-    r.terminal = failurePolicy(completed children) ? Failed
-               : successPolicy(completed children) ? Succeeded : none
+    evalChildren = activeChildren(r, replica.target)
+    r.terminal = Failed    if any c in evalChildren completed Failed
+               : Succeeded if evalChildren non-empty and all c in evalChildren completed Succeeded
+               : none
     if r.terminal:
         if held:
             count r in HeldReplicas; emit RestartSuppressed (no restart)
@@ -996,7 +981,7 @@ for each replica r:
             else: requeue at r.completedAt + ttlAfterFinished
 
 availability: MinAvailableBreached from available (non-terminal, ready) replicas
-completion:   MinSucceededAchieved from completed replicas in shards
+completion:   MinSucceededAchieved from completed replicas in shards (minSucceeded counts + mustSucceededIndexes)
 resource.terminal = Failed    if MinAvailableBreached > breachTolerance or MinSucceededAchieved=False
                     Succeeded if MinSucceededAchieved=True
 if resource.terminal:
@@ -1042,7 +1027,7 @@ flowchart TD
 ```
 
 1. A `pworker` pod that fails or is deleted externally fails its PodClique replica, and the default `onFailure: Always` recreates the pod at once, as the PodClique does today.
-2. If replacements cannot become ready within `breachTolerance` (4h by default), `pworker` turns `Succeeded=False` and, with no restart left, `Completed=True`. Its PCSG replica fails under the default failure policy and restarts, recycling the whole group, as today's PCSG-replica gang termination does. The new member PCLQs start without the Completed condition.
+2. If replacements cannot become ready within `breachTolerance` (4h by default), `pworker` turns `Succeeded=False` and, with no restart left, `Completed=True`. Its PCSG replica fails under the default evaluation (`target: nil`) and restarts, recycling the whole group, as today's PCSG-replica gang termination does. The new member PCLQs start without the Completed condition.
 3. If the PCSG as a whole stays breached for longer than its tolerance, the PCSG completes `Failed`, and the PCS replica fails and is recreated, as today's PCS-replica gang termination does.
 4. The PCS has no availability policy, so its `Succeeded` condition stays `Unknown` for the life of the service.
 
@@ -1050,16 +1035,16 @@ With the LR default `Always` on `pworker` instead, step 2 would gang-restart onl
 
 ### Completion-aware lifecycle
 
-The `batch-infer` example from [API changes](#api-changes): a `model` PCSG of 10 replicas with `minSucceeded: 80%`, a success rule on `leader`, PCSG replica `onFailure: Limit 3`, and the CA default of no restarts everywhere else. The flow for one `model` replica `i`:
+The `batch-infer` example from [API changes](#api-changes): a `model` PCSG of 10 replicas with `minSucceeded: 80%`, `replica.target: [leader]`, PCSG replica `onFailure: Limit 3`, and the CA default of no restarts everywhere else. The flow for one `model` replica `i`:
 
 ```mermaid
 flowchart TD
-  W["worker pod exits non-zero or is evicted"] --> WQ["worker PCLQ completes Failed"]
-  WQ --> MF["model replica i Failed"]
+  LF["leader pod exits non-zero or is evicted"] --> LQF["leader PCLQ completes Failed"]
+  LQF --> MF["model replica i Failed"]
   MF -->|"restarts left"| MR["model replica i recreated"]
   MF -->|"limit 3 exhausted"| MC["model replica i completes Failed"]
-  L["leader pod exits 0"] --> LQ["leader PCLQ completes Succeeded"]
-  LQ --> MS["model replica i completes Succeeded"]
+  LS["leader pod exits 0"] --> LQS["leader PCLQ completes Succeeded"]
+  LQS --> MS["model replica i completes Succeeded"]
   MS --> G{"model PCSG"}
   MC --> G
   G -->|"8 completed Succeeded"| GS["model completes Succeeded"]
@@ -1068,10 +1053,10 @@ flowchart TD
   GF --> P
 ```
 
-1. A worker that exits non-zero, or is evicted, completes its PodClique replica as `Failed`. With no restart left at either scope, the `worker` PodClique completes `Failed` (`1 > 4 − 4`), which fails `model` replica `i` under the default failure policy.
-2. The `model` replica is retried up to 3 times, each time recreating its `leader` and `worker` PodCliques from scratch. Only after the fourth failure does it complete `Failed`.
-3. When the `leader` pod exits 0, the `leader` PodClique completes `Succeeded`, and the success rule completes `model` replica `i` as `Succeeded`, whether or not its workers have finished. Its remaining workers are deleted after the TTL (`0s`).
-4. Once 8 `model` replicas have completed `Succeeded`, the PCSG succeeds and becomes `Completed`. The 2 replicas still running are held, and the TTL deletes their PodCliques. The PCS replica then completes `Succeeded` under its default success policy, and so does the PCS, so `kubectl wait --for=condition=Completed` on the PCS returns.
+1. When the `leader` pod exits non-zero (for example on its own error or after detecting a `worker` error or disconnect) or is evicted, its PodClique replica completes `Failed`. With no restart left at either scope, the `leader` PodClique completes `Failed` (`1 > 1 − 1`), which fails `model` replica `i` because `leader` is in `replica.target`. A `worker` failure alone does not directly fail `model` replica `i` because `worker` is outside `replica.target`.
+2. The `model` replica is retried up to 3 times, each time recreating both its `leader` and `worker` PodCliques from scratch. Only after the fourth failure does it complete `Failed`.
+3. When the `leader` pod exits 0, the `leader` PodClique completes `Succeeded`. Because every child in `replica.target` (`[leader]`) has completed `Succeeded`, `model` replica `i` completes `Succeeded` regardless of whether its workers have finished. Its remaining workers are deleted after the TTL (`0s`).
+4. Once 8 `model` replicas have completed `Succeeded`, the PCSG succeeds and becomes `Completed`. The 2 replicas still running are held, and the TTL deletes their PodCliques. The PCS replica then completes `Succeeded` under its default evaluation (`target: nil`), and so does the PCS, so `kubectl wait --for=condition=Completed` on the PCS returns.
 5. Three completed `Failed` replicas make 8 successes impossible (`3 > 10 − 8`), so `MinSucceededAchieved` turns `False` and the PCSG fails immediately rather than waiting for the remaining replicas. The PCS replica and the PCS then complete `Failed`.
 
 ### Mixed-mode resources
@@ -1118,7 +1103,7 @@ spec:
 A CA child inside an LR parent follows these rules:
 
 - **Availability.** A CA child counts as available unless it has completed `Failed`, so a completed warm-up does not trip the parent's `MinAvailableBreached`.
-- **Terminal states.** A CA child that completes `Failed` fails the parent replica under the default failure policy, and the parent replica's restart takes over. A CA child that completes `Succeeded` never completes the parent replica, because validation forbids an LR replica from succeeding through CA children alone.
+- **Terminal states.** A CA child that completes `Failed` fails the parent replica when included in the evaluation set (the default when `replica.target` is nil), and the parent replica's restart takes over. A CA child that completes `Succeeded` never completes the parent replica, because validation requires at least one LR child in an LR replica's evaluation set.
 - **No re-runs while the parent runs.** The CA default `onSuccess: {policy: Limit, limit: 0}` completes a succeeded warm-up at once. If a user sets `onSuccess: Always` on a CA child of an LR parent, the child re-runs in a loop, because its parent replica never becomes terminal. Validation warns about this.
 - **Lifetime.** A completed CA child stays completed for the life of its parent replica, and runs again when the parent replica restarts, because the new PodClique starts without the Completed condition.
 - **Startup dependencies.** A `startsAfter` dependency (`CliqueStartupTypeExplicit`) or preceding clique under `CliqueStartupTypeInOrder` on a CA PodClique is met when that PodClique's `Succeeded` condition is `True`, not when its pods are ready. Its pods end as `Succeeded`, which is never ready. If the CA PodClique ends `Failed`, its dependents never start, and the parent replica fails and restarts.
@@ -1205,7 +1190,7 @@ A client waits for the outcome with `kubectl wait pcs/batch-infer --for=conditio
 
 | Event | Type | When |
 |---|---|---|
-| `ReplicaSucceeded` / `ReplicaFailed` | Normal / Warning | A replica becomes terminal. The message names the replica index, its restart count and the reason (the matched rule, such as `FailureRule[0]`, the pod phase, or an external deletion), plus the exit codes and reasons of failed containers |
+| `ReplicaSucceeded` / `ReplicaFailed` | Normal / Warning | A replica becomes terminal. The message names the replica index, its restart count and the reason (the failed child name(s), all evaluated children succeeded, the pod phase, or an external deletion), plus the exit codes and reasons of failed containers |
 | `ReplicaRestarted` | Normal | A replica restart is executed |
 | `ReplicaCompleted` | Warning / Normal | A replica's restart limit is exhausted |
 | `RestartSuppressed` | Normal | A terminal resource or replica is held because an ancestor is Completed |
@@ -1237,13 +1222,13 @@ A client waits for the outcome with `kubectl wait pcs/batch-infer --for=conditio
 - `v1alpha1` ↔ `v1beta2` and `v1beta1` ↔ `v1beta2` conversion: one case per row of the conversion table, including omitted fields (`minAvailable` → `1`, `terminationDelay` → `4h`), and round-trip fuzzing with `grove.io/v1beta2-conversion-data`.
 - Every validation rule listed above, including:
   - mode inheritance, the CA ban on `availability`, and the check that an LR replica cannot succeed through CA children alone;
-  - `completion.minSucceeded` bounds (`[1, spec.replicas]` and `[1%, 100%]`) and `spec.replicas` immutability on CA resources;
-  - rejection of replica policies on a PodClique;
+  - `completion.mustSucceededIndexes` parsing (single indexes and inclusive ranges, bounds `[0, spec.replicas − 1]`, non-empty when non-nil, duplicate/overlap rejection), `completion.minSucceeded` bounds (`[max(1, len(targeted)), spec.replicas]` and `[1%, 100%]` resolving to at least `len(targeted)`), default `minSucceeded = len(targeted)` when `mustSucceededIndexes` is set, and `spec.replicas` immutability on CA resources;
+  - `replica.target` validation: rejected on a PodClique; non-empty (`MinItems=1`), unique valid child names on PCS/PCSG; immutable; and at least one LR child in scope on an LR resource;
   - PCS-level `availability.minReplicas` in `[1, spec.replicas]`;
   - immutability;
   - scale-guard changes (including CA `/scale` rejection and LR scaling below `init.minReplicas` / `rollingUpdate.minReplicas`).
-- The rule evaluator: And/Or targets, And/Or across rules (including the `Or` default), failure precedence, scaled-to-zero children, and only completed children counted.
-- `MinSucceededAchieved` arithmetic with integer and percentage values, counting only completed replicas, including early failure.
+- Replica terminal-state evaluation: `replica.target == nil` (all children) vs non-nil subset, non-targeted child successes/failures ignored, scaled-to-zero children (including empty effective evaluation set never vacuously succeeding), and only completed children counted.
+- `MinSucceededAchieved` arithmetic with integer and percentage `minSucceeded` values plus `mustSucceededIndexes` (requiring both thresholds for `True`, early failure when either count exceeds `spec.replicas − minSucceeded` or any targeted index completes `Failed`), counting only completed replicas.
 - Restart suppression: a terminal resource or replica is held when any ancestor has `Completed=True` or the Completed annotation, at every depth, including `HeldReplicas` updates while a completed resource is within its TTL window.
 - `Succeeded`, `Completed`, and `GangRestartInProgress` transitions (including multi-reconcile gang restarts and `Pending` → `Failed`/`Succeeded` replica transitions), sticky terminal states, and frozen conditions while terminal.
 - RuntimeInfoShard accounting: shard index calculation (`index / 10000`), lazy shard creation, 2-phase `restartPhase` (`Deleting` → `Creating` → idle) crash recovery across Pods and deterministic-named member PCLQs / standalone PCLQs / PCSGs, counter reset on gang/ancestor restart, and clean TTL deletion with zero `Terminating` objects.
@@ -1267,7 +1252,8 @@ A client waits for the outcome with `kubectl wait pcs/batch-infer --for=conditio
 - **Completion-aware:**
   - success with `minSucceeded` below 100%;
   - early failure;
-  - a leader-only success rule;
+  - leader-only `replica.target: [leader]` (leader success completes the replica regardless of workers; worker failure alone does not fail the replica; leader failure fails and retries the replica);
+  - `completion.mustSucceededIndexes` on a multi-replica PodClique (e.g. `["0"]` completing the PodClique when pod 0 succeeds, and failing early when pod 0 fails);
   - the default of no restarts, and `Limit` exhaustion (verifying restart counts and terminal states in the RuntimeInfoShards and clean deletion after TTL with zero `Terminating` Pods/PCLQs);
   - an evicted pod fails its replica under the default;
   - resource `onSuccess: Always` re-runs the workload;
@@ -1351,9 +1337,9 @@ Phase 1 ships in a single release, building on `grove.io/v1beta1` (PR #946 / `v0
 #### Phase 2: Terminal states and restart policies (_Currently under review -- may undergo changes_)
 
 1. **API.** Add to `v1beta2`:
-   - `termination.resource.completion`;
+   - `termination.resource.completion` (including `minSucceeded` and `mustSucceededIndexes`);
    - `termination.resource.restart` and `termination.replica.restart`;
-   - `termination.replica.success` and `termination.replica.failure`;
+   - `termination.replica.target`;
    - `termination.ttlAfterFinished`;
    - the PCS-level `termination` section;
    - the three sharded runtime-info CRDs: `PodCliqueSetRuntimeInfoShard`, `PodCliqueScalingGroupRuntimeInfoShard`, and `PodCliqueRuntimeInfoShard`.
@@ -1361,9 +1347,9 @@ Phase 1 ships in a single release, building on `grove.io/v1beta1` (PR #946 / `v0
    Allow `podSpec.restartPolicy: Never` and `OnFailure` on CA PodCliques. All additions are optional, so `v1beta2` objects from Phase 1 are unaffected.
 2. **Defaulting and validation.** Implement [Defaults](#defaults) and [Validation](#validation):
    - per-mode restart defaults;
-   - `completion` filled in on descendants of a CA resource, and `ttlAfterFinished` inherited by descendants;
-   - mode inheritance, the CA ban on `availability`, `completion.minSucceeded` bounds (`[1, spec.replicas]` and `[1%, 100%]`), and `spec.replicas` immutability on CA resources (including `/scale` rejection);
-   - the check that an LR replica cannot succeed through CA children alone;
+   - `completion` filled in on descendants of a CA resource (with `minSucceeded` defaulting to `len(targeted)` when `mustSucceededIndexes` is set, else `spec.replicas`), and `ttlAfterFinished` inherited by descendants;
+   - mode inheritance, the CA ban on `availability`, `completion.mustSucceededIndexes` syntax/bounds/uniqueness, `completion.minSucceeded` bounds (`[max(1, len(targeted)), spec.replicas]` and `[1%, 100%]`), and `spec.replicas` immutability on CA resources (including `/scale` rejection);
+   - `replica.target` validation (rejected on PodClique; non-empty unique valid child names on PCS/PCSG; immutable; at least one LR child in scope on an LR resource);
    - PCS-level `availability.minReplicas` in `[1, spec.replicas]`;
    - backward-compatible handling of pre-existing `v1alpha1`/`v1beta1` non-`Always` `podSpec.restartPolicy` on LR objects;
    - the admission warnings.
@@ -1375,14 +1361,14 @@ Phase 1 ships in a single release, building on `grove.io/v1beta1` (PR #946 / `v0
    - Implement pod deletion attribution through `grove.io/deletion-reason` and `PodCliqueRuntimeInfoShard`.
 5. **Terminal-state evaluation.**
    - PodClique replicas follow the pod phase (including `Pending` → `Failed`/`Succeeded`), and an external deletion fails the replica.
-   - The replica rule evaluator (`And`/`Or`, failure precedence) runs over completed children only.
+   - Replica terminal-state evaluation over completed children (`replica.target == nil` evaluates all children; non-nil evaluates only the named subset; scaled-to-zero children skipped with empty-set guard).
    - `MinAvailableBreached` and breach tolerance at every level, including the PCS, using the unified child availability rule (clarifications 5 and 14).
-   - `MinSucceededAchieved` counts only completed replicas; `HeldReplicas` stays current during a completed resource's TTL window.
+   - `MinSucceededAchieved` evaluates both `minSucceeded` counts and `mustSucceededIndexes` over completed replicas in RuntimeInfoShards; `HeldReplicas` stays current during a completed resource's TTL window.
 6. **Long-running restarts.**
    - Replica and resource restart executors (with multi-reconcile `GangRestartInProgress`) that replace today's hard-wired gang termination (`gangterminate.go`) and the PCSG-replica recycle.
    - The executors are driven by restart policies and a child's `Completed` condition, with restart suppression by completed ancestors.
    - Objects converted from `v1alpha1` or `v1beta1`, and `v1beta2` objects created before Phase 2, get `resource.restart.onFailure: {policy: Limit, limit: 0}` below the PCS, so today's escalation is preserved. For the latter, this uses the controller fallback, the update-time defaulting and the one-time migrator described in [Migration from legacy fields](#migration-from-legacy-fields).
-7. **Completion-aware workloads.** End-to-end completion for CA PodCliques, PCSGs and PodCliqueSets: `Limit` restarts, `Completed`, and `ttlAfterFinished` clean deletion of children and managed objects (`PodGang`s, `PodGangMap`s, `HPA`s, `ResourceClaim`s) while the completed resource object is kept.
+7. **Completion-aware workloads.** End-to-end completion for CA PodCliques, PCSGs and PodCliqueSets (including `mustSucceededIndexes` and `replica.target`): `Limit` restarts, `Completed`, and `ttlAfterFinished` clean deletion of children and managed objects (`PodGang`s, `PodGangMap`s, `HPA`s, `ResourceClaim`s) while the completed resource object is kept.
 8. **Mixed mode.**
    - CA children inside LR parents.
    - `startsAfter` (`CliqueStartupTypeExplicit`) and `CliqueStartupTypeInOrder` on a CA PodClique wait for its `Succeeded` condition; update `operator/internal/controller/podcliqueset/components/role/role.go` to reconcile existing `Role` objects and grant `get`/`list`/`watch` on `grove.io` `podcliques`.
@@ -1401,13 +1387,15 @@ Phase 1 ships in a single release, building on `grove.io/v1beta1` (PR #946 / `v0
 - **A `phase` status field instead of conditions.** Kubernetes API conventions discourage new phase fields, because adding a phase value later breaks clients that switch on the set of known values. It was rejected in favour of the `Succeeded` and `Completed` conditions.
 - **A single `Succeeded` condition that turns `True`/`False` only when the outcome is final.** This would hide a restarting resource's terminal state from users and events. It was rejected in favour of a separate `Completed` condition.
 - **Parent precedence** (an earlier draft): a terminal child waits for its parent replica to decide whether the parent restarts instead. With uniform `Always` defaults this reproduces today's escalation, but it needs a restart-approval handshake between controllers and adds a parent reconcile to every restart. It was replaced by restart suppression through `Completed`, where escalation is chosen through restart limits.
+- **Separate `Success` and `Failure` `And`/`Or` rule policies on `ReplicaTerminationSpec`.** An earlier draft defined two nested `ReplicaTerminalPolicy` rule lists (`success` and `failure`) with two-level `And`/`Or` combinators and a failure-over-success precedence rule. That added a boolean DSL and cross-policy precedence edge cases for little practical gain over scoping both outcomes to a single `replica.target []string` subset (where "all in scope succeeded" and "any in scope failed" are naturally mutually exclusive). More expressive combinators can be added later if concrete workloads require them.
+- **Overloading `replica.target` on a PodClique with pod replica indexes.** On a PodClique, replica indexes (`0..spec.replicas-1`) identify Pods evaluated at resource scope, whereas `termination.replica` governs a single Pod and its restart policy. Mixing resource-scope indexes into `replica.target` would break scope symmetry with PCS/PCSG and conflict with `completion.minSucceeded` and `availability`. Putting index targeting on `CompletionPolicy.MustSucceededIndexes` keeps resource scope and replica scope cleanly separated and works uniformly across PodClique, PCSG, and PCS.
 - **Container-targeted PodClique replica rules.** Targeting containers would let a replica fail on its `main` container while a sidecar keeps running. Rule 5b derives the replica state from the pod phase only, so this was deferred.
 - **Wrap Kubernetes Jobs/JobSets for completion-aware workloads.** Jobs cannot express Grove's hierarchical gang scheduling, PodGangMap-based updates or topology constraints, and would split Grove into two APIs. It was rejected in line with Grove's "one API" goal.
 - **A single restart policy per resource, without a replica scope.** This cannot express "recycle one PCSG replica but give up on the PCS after N failures", which today's controllers already do implicitly. It was rejected.
 
 ## Appendix
 
-- Kubernetes Job [success policy](https://kubernetes.io/docs/concepts/workloads/controllers/job/#success-policy), [pod failure policy](https://kubernetes.io/docs/concepts/workloads/controllers/job/#pod-failure-policy) and [`ttlSecondsAfterFinished`](https://kubernetes.io/docs/concepts/workloads/controllers/ttlafterfinished/), which inspired the replica rules and TTL.
+- Kubernetes Job [success policy](https://kubernetes.io/docs/concepts/workloads/controllers/job/#success-policy) (`succeededIndexes` and `succeededCount`), [pod failure policy](https://kubernetes.io/docs/concepts/workloads/controllers/job/#pod-failure-policy) and [`ttlSecondsAfterFinished`](https://kubernetes.io/docs/concepts/workloads/controllers/ttlafterfinished/), which inspired `mustSucceededIndexes`, `minSucceeded`, and TTL.
 - [Knative condition conventions](https://github.com/knative/specs/blob/main/specs/serving/knative-api-specification-1.0.md#error-signalling) and [Tekton `TaskRun` status](https://tekton.dev/docs/pipelines/taskruns/#monitoring-execution-status), the precedent for a tri-state `Succeeded` condition.
 - [JobSet](https://jobset.sigs.k8s.io/) `successPolicy`/`failurePolicy`, which is the closest prior art for multi-level completion.
 - GREP-393 Coherent Rolling Updates, for the MVU and PodGangMap model reused here.
