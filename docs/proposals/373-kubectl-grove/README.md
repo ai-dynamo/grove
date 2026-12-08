@@ -20,7 +20,6 @@
     - [<code>events</code>](#events)
     - [<code>topology</code>](#topology)
     - [<code>version</code>](#version)
-  - [GPU Accounting](#gpu-accounting)
   - [Agent Skills](#agent-skills)
   - [RBAC](#rbac)
   - [Backward Compatibility](#backward-compatibility)
@@ -67,7 +66,6 @@ Coding agents can run kubectl, but the data is large and they lack Grove knowled
 - **Live views:** `--watch` and a Grove-aware `wait` are [Future Work](#future-work).
 - **Changes to Grove's APIs, operator or Helm chart.**
 - **Tooling for Grove contributors.**
-- **Fractional GPUs** (MIG, partitioned, shared): [Future Work](#future-work).
 
 ## Proposal
 
@@ -84,7 +82,7 @@ Coding agents can run kubectl, but the data is large and they lack Grove knowled
 |---|---|---|
 | `status [REF]` | What is unhealthy, and why? | Walks four kinds and virtual replicas; rolls up Pod reasons. |
 | `events [REF]` | What went wrong? | Needs UID matching across a subtree. |
-| `topology [LEVEL] --for REF` | Where did this workload land? Which Pods still need a node? | Joins PodClique membership, Pod assignments and topology labels. |
+| `topology REF [--level LEVEL]` | Where did this workload land? Which Pods still need a node? | Joins PodClique membership, Pod assignments and topology labels. |
 | `version` | Do CLI and operator match? Where is the source? | Only the binary knows its version. |
 
 | Skill | Use it to | Stories |
@@ -112,7 +110,7 @@ As an on-call engineer with read-only access to the workload namespace, I want t
 
 As a platform operator, I want to see which racks host my decode replicas after a node drain. Each replica’s leader and workers should share a rack.
 
-`kubectl grove topology rack --for pcsg/llm-serve-1-decode` shows the first replica’s leader and two workers in `rack-a1`. It lists the second replica’s three replacement Pods as awaiting placement. I can follow up with `events` for that replica to see what the scheduler reported.
+`kubectl grove topology pcsg/llm-serve-1-decode --level rack` shows the first replica’s leader and two workers in `rack-a1`. It lists the second replica’s three replacement Pods as awaiting placement. I can follow up with `events` for that replica to see what the scheduler reported.
 
 #### Story 3: Collecting diagnostics for a bug report
 
@@ -127,8 +125,7 @@ As a cluster operator, I want a redacted diagnostics bundle, so that I can file 
 - **Agents pay per token and vary between runs.** *Mitigation:* bounded [output](#output); skills narrow scope and filter with `jq`; [skill acceptance runs](#test-plan) on every skill or CLI change check accuracy.
 - **Cluster text is untrusted.** *Mitigation:* `kubectl-grove` never acts on it; skills treat it as data, never as commands; docs recommend read-only credentials for agents.
 - **Bundles may hold sensitive data.** The skill excludes Secrets and ConfigMaps and strips environment values. Logs, events and workload arguments can still contain sensitive values. It lists the collected files from `manifest.json` and prompts for local review before sharing.
-- **Workload GPU accounting is partial.** `status` warns when it cannot count a device ([GPU Accounting](#gpu-accounting)).
-- **Version skew.** Each installed skill records its release in a `GROVE_RELEASE` file ([Agent Skills](#agent-skills)). If that file is missing or its major.minor version differs from the CLI’s, the skill repeats the install instruction and continues. If the CLI and operator differ in major or minor version, the skill names the matching CLI release, continues and notes the mismatch ([version](#version)).
+- **Version skew.** Installing skills from the release tag matching the CLI keeps them aligned; if an expected JSON field is missing after a CLI upgrade, skills consult `kubectl grove <command> --schema` ([Agent Skills](#agent-skills)). If the CLI and operator differ in major or minor version, `version` warns and names the matching CLI release, and skills continue while noting the mismatch ([version](#version)).
 
 ## Design Details
 
@@ -182,7 +179,7 @@ For `status` and `events`, omitting the ref selects the namespace, or all namesp
 
 ### Commands
 
-Commands exit 0 on success, even with warnings, and 1 on any error. A missing permission is an error naming the verb, resource and scope, except in two cases, which only warn: unreadable DRA objects (GPU counts fall back to the device plugin) and unreadable operator Pods (`version` reports the operator as `unavailable`).
+Commands exit 0 on success, even with warnings, and 1 on any error. A missing permission is an error naming the verb, resource and scope, except for unreadable operator Pods, which only warn (`version` reports the operator as `unavailable`).
 
 The examples use this illustrative cluster:
 
@@ -218,24 +215,24 @@ Each row shows its worst descendant reason and how many Pods have it. A Pod's re
 
 A PCLQ whose Pods the API server rejects (for example, an invalid environment variable name) has no Pods to report. While Pods are missing and `status.lastErrors` has `ERR_CREATE_POD`, it gets `PodCreateFailed` for each missing Pod, so `status` blames it, not its gated siblings.
 
-READY is ready Pods for a PCLQ and Grove's `availableReplicas` for a PCS or PCSG, so a `Degraded` PCS can read `2/2`. GPUS is allocated/requested.
+READY is ready Pods for a PCLQ and Grove's `availableReplicas` for a PCS or PCSG, so a `Degraded` PCS can read `2/2`.
 
 Pods appear only under unhealthy PCLQs unless `--pods` is set. `--only-unhealthy` and `--depth N` (replica rows count as levels) count what they hide in `omitted`. Pretty output collapses levels with a single replica; JSON keeps every replica record.
 
-JSON: `namespace`; `groups[]` (`ref`, `parent`, `readyReplicas`, `replicas`, `gpusAllocated`, `gpusRequested`, `status`, `reason`, `count`); `pods[]` (`ref`, `parent`, `node`, `ready`, `gpusAllocated`, `gpusRequested`, `gang` from `grove.io/podgang`, `reason`); `reasons[]` (`reason`, `count`, `message`); `omitted` (`healthyGroups`, `healthyPods`, `belowDepthGroups`, `belowDepthPods`). With `-A`, `namespace` is `null` and each record carries its own.
+JSON: `namespace`; `groups[]` (`ref`, `parent`, `readyReplicas`, `replicas`, `status`, `reason`, `count`); `pods[]` (`ref`, `parent`, `node`, `ready`, `gang` from `grove.io/podgang`, `reason`); `reasons[]` (`reason`, `count`, `message`); `omitted` (`healthyGroups`, `healthyPods`, `belowDepthGroups`, `belowDepthPods`). With `-A`, `namespace` is `null` and each record carries its own.
 
 ```text
 $ kubectl grove status pcs/llm-serve -n inference --only-unhealthy
-NAME                                              KIND  READY  GPUS   STATUS                               NODE
-llm-serve                                         PCS   2/2    36/48  Degraded: Unschedulable (3 pods)
-└─ [1]                                                         12/24  Degraded: Unschedulable (3 pods)
-   └─ decode                                      PCSG  1/2    12/24  Degraded: Unschedulable (3 pods)
-      └─ [1]                                                   0/12   Unavailable: Unschedulable (3 pods)
-         ├─ leader                                PCLQ  0/1    0/4    Unavailable: Unschedulable (1 pod)
-         │  └─ llm-serve-1-decode-1-leader-x7k2p  Pod          0/4    Unschedulable                        <none>
-         └─ worker                                PCLQ  0/2    0/8    Unavailable: Unschedulable (2 pods)
-            ├─ llm-serve-1-decode-1-worker-m4q8z  Pod          0/4    Unschedulable                        <none>
-            └─ llm-serve-1-decode-1-worker-w9d4f  Pod          0/4    Unschedulable                        <none>
+NAME                                              KIND  READY  STATUS                               NODE
+llm-serve                                         PCS   2/2    Degraded: Unschedulable (3 pods)
+└─ [1]                                                         Degraded: Unschedulable (3 pods)
+   └─ decode                                      PCSG  1/2    Degraded: Unschedulable (3 pods)
+      └─ [1]                                                   Unavailable: Unschedulable (3 pods)
+         ├─ leader                                PCLQ  0/1    Unavailable: Unschedulable (1 pod)
+         │  └─ llm-serve-1-decode-1-leader-x7k2p  Pod          Unschedulable                        <none>
+         └─ worker                                PCLQ  0/2    Unavailable: Unschedulable (2 pods)
+            ├─ llm-serve-1-decode-1-worker-m4q8z  Pod          Unschedulable                        <none>
+            └─ llm-serve-1-decode-1-worker-w9d4f  Pod          Unschedulable                        <none>
 
 Reasons:
   Unschedulable (3 pods): pod group needs 12 nvidia.com/gpu within one rack; max free in any rack: 8
@@ -276,17 +273,18 @@ Events are retained only for the cluster's event TTL (default 1h); absence of ev
 #### `topology`
 
 ```text
-kubectl grove topology [LEVEL] --for REF [-t BINDING] [--in LEVEL=VALUE,...]
+kubectl grove topology REF [--level LEVEL] [-t BINDING]
 ```
 
-Select a PCS, PCSG, PCLQ or replica with `--for`. Resolve its PodCliques in the target namespace. List Pods using the selected `grove.io/podclique` label values, check their controller owner UIDs against those PodCliques, and skip terminal Pods. Get each distinct Node named by the remaining Pods and read its labels for the binding’s levels.
+Shows where a workload or replica (`pcs`, `pcsg`, `pclq`, or replica ref) landed across a ClusterTopologyBinding's levels, and lists Pods awaiting placement.
 
-Use the workload’s effective ClusterTopologyBinding by default. Use `-t/--topology` to inspect placement under another binding, with a warning if it differs from the workload’s. If the workload specifies none, use the only binding, ask for `-t` if several exist, or show placement by node if none exists.
-
-At the requested level, each row gives the PodClique, the domain and the count of assigned Pods. JSON includes the broader domain path so identically named racks in different blocks stay distinct. With no level, show placement by node with its full domain path. A missing level label appears as `(unlabeled)` (`null` in JSON). List Pods without a node by name and parent PodClique under **Awaiting placement**. The scheduler’s explanation, when available, appears in `events`.
+- **Binding:** uses the workload's effective ClusterTopologyBinding by default. `-t/--topology` inspects placement under another binding, with a warning if it differs from the workload's. If the workload specifies none, uses the only binding, asks for `-t` if several exist, or shows placement by node if none exists.
+- **Level:** with `--level LEVEL`, each row gives the PodClique, the domain and the count of assigned Pods; JSON includes the broader domain `path` so identically named racks in different blocks stay distinct. Without `--level`, shows placement by node with its full domain path. A missing level label appears as `(unlabeled)` (`null` in JSON).
+- **Awaiting placement:** lists Pods without a node by name and parent PodClique. The scheduler's explanation, when available, appears in `events`.
+- **Data:** resolves the target's PodCliques in the target namespace, lists Pods matching those PodCliques' `grove.io/podclique` labels (checking controller owner UIDs and skipping terminal Pods), and gets each distinct assigned Node by name to read its labels for the binding's levels.
 
 ```text
-$ kubectl grove topology rack --for pcsg/llm-serve-1-decode -n inference
+$ kubectl grove topology pcsg/llm-serve-1-decode --level rack -n inference
 PODCLIQUE                    ZONE    BLOCK    RACK     PODS
 llm-serve-1-decode-0-leader  zone-1  block-a  rack-a1  1
 llm-serve-1-decode-0-worker  zone-1  block-a  rack-a1  2
@@ -314,8 +312,6 @@ llm-serve-1-decode-1-worker  llm-serve-1-decode-1-worker-m4q8z, llm-serve-1-deco
 }
 ```
 
-`--in LEVEL=VALUE,...` filters placement rows to paths matching all the supplied broader levels. The list of Pods awaiting placement still covers the selected workload because those Pods have no domain yet.
-
 #### `version`
 
 ```text
@@ -341,24 +337,15 @@ Grove source    https://github.com/ai-dynamo/grove/archive/refs/tags/v0.6.0.tar.
                 git clone --depth 1 --branch v0.6.0 https://github.com/ai-dynamo/grove
 ```
 
-### GPU Accounting
-
-`status` reports whole GPUs allocated and requested by the selected workload and warns about skipped devices. Kubernetes has two ways to request GPUs, and a cluster can use both:
-
-- **Device plugin** (`nvidia.com/gpu`), the original and still most common: each Node advertises a GPU count that Pods request like CPU. `kubectl-grove` counts a Pod's effective request as the scheduler computes it (init containers, sidecars, Pod overhead).
-- **DRA** (`gpu.nvidia.com`), newer and GA since Kubernetes 1.34: drivers publish individual GPUs in ResourceSlices, and Pods claim them through ResourceClaims. `status` reads requests from the workload’s claims or their templates and allocations from claims. A claim shared by several Pods ([GREP-390](../390-hierarchical-resource-sharing/README.md)) counts once. DRA is read from `resource.k8s.io/v1` only; if that API is missing or unreadable, only device-plugin GPUs are counted.
-
-Workload totals include GPUs requested through either mechanism.
-
 ### Agent Skills
 
 Ask your agent to install the skills with the following instruction, including after a CLI upgrade.
 
-> Run `kubectl grove version`. From the `ai-dynamo/grove` release tag matching the CLI version, install `grove-debug`, `grove-topology` and `grove-diagnostics` from `.agents/skills/`. Write that tag to a `GROVE_RELEASE` file in each installed skill folder.
+> Run `kubectl grove version`. From the `ai-dynamo/grove` release tag matching the CLI version, install `grove-debug`, `grove-topology` and `grove-diagnostics` from `.agents/skills/`.
 
-Before it starts, each skill compares its `GROVE_RELEASE` with the CLI version. If the file is missing or the major.minor versions differ, it repeats the instruction above and continues, noting the mismatch.
+If a skill expects a JSON field that the installed CLI no longer prints, it runs `kubectl grove <command> --schema` to inspect the installed binary's output contract.
 
-Each skill carries a generated copy of the shared reference. Its source is `tools/kubectl-grove/skills/reference/`; `make generate` refreshes the copies, and `make check` fails if they are stale.
+Each skill carries a generated copy of the shared reference. Its source lives next to the skills in `.agents/skills/_grove-shared/` (with no `SKILL.md`, so agents do not load it as a skill); `make generate` refreshes the copies, and `make check` fails if they are stale.
 
 The shared reference covers:
 
@@ -371,7 +358,7 @@ It also explains rollout progress (`grove.io/pod-template-hash`, or the generati
 
 **`grove-debug`:** stuck or unhealthy workloads.
 
-1. Preflight: `kubectl grove version` (CLI present, skills release, operator version if readable) and the target. The CLI reports a missing Grove installation or permission, so the skill reads no CRDs. With namespace-only access the operator shows as `unavailable`, as expected.
+1. Preflight: `kubectl grove version` (CLI present, operator version if readable) and the target. The CLI reports a missing Grove installation or permission, so the skill reads no CRDs. With namespace-only access the operator shows as `unavailable`, as expected.
 2. `status REF --only-unhealthy`: the deepest unhealthy groups are the blockers.
 3. `events BLOCKER`.
 4. Dig in (logs, PodGangs, constraints, hashes); hand placement to `grove-topology`.
@@ -380,7 +367,7 @@ It also explains rollout progress (`grove.io/pod-template-hash`, or the generati
 **`grove-topology`** inspects binding health and workload placement.
 
 1. Look up the workload’s binding and its levels with `kubectl get ctb`. Check the CTB’s `SchedulerTopologyDrift` and the PCS’s `TopologyLevelsUnavailable` conditions.
-2. Run `kubectl grove topology LEVEL --for REF`. Compare each PodClique’s observed domains with the replica’s placement constraints.
+2. Run `kubectl grove topology REF --level LEVEL`. Compare each PodClique’s observed domains with the replica’s placement constraints.
 3. For Pods awaiting placement, consult `status` and `events` for the affected replica.
 
 **`grove-diagnostics`:** collect or analyze a bundle.
@@ -396,7 +383,7 @@ It also explains rollout progress (`grove.io/pod-template-hash`, or the generati
 
 | Command | Reads | Scope |
 |---|---|---|
-| `status` | PCS, PCSG, PCLQ, Pods; optional: ResourceClaims, ResourceClaimTemplates | Namespace, or all with `-A` |
+| `status` | PCS, PCSG, PCLQ, Pods | Namespace, or all with `-A` |
 | `events` | PCS, PCSG, PCLQ, Pods, PodGangs, `events.k8s.io` events | Namespace, or all with `-A` |
 | `topology` | PCS, PCSG, PCLQ and Pods for the selected workload | Target namespace |
 | `topology` | ClusterTopologyBindings (get/list), assigned Nodes (get by name) | Cluster |
@@ -415,7 +402,7 @@ It also explains rollout progress (`grove.io/pod-template-hash`, or the generati
 ### Dependencies
 
 - **Go:** cli-runtime, client-go, Grove's clients, cobra, a JSON Schema generator.
-- **Cluster:** Grove and `events.k8s.io/v1`. Workload GPU reporting with DRA uses `resource.k8s.io/v1` (Kubernetes 1.34+) and the NVIDIA DRA driver. ClusterTopologyBindings are optional.
+- **Cluster:** Grove and `events.k8s.io/v1`. ClusterTopologyBindings are optional.
 - **Distribution:** Krew plugin `grove` (latest only); Linux and macOS binaries on every Grove release, versioned with the operator. The three skills ship in the same release’s source tree.
 - **Location:** a Go module in `tools/kubectl-grove/` ([Open Questions](#open-questions)).
 
@@ -439,13 +426,13 @@ Use gaps exposed by these runs to decide what else v1 needs. For example, if the
 **Additional coverage**
 
 - **Unit:** fake clients, golden files, and JSON checked against each schema.
-- **Integration** on envtest covers clusters without Grove or DRA.
+- **Integration** on envtest covers clusters without Grove.
 - **PodGang events:** in an envtest fixture with Grove installed, create a PodGang with a Warning event and zero Pods. Its event must appear for its owning PCS and the matching replica, and be absent from a sibling replica’s results.
-- **End-to-end** on Grove's KWOK-based e2e cluster, with GPUs added to its nodes: broken workloads (real scheduling failures, simulated Pod failures) and a user with namespace-only RBAC.
+- **End-to-end** on Grove's KWOK-based e2e cluster: broken workloads (real scheduling failures, simulated Pod failures) and a user with namespace-only RBAC.
 - **Placement:** check per-PodClique counts across domains, unlabeled Nodes and Pods awaiting placement. Include an unrelated workload and verify the command succeeds with workload-namespace access, binding reads and `get` on the assigned Nodes only.
 - **Real workers:** image pull and crash loop failures against a real kubelet, which KWOK only simulates.
 - **Skill acceptance**, scripted and run on every skill or CLI change (outside CI, as it needs model access): curated broken workloads, including a stuck `Coherent` rollout, and replica placement scenarios, graded against the known cause or observed placement. Scan bundles for a canary environment value and excluded resources. Check that the skill lists the files from the manifest and prompts for local review before sharing.
-- **Scale:** a step in Grove's weekly Scale Test CI, on its KWOK scale cluster with GPU nodes and workloads added, records requests, latency and memory per command in the scale history.
+- **Scale:** a step in Grove's weekly Scale Test CI, on its KWOK scale cluster, records requests, latency and memory per command in the scale history.
 
 ### Graduation Criteria
 
@@ -497,13 +484,12 @@ N/A.
 
 - **Scheduler objects.** Should `events` follow PodGangs to [backend](../375-scheduler-backend-framework/README.md) PodGroups and Kueue Workloads?
 - **Grove-created ResourceClaims.** Include events of claims from [resource sharing](../390-hierarchical-resource-sharing/README.md)?
-- **Topology narrowing.** Proposed: `--in LEVEL=VALUE,...`. Alternatives: all-positional, or a nested tree with `--depth`.
 - **Module location.** Proposed: `tools/kubectl-grove/`. Use the empty `cli-plugin/` module instead, or remove it?
 
 ## Future Work
 
 - `--watch`, or a Grove-aware `wait`.
-- `topology --pods` to list the assigned Pods behind each placement count.
+- `topology --in LEVEL=VALUE,...` to filter placement rows to broader domains, and `topology --pods` to list the assigned Pods behind each placement count.
+- Workload GPU accounting in `status` (device plugin, DRA, and fractional GPUs such as MIG, partitioned and shared).
 - More event sources; a `--reason` filter.
 - A `schema` subcommand; resource-name completion.
-- MIG, partitioned and shared GPUs.
