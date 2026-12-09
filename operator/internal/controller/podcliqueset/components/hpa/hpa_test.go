@@ -17,6 +17,7 @@ package hpa
 import (
 	"context"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -67,6 +68,7 @@ func TestComputeExpectedHPAs(t *testing.T) {
 				Build(),
 			expected: []hpaInfo{
 				{
+					objectKey:               client.ObjectKey{Namespace: "default", Name: "test-pcs-0-test-clique-c"},
 					targetScaleResourceKind: constants.KindPodClique,
 					targetScaleResourceName: "test-pcs-0-test-clique",
 					scaleConfig: grovecorev1beta1.AutoScalingConfig{
@@ -93,6 +95,7 @@ func TestComputeExpectedHPAs(t *testing.T) {
 				Build(),
 			expected: []hpaInfo{
 				{
+					objectKey:               client.ObjectKey{Namespace: "default", Name: "test-pcs-0-test-sg-g"},
 					targetScaleResourceKind: constants.KindPodCliqueScalingGroup,
 					targetScaleResourceName: "test-pcs-0-test-sg",
 					scaleConfig: grovecorev1beta1.AutoScalingConfig{
@@ -103,7 +106,7 @@ func TestComputeExpectedHPAs(t *testing.T) {
 			},
 		},
 		{
-			name: "Both PodClique and PodCliqueScalingGroup HPAs",
+			name: "Both targets share a name",
 			pcs: testutils.NewPodCliqueSetBuilder("test-pcs", "default", pcsUID).
 				WithReplicas(1).
 				WithPodCliqueTemplateSpec(
@@ -114,7 +117,7 @@ func TestComputeExpectedHPAs(t *testing.T) {
 						Build(),
 				).
 				WithPodCliqueScalingGroupConfig(grovecorev1beta1.PodCliqueScalingGroupConfig{
-					Name:         "scaling-group",
+					Name:         "individual-clique",
 					Replicas:     ptr.To(int32(3)),
 					MinAvailable: ptr.To(int32(2)),
 					CliqueNames:  []string{"sg-clique"},
@@ -126,6 +129,7 @@ func TestComputeExpectedHPAs(t *testing.T) {
 				Build(),
 			expected: []hpaInfo{
 				{
+					objectKey:               client.ObjectKey{Namespace: "default", Name: "test-pcs-0-individual-clique-c"},
 					targetScaleResourceKind: constants.KindPodClique,
 					targetScaleResourceName: "test-pcs-0-individual-clique",
 					scaleConfig: grovecorev1beta1.AutoScalingConfig{
@@ -134,8 +138,9 @@ func TestComputeExpectedHPAs(t *testing.T) {
 					},
 				},
 				{
+					objectKey:               client.ObjectKey{Namespace: "default", Name: "test-pcs-0-individual-clique-g"},
 					targetScaleResourceKind: constants.KindPodCliqueScalingGroup,
-					targetScaleResourceName: "test-pcs-0-scaling-group",
+					targetScaleResourceName: "test-pcs-0-individual-clique",
 					scaleConfig: grovecorev1beta1.AutoScalingConfig{
 						MinReplicas: ptr.To(int32(1)),
 						MaxReplicas: 5,
@@ -150,9 +155,10 @@ func TestComputeExpectedHPAs(t *testing.T) {
 			r := &_resource{}
 			result := r.computeExpectedHPAs(tt.pcs, []int{0})
 
-			assert.Equal(t, len(tt.expected), len(result), "Number of HPAs should match")
+			require.Len(t, result, len(tt.expected), "Number of HPAs should match")
 
 			for i, expected := range tt.expected {
+				assert.Equal(t, expected.objectKey, result[i].objectKey)
 				assert.Equal(t, expected.targetScaleResourceKind, result[i].targetScaleResourceKind)
 				assert.Equal(t, expected.targetScaleResourceName, result[i].targetScaleResourceName)
 				assert.Equal(t, expected.scaleConfig, result[i].scaleConfig,
@@ -176,9 +182,9 @@ func TestComputeExpectedHPAsUsesSparseReplicaIndices(t *testing.T) {
 	got := (&_resource{}).computeExpectedHPAs(pcs, replicaIndices)
 
 	assert.Equal(t, []hpaInfo{
-		{replicaIndex: 0, objectKey: client.ObjectKey{Namespace: "default", Name: "test-pcs-0-worker"}, targetScaleResourceKind: constants.KindPodClique, targetScaleResourceName: "test-pcs-0-worker", scaleConfig: *pcs.Spec.Template.Cliques[0].Spec.ScaleConfig},
-		{replicaIndex: 2, objectKey: client.ObjectKey{Namespace: "default", Name: "test-pcs-2-worker"}, targetScaleResourceKind: constants.KindPodClique, targetScaleResourceName: "test-pcs-2-worker", scaleConfig: *pcs.Spec.Template.Cliques[0].Spec.ScaleConfig},
-		{replicaIndex: 4, objectKey: client.ObjectKey{Namespace: "default", Name: "test-pcs-4-worker"}, targetScaleResourceKind: constants.KindPodClique, targetScaleResourceName: "test-pcs-4-worker", scaleConfig: *pcs.Spec.Template.Cliques[0].Spec.ScaleConfig},
+		{replicaIndex: 0, objectKey: client.ObjectKey{Namespace: "default", Name: "test-pcs-0-worker-c"}, targetScaleResourceKind: constants.KindPodClique, targetScaleResourceName: "test-pcs-0-worker", scaleConfig: *pcs.Spec.Template.Cliques[0].Spec.ScaleConfig},
+		{replicaIndex: 2, objectKey: client.ObjectKey{Namespace: "default", Name: "test-pcs-2-worker-c"}, targetScaleResourceKind: constants.KindPodClique, targetScaleResourceName: "test-pcs-2-worker", scaleConfig: *pcs.Spec.Template.Cliques[0].Spec.ScaleConfig},
+		{replicaIndex: 4, objectKey: client.ObjectKey{Namespace: "default", Name: "test-pcs-4-worker-c"}, targetScaleResourceKind: constants.KindPodClique, targetScaleResourceName: "test-pcs-4-worker", scaleConfig: *pcs.Spec.Template.Cliques[0].Spec.ScaleConfig},
 	}, got)
 	assert.Equal(t, []int{0, 2, 4}, replicaIndices)
 }
@@ -443,6 +449,55 @@ func TestSyncHandlesUnlabeledHPAs(t *testing.T) {
 	}
 }
 
+func TestSyncValidatesSuffixedHPANameBeforeReplacingLegacyHPA(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name         string
+		replicaIndex int
+		wantLength   int
+	}{
+		{name: "63 characters fits", replicaIndex: 99999, wantLength: 63},
+		{name: "64 characters preserves existing HPA", replicaIndex: 100000, wantLength: 64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pcs := testutils.NewPodCliqueSetBuilder(strings.Repeat("a", 48), "default", pcsUID).
+				WithPodCliqueTemplateSpec(
+					testutils.NewPodCliqueTemplateSpecBuilder("worker").
+						WithScaleConfig(ptr.To(int32(1)), 3).
+						Build(),
+				).
+				Build()
+			hpa := hpaForPCSReplica(pcs, tc.replicaIndex)
+			suffixedKey := client.ObjectKeyFromObject(hpa)
+			require.Len(t, suffixedKey.Name, tc.wantLength)
+			hpa.Name = hpa.Spec.ScaleTargetRef.Name
+			hpa.Labels[apicommon.LabelAppNameKey] = hpa.Name
+			legacyKey := client.ObjectKeyFromObject(hpa)
+			cl := testutils.NewTestClientBuilder().WithObjects(hpa).Build()
+			operator := New(cl, cl.Scheme())
+
+			_, err := operator.Sync(t.Context(), logr.Discard(), pcs,
+				&pcssync.State{ExpectedReplicaIndices: []int{tc.replicaIndex}})
+
+			var existing autoscalingv2.HorizontalPodAutoscaler
+			if tc.wantLength == 64 {
+				var syncError *groveerr.GroveError
+				require.ErrorAs(t, err, &syncError)
+				assert.Equal(t, errCodeInvalidHPAName, syncError.Code)
+				require.NoError(t, cl.Get(t.Context(), legacyKey, &existing))
+				assert.True(t, apierrors.IsNotFound(cl.Get(t.Context(), suffixedKey, &existing)))
+				return
+			}
+			require.NoError(t, err)
+			assert.True(t, apierrors.IsNotFound(cl.Get(t.Context(), legacyKey, &existing)))
+			require.NoError(t, cl.Get(t.Context(), suffixedKey, &existing))
+			assert.Equal(t, legacyKey.Name, existing.Spec.ScaleTargetRef.Name)
+			assert.Equal(t, suffixedKey.Name, existing.Labels[apicommon.LabelAppNameKey])
+		})
+	}
+}
+
 func TestSyncPreservesHPATaskErrorCodes(t *testing.T) {
 	t.Parallel()
 
@@ -586,10 +641,11 @@ func TestBuildResource(t *testing.T) {
 }
 
 func hpaForPCSReplica(pcs *grovecorev1beta1.PodCliqueSet, pcsReplicaIndex int) *autoscalingv2.HorizontalPodAutoscaler {
-	hpaName := apicommon.GeneratePodCliqueName(
+	targetName := apicommon.GeneratePodCliqueName(
 		apicommon.ResourceNameReplica{Name: pcs.Name, Replica: pcsReplicaIndex},
 		"worker",
 	)
+	hpaName := targetName + "-c"
 	return &autoscalingv2.HorizontalPodAutoscaler{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      hpaName,
@@ -605,7 +661,7 @@ func hpaForPCSReplica(pcs *grovecorev1beta1.PodCliqueSet, pcsReplicaIndex int) *
 			ScaleTargetRef: autoscalingv2.CrossVersionObjectReference{
 				APIVersion: grovecorev1beta1.SchemeGroupVersion.String(),
 				Kind:       constants.KindPodClique,
-				Name:       hpaName,
+				Name:       targetName,
 			},
 			MinReplicas: new(int32(1)),
 			MaxReplicas: 3,
