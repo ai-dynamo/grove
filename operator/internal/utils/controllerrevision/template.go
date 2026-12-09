@@ -15,15 +15,12 @@
 package controllerrevision
 
 import (
-	"context"
 	"fmt"
 
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 
 	appsv1 "k8s.io/api/apps/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/lru"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -34,20 +31,6 @@ const decodedTemplateCacheSize = 256
 // decodedTemplates memoizes decoded templates by ControllerRevision UID. The data of a ControllerRevision is
 // immutable, so an entry never goes stale.
 var decodedTemplates = lru.New(decodedTemplateCacheSize)
-
-// GetTemplate returns the template stored in the named ControllerRevision of the PodCliqueSet.
-// It returns a NotFound error when the revision does not exist or is not controlled by the PodCliqueSet.
-// The returned template is shared, so callers must not mutate it. It holds only the fields NormalizeTemplate keeps.
-func GetTemplate(ctx context.Context, reader client.Reader, pcs metav1.Object, name string) (*grovecorev1beta1.PodCliqueSetTemplateSpec, error) {
-	revision := &appsv1.ControllerRevision{}
-	if err := reader.Get(ctx, client.ObjectKey{Namespace: pcs.GetNamespace(), Name: name}, revision); err != nil {
-		return nil, err
-	}
-	if !metav1.IsControlledBy(revision, pcs) {
-		return nil, apierrors.NewNotFound(appsv1.Resource("controllerrevisions"), name)
-	}
-	return Template(revision)
-}
 
 // Template returns the template stored in the revision. The returned template is shared, so callers must not
 // mutate it. It holds only the fields NormalizeTemplate keeps.

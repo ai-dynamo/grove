@@ -15,7 +15,6 @@
 package component
 
 import (
-	"context"
 	"fmt"
 	"slices"
 	"strings"
@@ -25,77 +24,233 @@ import (
 	"github.com/ai-dynamo/grove/operator/internal/utils/controllerrevision"
 	k8sutils "github.com/ai-dynamo/grove/operator/internal/utils/kubernetes"
 
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	appsv1 "k8s.io/api/apps/v1"
 	"k8s.io/utils/ptr"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// ResolvePodTemplateHash returns the pod-template-hash label of a PodClique of cliqueName built from template.
-// existing is the existing PodClique of the same clique, or nil. A hash of existing is kept when the clique has the
-// same pod template in the revision of that hash and in template. Two hashes are tried, in order:
-//   - The hash every Pod converged to, in a revision of the generation they converged to. It replaces no Pod.
-//   - The label hash, in the revision on the revision label.
+// PodTemplateHashResolutionReason describes how ResolvePodTemplateHash chose its returned hash.
+type PodTemplateHashResolutionReason string
+
+const (
+	// PodTemplateHashReasonComputed indicates no revision comparison was needed because the PodClique is new
+	// or the freshly computed hash already matches its existing hash.
+	PodTemplateHashReasonComputed PodTemplateHashResolutionReason = "Computed"
+	// PodTemplateHashReasonPreserved indicates an existing hash was kept because the clique's pod template in
+	// the recorded ControllerRevision semantically equals the target template.
+	PodTemplateHashReasonPreserved PodTemplateHashResolutionReason = "Preserved"
+	// PodTemplateHashReasonTemplateChanged indicates the recorded ControllerRevision(s) were inspected and the
+	// clique's pod template semantically differs from the target template, so a freshly computed hash is used.
+	PodTemplateHashReasonTemplateChanged PodTemplateHashResolutionReason = "TemplateChanged"
+	// PodTemplateHashReasonLegacyFallback indicates the existing PodClique has no recorded ControllerRevision
+	// metadata (adopted from an operator without ControllerRevisions), so a freshly computed hash is used.
+	PodTemplateHashReasonLegacyFallback PodTemplateHashResolutionReason = "LegacyFallback"
+	// PodTemplateHashReasonHistoryUnavailableFallback indicates the existing PodClique recorded revision
+	// metadata, but the referenced ControllerRevision could not be resolved from controllerRevisions (for
+	// example, deleted or missing its generation-hash annotation on a legacy PodClique without
+	// Status.CurrentRevision). Grove falls back to best-effort recomputation instead of returning an error so
+	// updates are not deadlocked; if hash computation changed since the Pods were created, this fallback can
+	// replace Pods that already run the target template.
+	PodTemplateHashReasonHistoryUnavailableFallback PodTemplateHashResolutionReason = "HistoryUnavailableFallback"
+)
+
+// PodTemplateHashResolution is the result of ResolvePodTemplateHash.
+type PodTemplateHashResolution struct {
+	// Hash is the resolved pod-template-hash label value.
+	Hash string
+	// Reason distinguishes confirmed template changes from legacy adoption and unavailable revision history.
+	Reason PodTemplateHashResolutionReason
+}
+
+// PCSGPodTemplateHashResolution is the result of ResolvePCSGPodTemplateHashes.
+type PCSGPodTemplateHashResolution struct {
+	// HashByClique maps each member clique name to the shared pod-template-hash target across all PCSG replicas.
+	HashByClique map[string]string
+	// HistoryUnavailableCliques lists clique names where recorded revision history could not be resolved and
+	// best-effort recomputation was used.
+	HistoryUnavailableCliques []string
+}
+
+// cliqueRevisionComparison is the outcome of comparing a clique's target template with a recorded revision.
+type cliqueRevisionComparison int
+
+const (
+	cliqueRevisionUnrecorded cliqueRevisionComparison = iota
+	cliqueRevisionUnchanged
+	cliqueRevisionChanged
+	cliqueRevisionHistoryUnavailable
+)
+
+// ResolvePodTemplateHash returns the pod-template-hash label of a PodClique of cliqueName built from
+// targetPCSTemplate, along with the reason that hash was chosen. controllerRevisions is the PCS's revision
+// history loaded once by the caller; this function performs no API calls. existingPCLQ is the existing
+// PodClique of the same clique, or nil for a new PodClique.
 //
-// Pods are then kept when the hash function changes, as a dependency upgrade can cause, and when an update is
-// rolled back before it replaced them. Otherwise the hash is computed.
-func ResolvePodTemplateHash(ctx context.Context, reader client.Reader, pcs *grovecorev1beta1.PodCliqueSet, template *grovecorev1beta1.PodCliqueSetTemplateSpec, cliqueName string, existing *grovecorev1beta1.PodClique) (string, error) {
-	cliqueTemplate := findCliqueTemplate(template, cliqueName)
+// An existing hash is kept when the clique has the same pod template in the revision of that hash and in
+// targetPCSTemplate. Two hashes are tried, in order:
+//   - The converged hash (Status.CurrentPodTemplateHash), checked against Status.CurrentRevision (falling back
+//     to matching Status.CurrentPodCliqueSetGenerationHash against controllerRevisions for legacy PodCliques
+//     without Status.CurrentRevision). Checking the converged hash first keeps running Pods when an update is
+//     rolled back before replacing them, and prefers the hash the Pods actually run over a
+//     differently-computed label hash for an equivalent template.
+//   - The label hash (Labels[LabelPodTemplateHash]), checked against Labels[LabelPodCliqueSetRevision]. This
+//     preserves Pods that already moved to an in-progress update when a subsequent edit leaves this clique's
+//     template unchanged.
+//
+// Missing revision history is explicitly distinguished from a confirmed template change and from legacy
+// adoption via PodTemplateHashResolution.Reason. When recorded revision history is unavailable, best-effort
+// recomputation is used so updates are not deadlocked; if hash computation changed since the Pods were
+// created, those Pods may be replaced.
+func ResolvePodTemplateHash(
+	controllerRevisions []appsv1.ControllerRevision,
+	targetPCSTemplate *grovecorev1beta1.PodCliqueSetTemplateSpec,
+	cliqueName string,
+	existingPCLQ *grovecorev1beta1.PodClique,
+) (PodTemplateHashResolution, error) {
+	cliqueTemplate := FindPodCliqueTemplateSpecByName(targetPCSTemplate, cliqueName)
 	if cliqueTemplate == nil {
-		return "", fmt.Errorf("pod clique template not found for cliqueName: %s", cliqueName)
+		return PodTemplateHashResolution{}, fmt.Errorf("pod clique template not found for cliqueName: %s", cliqueName)
 	}
-	computedHash := ComputePCLQPodTemplateHash(cliqueTemplate, template.PriorityClassName)
-	if existing == nil {
-		return computedHash, nil
+	computedPodTemplateHash := ComputePCLQPodTemplateHash(cliqueTemplate, targetPCSTemplate.PriorityClassName)
+	if existingPCLQ == nil {
+		return PodTemplateHashResolution{Hash: computedPodTemplateHash, Reason: PodTemplateHashReasonComputed}, nil
 	}
-	convergedHash := ptr.Deref(existing.Status.CurrentPodTemplateHash, "")
-	convergedGeneration := ptr.Deref(existing.Status.CurrentPodCliqueSetGenerationHash, "")
-	if convergedHash == computedHash {
-		return computedHash, nil
+	convergedPodTemplateHash := ptr.Deref(existingPCLQ.Status.CurrentPodTemplateHash, "")
+	if convergedPodTemplateHash == computedPodTemplateHash {
+		return PodTemplateHashResolution{Hash: computedPodTemplateHash, Reason: PodTemplateHashReasonComputed}, nil
 	}
-	if convergedHash != "" && convergedGeneration != "" {
-		revisions, err := controllerrevision.ListOwned(ctx, reader, pcs)
+	historyUnavailable := false
+	confirmedChanged := false
+	if convergedPodTemplateHash != "" {
+		comparison, err := compareCliqueWithConvergedRevision(controllerRevisions, targetPCSTemplate, cliqueName, existingPCLQ)
 		if err != nil {
-			return "", fmt.Errorf("could not list ControllerRevisions of PodCliqueSet %v: %w", client.ObjectKeyFromObject(pcs), err)
+			return PodTemplateHashResolution{}, err
 		}
-		if revision := controllerrevision.FindByGenerationHash(revisions, convergedGeneration); revision != nil {
-			keep, err := isCliqueUnchangedInRevision(ctx, reader, pcs, template, cliqueName, revision.Name)
-			if err != nil || keep {
-				return convergedHash, err
+		switch comparison {
+		case cliqueRevisionUnchanged:
+			return PodTemplateHashResolution{Hash: convergedPodTemplateHash, Reason: PodTemplateHashReasonPreserved}, nil
+		case cliqueRevisionChanged:
+			confirmedChanged = true
+		case cliqueRevisionHistoryUnavailable:
+			historyUnavailable = true
+		}
+	}
+	labelPodTemplateHash := existingPCLQ.Labels[apicommon.LabelPodTemplateHash]
+	if labelPodTemplateHash != "" && labelPodTemplateHash != computedPodTemplateHash {
+		labelRevision := existingPCLQ.Labels[apicommon.LabelPodCliqueSetRevision]
+		if labelRevision != "" {
+			comparison, err := compareCliqueWithNamedRevision(controllerRevisions, targetPCSTemplate, cliqueName, labelRevision)
+			if err != nil {
+				return PodTemplateHashResolution{}, err
+			}
+			switch comparison {
+			case cliqueRevisionUnchanged:
+				return PodTemplateHashResolution{Hash: labelPodTemplateHash, Reason: PodTemplateHashReasonPreserved}, nil
+			case cliqueRevisionChanged:
+				confirmedChanged = true
+			case cliqueRevisionHistoryUnavailable:
+				historyUnavailable = true
 			}
 		}
 	}
-	labelHash := existing.Labels[apicommon.LabelPodTemplateHash]
-	if labelHash == "" || labelHash == computedHash {
-		return computedHash, nil
+	if historyUnavailable {
+		return PodTemplateHashResolution{Hash: computedPodTemplateHash, Reason: PodTemplateHashReasonHistoryUnavailableFallback}, nil
 	}
-	keep, err := isCliqueUnchangedInRevision(ctx, reader, pcs, template, cliqueName, existing.Labels[apicommon.LabelPodCliqueSetRevision])
-	if err != nil || keep {
-		return labelHash, err
+	if confirmedChanged {
+		return PodTemplateHashResolution{Hash: computedPodTemplateHash, Reason: PodTemplateHashReasonTemplateChanged}, nil
 	}
-	return computedHash, nil
+	if (convergedPodTemplateHash != "" && convergedPodTemplateHash != computedPodTemplateHash) ||
+		(labelPodTemplateHash != "" && labelPodTemplateHash != computedPodTemplateHash) {
+		return PodTemplateHashResolution{Hash: computedPodTemplateHash, Reason: PodTemplateHashReasonLegacyFallback}, nil
+	}
+	return PodTemplateHashResolution{Hash: computedPodTemplateHash, Reason: PodTemplateHashReasonComputed}, nil
 }
 
-// isCliqueUnchangedInRevision reports whether the named clique has the same pod template in the named revision and
-// in template. An empty or missing revision counts as changed.
-func isCliqueUnchangedInRevision(ctx context.Context, reader client.Reader, pcs *grovecorev1beta1.PodCliqueSet, template *grovecorev1beta1.PodCliqueSetTemplateSpec, cliqueName, revisionName string) (bool, error) {
-	if revisionName == "" {
-		return false, nil
+// compareCliqueWithConvergedRevision compares cliqueName in targetPCSTemplate against the ControllerRevision
+// that existingPCLQ converged to. It looks up Status.CurrentRevision directly in controllerRevisions when
+// populated, and falls back to matching Status.CurrentPodCliqueSetGenerationHash for legacy PodCliques.
+func compareCliqueWithConvergedRevision(
+	controllerRevisions []appsv1.ControllerRevision,
+	targetPCSTemplate *grovecorev1beta1.PodCliqueSetTemplateSpec,
+	cliqueName string,
+	existingPCLQ *grovecorev1beta1.PodClique,
+) (cliqueRevisionComparison, error) {
+	if existingPCLQ.Status.CurrentRevision != "" {
+		return compareCliqueWithNamedRevision(controllerRevisions, targetPCSTemplate, cliqueName, existingPCLQ.Status.CurrentRevision)
 	}
-	revisionTemplate, err := controllerrevision.GetTemplate(ctx, reader, pcs, revisionName)
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			return false, nil
+	convergedPCSGenerationHash := ptr.Deref(existingPCLQ.Status.CurrentPodCliqueSetGenerationHash, "")
+	if convergedPCSGenerationHash == "" || len(controllerRevisions) == 0 {
+		return cliqueRevisionUnrecorded, nil
+	}
+	matchedRevision := controllerrevision.FindByGenerationHash(controllerRevisions, convergedPCSGenerationHash)
+	if matchedRevision == nil {
+		// A PodClique with neither Status.CurrentRevision nor LabelPodCliqueSetRevision has never been adopted
+		// into revisions (legacy object created by a pre-revision operator).
+		if existingPCLQ.Labels[apicommon.LabelPodCliqueSetRevision] == "" {
+			return cliqueRevisionUnrecorded, nil
 		}
-		return false, fmt.Errorf("could not get ControllerRevision %s of PodCliqueSet %v: %w", revisionName, client.ObjectKeyFromObject(pcs), err)
+		return cliqueRevisionHistoryUnavailable, nil
 	}
-	return controllerrevision.CliqueTemplatesEqual(revisionTemplate, template, cliqueName), nil
+	return compareCliqueWithRevision(matchedRevision, targetPCSTemplate, cliqueName)
 }
 
-// ResolvePCSGPodTemplateHashes returns the pod-template-hash of the members of each clique of the
-// PodCliqueScalingGroup built from template, keyed by clique name. All members of a clique share one hash. It is
-// carried forward from an existing member when ResolvePodTemplateHash keeps that member's hash. Cliques missing
-// from template are skipped.
-func ResolvePCSGPodTemplateHashes(ctx context.Context, reader client.Reader, pcs *grovecorev1beta1.PodCliqueSet, template *grovecorev1beta1.PodCliqueSetTemplateSpec, pcsg *grovecorev1beta1.PodCliqueScalingGroup, existingPCLQs []grovecorev1beta1.PodClique) (map[string]string, error) {
+// compareCliqueWithNamedRevision compares cliqueName in targetPCSTemplate against the named ControllerRevision
+// in controllerRevisions.
+func compareCliqueWithNamedRevision(
+	controllerRevisions []appsv1.ControllerRevision,
+	targetPCSTemplate *grovecorev1beta1.PodCliqueSetTemplateSpec,
+	cliqueName string,
+	revisionName string,
+) (cliqueRevisionComparison, error) {
+	if revisionName == "" {
+		return cliqueRevisionUnrecorded, nil
+	}
+	matchedRevision := controllerrevision.FindByName(controllerRevisions, revisionName)
+	if matchedRevision == nil {
+		return cliqueRevisionHistoryUnavailable, nil
+	}
+	return compareCliqueWithRevision(matchedRevision, targetPCSTemplate, cliqueName)
+}
+
+// compareCliqueWithRevision decodes matchedRevision and compares cliqueName against targetPCSTemplate.
+func compareCliqueWithRevision(
+	matchedRevision *appsv1.ControllerRevision,
+	targetPCSTemplate *grovecorev1beta1.PodCliqueSetTemplateSpec,
+	cliqueName string,
+) (cliqueRevisionComparison, error) {
+	revisionTemplate, err := controllerrevision.Template(matchedRevision)
+	if err != nil {
+		return cliqueRevisionUnrecorded, err
+	}
+	if controllerrevision.CliqueTemplatesEqual(revisionTemplate, targetPCSTemplate, cliqueName) {
+		return cliqueRevisionUnchanged, nil
+	}
+	return cliqueRevisionChanged, nil
+}
+
+// ResolvePCSGPodTemplateHashes selects one target pod-template-hash per clique in pcsg for targetPCSTemplate,
+// using revision history loaded once by the caller (performing no API calls). Cliques missing from
+// targetPCSTemplate are skipped.
+//
+// Single-shared-hash policy:
+//   - All PCSG replicas of a clique share one template and must converge to a single expected pod-template-hash
+//     so replica update tracking (GetPCLQTemplateHashes, GetPCLQsInPCSGPendingUpdate, isPCSGChildPCLQUpdated)
+//     evaluates every replica against one consistent target.
+//   - Unlike standalone PodCliques, PCSG member PodCliques are replaced as whole resources during an update
+//     rather than having their pod-template-hash label mutated in place. Therefore, a carried-forward hash can
+//     be adopted as the shared target only when an existing non-terminating member already carries that hash on
+//     its LabelPodTemplateHash label.
+//   - Members of each clique are inspected in ascending name order for determinism. The first member whose
+//     ResolvePodTemplateHash outcome equals its own LabelPodTemplateHash label sets the shared target hash for
+//     that clique (early exit). During a partial update or rollback, members whose template differs from
+//     targetPCSTemplate do not match their own label and are skipped, while an already-matching member (if any)
+//     is preserved and adopted as the shared target.
+//   - If no existing member matches, the freshly computed hash for targetPCSTemplate is used for all replicas.
+func ResolvePCSGPodTemplateHashes(
+	controllerRevisions []appsv1.ControllerRevision,
+	targetPCSTemplate *grovecorev1beta1.PodCliqueSetTemplateSpec,
+	pcsg *grovecorev1beta1.PodCliqueScalingGroup,
+	existingPCLQs []grovecorev1beta1.PodClique,
+) (PCSGPodTemplateHashResolution, error) {
 	membersByClique := make(map[string][]*grovecorev1beta1.PodClique, len(pcsg.Spec.CliqueNames))
 	for i := range existingPCLQs {
 		pclq := &existingPCLQs[i]
@@ -108,42 +263,43 @@ func ResolvePCSGPodTemplateHashes(ctx context.Context, reader client.Reader, pcs
 		}
 		membersByClique[cliqueName] = append(membersByClique[cliqueName], pclq)
 	}
-	hashes := make(map[string]string, len(pcsg.Spec.CliqueNames))
+	result := PCSGPodTemplateHashResolution{
+		HashByClique: make(map[string]string, len(pcsg.Spec.CliqueNames)),
+	}
 	for _, cliqueName := range pcsg.Spec.CliqueNames {
-		if findCliqueTemplate(template, cliqueName) == nil {
+		if FindPodCliqueTemplateSpecByName(targetPCSTemplate, cliqueName) == nil {
 			continue
 		}
 		members := membersByClique[cliqueName]
 		slices.SortFunc(members, func(a, b *grovecorev1beta1.PodClique) int { return strings.Compare(a.Name, b.Name) })
 		resolved := ""
+		historyUnavailable := false
 		for _, member := range members {
-			hash, err := ResolvePodTemplateHash(ctx, reader, pcs, template, cliqueName, member)
+			resolution, err := ResolvePodTemplateHash(controllerRevisions, targetPCSTemplate, cliqueName, member)
 			if err != nil {
-				return nil, err
+				return PCSGPodTemplateHashResolution{}, err
 			}
-			// Members are not relabelled in place, so only a hash a member is labelled with can be shared.
-			if hash == member.Labels[apicommon.LabelPodTemplateHash] {
-				resolved = hash
+			if resolution.Reason == PodTemplateHashReasonHistoryUnavailableFallback {
+				historyUnavailable = true
+			}
+			// Members are replaced rather than relabelled in place, so only a hash a member already carries on
+			// its label can be adopted as the shared target without replacing that member.
+			if resolution.Hash == member.Labels[apicommon.LabelPodTemplateHash] {
+				resolved = resolution.Hash
 				break
 			}
 		}
 		if resolved == "" {
-			var err error
-			if resolved, err = ResolvePodTemplateHash(ctx, reader, pcs, template, cliqueName, nil); err != nil {
-				return nil, err
+			resolution, err := ResolvePodTemplateHash(controllerRevisions, targetPCSTemplate, cliqueName, nil)
+			if err != nil {
+				return PCSGPodTemplateHashResolution{}, err
+			}
+			resolved = resolution.Hash
+			if historyUnavailable {
+				result.HistoryUnavailableCliques = append(result.HistoryUnavailableCliques, cliqueName)
 			}
 		}
-		hashes[cliqueName] = resolved
+		result.HashByClique[cliqueName] = resolved
 	}
-	return hashes, nil
-}
-
-// findCliqueTemplate returns the named clique of template, or nil.
-func findCliqueTemplate(template *grovecorev1beta1.PodCliqueSetTemplateSpec, cliqueName string) *grovecorev1beta1.PodCliqueTemplateSpec {
-	for _, clique := range template.Cliques {
-		if clique != nil && clique.Name == cliqueName {
-			return clique
-		}
-	}
-	return nil
+	return result, nil
 }

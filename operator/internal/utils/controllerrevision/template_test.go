@@ -15,10 +15,8 @@
 package controllerrevision
 
 import (
-	"context"
 	"testing"
 
-	apiconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	testutils "github.com/ai-dynamo/grove/operator/test/utils"
 
@@ -26,7 +24,6 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -123,47 +120,44 @@ func TestCliqueTemplatesEqual(t *testing.T) {
 	assert.False(t, CliqueTemplatesEqual(nil, &base, base.Cliques[0].Name))
 }
 
-func TestGetTemplate(t *testing.T) {
+func TestTemplate(t *testing.T) {
 	pcs := testutils.NewPodCliqueSetBuilder("test", "default", uuid.NewUUID()).
 		WithPodCliqueParameters("worker", 1, nil).
 		Build()
 	data, err := EncodeTemplate(&pcs.Spec.Template)
 	require.NoError(t, err)
-	newRevision := func(name string, uid types.UID, owner metav1.Object) *appsv1.ControllerRevision {
-		return &appsv1.ControllerRevision{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      name,
-				Namespace: pcs.Namespace,
-				UID:       uid,
-				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(owner,
-					grovecorev1beta1.SchemeGroupVersion.WithKind(apiconstants.KindPodCliqueSet))},
-			},
-			Data: runtime.RawExtension{Raw: data},
-		}
-	}
-	otherPCS := pcs.DeepCopy()
-	otherPCS.UID = uuid.NewUUID()
-	cl := testutils.SetupFakeClient(
-		newRevision("owned", uuid.NewUUID(), pcs),
-		newRevision("foreign", uuid.NewUUID(), otherPCS),
-	)
 
-	t.Run("decodes an owned revision and memoizes it", func(t *testing.T) {
-		first, err := GetTemplate(context.Background(), cl, pcs, "owned")
+	t.Run("decodes revision and memoizes by UID", func(t *testing.T) {
+		rev := &appsv1.ControllerRevision{
+			ObjectMeta: metav1.ObjectMeta{Name: "rev-1", Namespace: pcs.Namespace, UID: uuid.NewUUID()},
+			Data:       runtime.RawExtension{Raw: data},
+		}
+		first, err := Template(rev)
 		require.NoError(t, err)
 		assert.Equal(t, *NormalizeTemplate(&pcs.Spec.Template), *first)
-		second, err := GetTemplate(context.Background(), cl, pcs, "owned")
+		second, err := Template(rev)
 		require.NoError(t, err)
 		assert.Same(t, first, second)
 	})
 
-	t.Run("revision of another PodCliqueSet is not found", func(t *testing.T) {
-		_, err := GetTemplate(context.Background(), cl, pcs, "foreign")
-		assert.True(t, apierrors.IsNotFound(err))
+	t.Run("does not memoize revision without UID", func(t *testing.T) {
+		rev := &appsv1.ControllerRevision{
+			ObjectMeta: metav1.ObjectMeta{Name: "rev-no-uid", Namespace: pcs.Namespace, UID: types.UID("")},
+			Data:       runtime.RawExtension{Raw: data},
+		}
+		first, err := Template(rev)
+		require.NoError(t, err)
+		second, err := Template(rev)
+		require.NoError(t, err)
+		assert.NotSame(t, first, second)
 	})
 
-	t.Run("missing revision is not found", func(t *testing.T) {
-		_, err := GetTemplate(context.Background(), cl, pcs, "missing")
-		assert.True(t, apierrors.IsNotFound(err))
+	t.Run("returns error on invalid data", func(t *testing.T) {
+		rev := &appsv1.ControllerRevision{
+			ObjectMeta: metav1.ObjectMeta{Name: "rev-bad", Namespace: pcs.Namespace, UID: uuid.NewUUID()},
+			Data:       runtime.RawExtension{Raw: []byte(`not-json`)},
+		}
+		_, err := Template(rev)
+		require.ErrorContains(t, err, "could not decode ControllerRevision")
 	})
 }

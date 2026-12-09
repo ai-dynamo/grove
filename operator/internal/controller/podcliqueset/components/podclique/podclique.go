@@ -36,8 +36,8 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/samber/lo"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -169,7 +169,7 @@ func (r _resource) Sync(ctx context.Context, logger logr.Logger, pcs *grovecorev
 			existingPCLQFQNs = append(existingPCLQFQNs, pclq.Name)
 		}
 	}
-	if err := r.createOrUpdatePCLQs(ctx, logger, pcs, existingPCLQFQNs, state.ExpectedReplicaIndices); err != nil {
+	if err := r.createOrUpdatePCLQs(ctx, logger, pcs, existingPCLQFQNs, state.ExpectedReplicaIndices, state.ControllerRevisions); err != nil {
 		return pcssync.Result{}, err
 	}
 
@@ -199,7 +199,7 @@ func (r _resource) triggerDeletionOfScaleInPCLQs(
 }
 
 // createOrUpdatePCLQs creates or updates all expected PodCliques for the PodCliqueSet.
-func (r _resource) createOrUpdatePCLQs(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, existingPCLQFQNs []string, expectedReplicaIndices []int) error {
+func (r _resource) createOrUpdatePCLQs(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, existingPCLQFQNs []string, expectedReplicaIndices []int, controllerRevisions []appsv1.ControllerRevision) error {
 	expectedPCLQNames, _ := componentutils.GetExpectedPCLQNamesGroupByOwner(pcs)
 	tasks := make([]utils.Task, 0, len(expectedReplicaIndices)*len(expectedPCLQNames))
 	existingPCLQNameSet := sets.New(existingPCLQFQNs...)
@@ -214,7 +214,7 @@ func (r _resource) createOrUpdatePCLQs(ctx context.Context, logger logr.Logger, 
 			createOrUpdateTask := utils.Task{
 				Name: fmt.Sprintf("CreateOrUpdatePodClique-%s", pclqObjectKey),
 				Fn: func(ctx context.Context) error {
-					return r.doCreateOrUpdate(ctx, logger, pcs, pcsReplicaIndex, pclqObjectKey, pclqExists)
+					return r.doCreateOrUpdate(ctx, logger, pcs, pcsReplicaIndex, pclqObjectKey, pclqExists, controllerRevisions)
 				},
 			}
 			tasks = append(tasks, createOrUpdateTask)
@@ -304,18 +304,18 @@ func (r _resource) Delete(ctx context.Context, logger logr.Logger, pcsObjectMeta
 }
 
 // doCreateOrUpdate creates or updates a single PodClique resource.
-func (r _resource) doCreateOrUpdate(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, pcsReplica int, pclqObjectKey client.ObjectKey, pclqExists bool) error {
+func (r _resource) doCreateOrUpdate(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, pcsReplica int, pclqObjectKey client.ObjectKey, pclqExists bool, controllerRevisions []appsv1.ControllerRevision) error {
 	logger.V(1).Info("Running CreateOrUpdate PodClique", "pclqObjectKey", pclqObjectKey)
 	pclq := emptyPodClique(pclqObjectKey)
 	pcsObjKey := client.ObjectKeyFromObject(pcs)
 
 	opResult, err := k8sutils.CreateOrPatchSpec(ctx, r.client, pclq, func() error {
-		return r.buildResource(ctx, logger, pcs, pcsReplica, pclqExists, pclq)
+		return r.buildResource(logger, pcs, pcsReplica, pclqExists, controllerRevisions, pclq)
 	})
 	if errors.Is(err, componentutils.ErrPreservedRevisionNotFound) {
 		// Retrying does not bring a deleted revision back. The PodClique keeps running its revision, and is built
 		// from spec.template once an update moves its replica to UpdateRevision.
-		pcsRevision := pclq.Labels[apicommon.LabelPodCliqueSetRevision]
+		pcsRevision := componentutils.PreservedPodCliqueRevision(pclq)
 		logger.Info("Left PodClique unchanged, since the ControllerRevision it was built from no longer exists",
 			"pclqObjectKey", pclqObjectKey, "revision", pcsRevision)
 		r.eventRecorder.Eventf(pcs, corev1.EventTypeWarning, constants.ReasonPodCliqueRevisionNotFound,
@@ -350,23 +350,27 @@ func (r _resource) doCreateOrUpdate(ctx context.Context, logger logr.Logger, pcs
 // A preserved PodClique keeps its spec, and its labels and annotations come from the revision it was built from. It
 // is left unchanged when that revision no longer exists, see componentutils.ErrPreservedRevisionNotFound. Every other
 // PodClique is built from spec.template.
-func (r _resource) buildResource(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, pcsReplica int, pclqExists bool, pclq *grovecorev1beta1.PodClique) error {
+func (r _resource) buildResource(logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, pcsReplica int, pclqExists bool, controllerRevisions []appsv1.ControllerRevision, pclq *grovecorev1beta1.PodClique) error {
 	cliqueName := apicommon.ExtractPodCliqueNameFromStandalonePCLQFQN(pclq.Name, apicommon.ResourceNameReplica{Name: pcs.Name, Replica: pcsReplica})
 	preserveRevision := pclqExists && componentutils.ShouldPreservePCSReplicaRevision(pcs, pcsReplica)
 	template := &pcs.Spec.Template
 	pcsRevision := pclq.Labels[apicommon.LabelPodCliqueSetRevision]
+	if preserveRevision {
+		pcsRevision = componentutils.PreservedPodCliqueRevision(pclq)
+	}
 	if preserveRevision && pcsRevision != "" && pcsRevision != pcs.Status.UpdateRevision {
-		revisionTemplate, err := controllerrevision.GetTemplate(ctx, r.client, pcs, pcsRevision)
-		if apierrors.IsNotFound(err) {
+		matchedRevision := controllerrevision.FindByName(controllerRevisions, pcsRevision)
+		if matchedRevision == nil {
 			return fmt.Errorf("%w: ControllerRevision %s of PodClique %v", componentutils.ErrPreservedRevisionNotFound, pcsRevision, client.ObjectKeyFromObject(pclq))
 		}
+		revisionTemplate, err := controllerrevision.Template(matchedRevision)
 		if err != nil {
 			return groveerr.WrapError(err, errCodeResolvePodCliqueRevision, component.OperationSync,
-				fmt.Sprintf("Error getting ControllerRevision %s for PodClique: %v", pcsRevision, client.ObjectKeyFromObject(pclq)))
+				fmt.Sprintf("Error decoding ControllerRevision %s for PodClique: %v", pcsRevision, client.ObjectKeyFromObject(pclq)))
 		}
 		template = revisionTemplate
 	}
-	pclqTemplate := findPodCliqueTemplate(template, cliqueName)
+	pclqTemplate := componentutils.FindPodCliqueTemplateSpecByName(template, cliqueName)
 	if pclqTemplate == nil {
 		return groveerr.New(errCodePodCliqueTemplateNotFound, component.OperationSync,
 			fmt.Sprintf("PodCliqueTemplateSpec %q not found in PodCliqueSet: %v for PodClique: %v", cliqueName, client.ObjectKeyFromObject(pcs), client.ObjectKeyFromObject(pclq)),
@@ -381,21 +385,11 @@ func (r _resource) buildResource(ctx context.Context, logger logr.Logger, pcs *g
 	} else {
 		resourceGenerationHash = *pcs.Status.CurrentGenerationHash
 	}
-	if err := r.setPodCliqueObjectMeta(ctx, pcs, pcsReplica, template, pclqTemplate, preserveRevision, pclq); err != nil {
+	if err := r.setPodCliqueObjectMeta(logger, pcs, pcsReplica, controllerRevisions, template, pclqTemplate, preserveRevision, pclq); err != nil {
 		return err
 	}
 	componentutils.SetMaterializedPCSGenerationHash(&pclq.ObjectMeta, resourceGenerationHash)
 	return setPodCliqueSpec(logger, pcs, pcsReplica, pclqTemplate, pclqExists, preserveRevision, pclq)
-}
-
-// findPodCliqueTemplate returns the named clique of template, or nil.
-func findPodCliqueTemplate(template *grovecorev1beta1.PodCliqueSetTemplateSpec, cliqueName string) *grovecorev1beta1.PodCliqueTemplateSpec {
-	for _, clique := range template.Cliques {
-		if clique != nil && clique.Name == cliqueName {
-			return clique
-		}
-	}
-	return nil
 }
 
 // setPodCliqueObjectMeta sets the controller reference, finalizer, labels, and annotations on the
@@ -403,7 +397,7 @@ func findPodCliqueTemplate(template *grovecorev1beta1.PodCliqueSetTemplateSpec, 
 // the old revision. Otherwise the pod-template-hash label changes only when the clique's pod template changes
 // (see ResolvePodTemplateHash), and the revision label records UpdateRevision. template is the PodCliqueSet
 // template that pclqTemplate was taken from.
-func (r _resource) setPodCliqueObjectMeta(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, pcsReplica int, template *grovecorev1beta1.PodCliqueSetTemplateSpec, pclqTemplate *grovecorev1beta1.PodCliqueTemplateSpec, preserveRevision bool, pclq *grovecorev1beta1.PodClique) error {
+func (r _resource) setPodCliqueObjectMeta(logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, pcsReplica int, controllerRevisions []appsv1.ControllerRevision, template *grovecorev1beta1.PodCliqueSetTemplateSpec, pclqTemplate *grovecorev1beta1.PodCliqueTemplateSpec, preserveRevision bool, pclq *grovecorev1beta1.PodClique) error {
 	pclqObjectKey := client.ObjectKeyFromObject(pclq)
 	if err := controllerutil.SetControllerReference(pcs, pclq, r.scheme); err != nil {
 		return groveerr.WrapError(err, errCodeSetControllerReference, component.OperationSync,
@@ -415,18 +409,26 @@ func (r _resource) setPodCliqueObjectMeta(ctx context.Context, pcs *grovecorev1b
 
 	// Capture the running labels before getLabels overwrites them, so the hash is carried forward or a preserved
 	// replica keeps its running revision.
-	runningPodTemplateHash := pclq.Labels[apicommon.LabelPodTemplateHash]
-	runningRevision := pclq.Labels[apicommon.LabelPodCliqueSetRevision]
-	podTemplateHash, revision := runningPodTemplateHash, runningRevision
-	if !preserveRevision || runningPodTemplateHash == "" {
-		var err error
-		podTemplateHash, err = componentutils.ResolvePodTemplateHash(ctx, r.client, pcs, template, pclqTemplate.Name, pclq)
+	podTemplateHash := pclq.Labels[apicommon.LabelPodTemplateHash]
+	revision := pclq.Labels[apicommon.LabelPodCliqueSetRevision]
+	if preserveRevision {
+		revision = componentutils.PreservedPodCliqueRevision(pclq)
+	}
+	if !preserveRevision || podTemplateHash == "" {
+		resolution, err := componentutils.ResolvePodTemplateHash(controllerRevisions, template, pclqTemplate.Name, pclq)
 		if err != nil {
 			return groveerr.WrapError(err, errCodeResolvePodCliqueRevision, component.OperationSync,
 				fmt.Sprintf("Error resolving the pod template hash for PodClique: %v", pclqObjectKey),
 			)
 		}
-		revision = pcs.Status.UpdateRevision
+		if resolution.Reason == componentutils.PodTemplateHashReasonHistoryUnavailableFallback {
+			logger.Info("ControllerRevision history unavailable while resolving pod template hash; falling back to freshly computed hash",
+				"podClique", pclqObjectKey, "podTemplateHash", resolution.Hash)
+		}
+		podTemplateHash = resolution.Hash
+		if !preserveRevision {
+			revision = pcs.Status.UpdateRevision
+		}
 	}
 	pclq.Labels = getLabels(pcs, pcsReplica, pclqObjectKey, pclqTemplate)
 	pclq.Labels[apicommon.LabelPodTemplateHash] = podTemplateHash

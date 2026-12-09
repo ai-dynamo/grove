@@ -26,6 +26,7 @@ import (
 	ctrlcommon "github.com/ai-dynamo/grove/operator/internal/controller/common"
 	ctrlutils "github.com/ai-dynamo/grove/operator/internal/controller/utils"
 	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
+	"github.com/ai-dynamo/grove/operator/internal/utils/controllerrevision"
 	k8sutils "github.com/ai-dynamo/grove/operator/internal/utils/kubernetes"
 
 	"github.com/go-logr/logr"
@@ -73,11 +74,17 @@ func (r *Reconciler) reconcileStatus(ctx context.Context, logger logr.Logger, pc
 	// mutateReplicas already ignores them via its [0, Spec.Replicas) loop bounds.
 	pclqsPerPCSGReplica = pruneStrayPCSGPCLQs(pcsg, pclqsPerPCSGReplica)
 	existingPCLQs := lo.Flatten(lo.Values(pclqsPerPCSGReplica))
-	hashByClique, err := componentutils.ResolvePCSGPodTemplateHashes(ctx, r.client, pcs, &pcs.Spec.Template, pcsg, existingPCLQs)
+	controllerRevisions, err := controllerrevision.ListOwned(ctx, r.client, pcs)
+	if err != nil {
+		logger.Error(err, "failed to list ControllerRevisions for PodCliqueSet")
+		return ctrlcommon.ReconcileWithErrors(fmt.Sprintf("failed to list ControllerRevisions for PodCliqueSet: %q", client.ObjectKeyFromObject(pcs)), err)
+	}
+	hashResolution, err := componentutils.ResolvePCSGPodTemplateHashes(controllerRevisions, &pcs.Spec.Template, pcsg, existingPCLQs)
 	if err != nil {
 		logger.Error(err, "failed to resolve the pod template hashes of PodCliqueScalingGroup members")
 		return ctrlcommon.ReconcileWithErrors(fmt.Sprintf("failed to resolve the pod template hashes of members of PodCliqueScalingGroup: %q", client.ObjectKeyFromObject(pcsg)), err)
 	}
+	hashByClique := hashResolution.HashByClique
 	mutateReplicas(logger, pcs, pcsg, hashByClique, pclqsPerPCSGReplica)
 	mutateMinAvailableBreachedCondition(logger, pcsg, pclqsPerPCSGReplica)
 	progressDeadline, err := progressDeadlineForPCSG(pcs, pcsg)

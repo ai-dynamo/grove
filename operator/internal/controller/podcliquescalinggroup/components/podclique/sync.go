@@ -37,7 +37,6 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/samber/lo"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -90,7 +89,7 @@ func (ss *syncSnapshot) targetRevisionForMember(pclq *grovecorev1beta1.PodClique
 	if !preserveRevision {
 		return latest, nil
 	}
-	pcsRevision := pclq.Labels[apicommon.LabelPodCliqueSetRevision]
+	pcsRevision := componentutils.PreservedPodCliqueRevision(pclq)
 	if template, ok := ss.templatesByRevision[pcsRevision]; ok {
 		return memberRevision{name: pcsRevision, template: template, generationHash: latest.generationHash, hashByClique: latest.hashByClique}, nil
 	}
@@ -109,41 +108,52 @@ func (m memberRevision) podTemplateHash(cliqueTemplate *grovecorev1beta1.PodCliq
 }
 
 // resolveMemberRevisions fills the revisions that member PodCliques are built from, see targetRevisionForMember.
-func (r _resource) resolveMemberRevisions(ctx context.Context, ss *syncSnapshot) error {
+// ControllerRevisions owned by the PodCliqueSet are listed once and shared across hash resolution and preserved
+// member template decoding.
+func (r _resource) resolveMemberRevisions(ctx context.Context, logger logr.Logger, ss *syncSnapshot) error {
 	pcs, pcsg := ss.pcs, ss.pcsg
 	wrap := func(err error, message string) error {
 		return groveerr.WrapError(err, errCodeResolveMemberRevision, component.OperationSync,
 			fmt.Sprintf("%s for PodCliqueScalingGroup %v", message, client.ObjectKeyFromObject(pcsg)))
 	}
-	hashByClique, err := componentutils.ResolvePCSGPodTemplateHashes(ctx, r.client, pcs, &pcs.Spec.Template, pcsg, ss.existingPCLQs)
+	controllerRevisions, err := controllerrevision.ListOwned(ctx, r.client, pcs)
+	if err != nil {
+		return wrap(err, "failed to list ControllerRevisions")
+	}
+	hashResolution, err := componentutils.ResolvePCSGPodTemplateHashes(controllerRevisions, &pcs.Spec.Template, pcsg, ss.existingPCLQs)
 	if err != nil {
 		return wrap(err, "failed to resolve the pod template hashes of members")
+	}
+	if len(hashResolution.HistoryUnavailableCliques) > 0 {
+		logger.Info("ControllerRevision history unavailable while resolving member pod template hashes; falling back to freshly computed hashes",
+			"podCliqueScalingGroup", client.ObjectKeyFromObject(pcsg), "cliques", hashResolution.HistoryUnavailableCliques)
 	}
 	ss.latestRevision = memberRevision{
 		name:           pcs.Status.UpdateRevision,
 		template:       &pcs.Spec.Template,
 		generationHash: *pcs.Status.CurrentGenerationHash,
-		hashByClique:   hashByClique,
+		hashByClique:   hashResolution.HashByClique,
 	}
-	ss.expectedPCLQPodTemplateHashMap = componentutils.GetPCLQTemplateHashes(pcsg, hashByClique)
+	ss.expectedPCLQPodTemplateHashMap = componentutils.GetPCLQTemplateHashes(pcsg, hashResolution.HashByClique)
 
 	ss.templatesByRevision = make(map[string]*grovecorev1beta1.PodCliqueSetTemplateSpec)
 	for i := range ss.existingPCLQs {
-		pcsRevision := ss.existingPCLQs[i].Labels[apicommon.LabelPodCliqueSetRevision]
+		pcsRevision := componentutils.PreservedPodCliqueRevision(&ss.existingPCLQs[i])
 		if pcsRevision == "" {
 			continue
 		}
 		if _, ok := ss.templatesByRevision[pcsRevision]; ok {
 			continue
 		}
-		template, err := controllerrevision.GetTemplate(ctx, r.client, pcs, pcsRevision)
+		matchedRevision := controllerrevision.FindByName(controllerRevisions, pcsRevision)
 		// A missing revision is reported for each preserved member that was built from it, see
 		// targetRevisionForMember.
-		if apierrors.IsNotFound(err) {
+		if matchedRevision == nil {
 			continue
 		}
+		template, err := controllerrevision.Template(matchedRevision)
 		if err != nil {
-			return wrap(err, fmt.Sprintf("failed to get ControllerRevision %s", pcsRevision))
+			return wrap(err, fmt.Sprintf("failed to decode ControllerRevision %s", pcsRevision))
 		}
 		ss.templatesByRevision[pcsRevision] = template
 	}
@@ -189,7 +199,7 @@ func (r _resource) relabelUnchangedPCLQs(ctx context.Context, logger logr.Logger
 }
 
 // prepareSyncContext creates and initializes the synchronization context with all necessary data for PCSG reconciliation
-func (r _resource) prepareSyncContext(ctx context.Context, pcsg *grovecorev1beta1.PodCliqueScalingGroup) (*syncSnapshot, error) {
+func (r _resource) prepareSyncContext(ctx context.Context, logger logr.Logger, pcsg *grovecorev1beta1.PodCliqueScalingGroup) (*syncSnapshot, error) {
 	var (
 		syncSnap = &syncSnapshot{
 			pcsg: pcsg,
@@ -251,7 +261,7 @@ func (r _resource) prepareSyncContext(ctx context.Context, pcsg *grovecorev1beta
 	syncSnap.existingPCLQNameSet = componentutils.PodCliqueNameSet(syncSnap.existingPCLQs)
 
 	// pre-compute the revisions and expected PodTemplateHash for each PCLQ
-	if err = r.resolveMemberRevisions(ctx, syncSnap); err != nil {
+	if err = r.resolveMemberRevisions(ctx, logger, syncSnap); err != nil {
 		return nil, err
 	}
 

@@ -277,7 +277,7 @@ func pcsReplicaIndexForPCSGResourceClaim(pcsName string, claim *resourcev1.Resou
 // Sync synchronizes all resources that the PodClique Operator manages.
 // Sync ensures that the desired PodCliques exist for the PodCliqueScalingGroup with proper scaling and dependencies
 func (r _resource) Sync(ctx context.Context, logger logr.Logger, pcsg *grovecorev1beta1.PodCliqueScalingGroup, _ *component.EmptyState) (component.NoResult, error) {
-	syncCtx, err := r.prepareSyncContext(ctx, pcsg)
+	syncCtx, err := r.prepareSyncContext(ctx, logger, pcsg)
 	if err != nil {
 		return component.NoResult{}, err
 	}
@@ -459,7 +459,7 @@ func (r _resource) doCreateOrUpdate(ctx context.Context, logger logr.Logger, ss 
 	if errors.Is(err, componentutils.ErrPreservedRevisionNotFound) {
 		// Retrying does not bring a deleted revision back. The PodClique keeps running its revision, and is built
 		// from spec.template once an update moves its PodCliqueSet replica to UpdateRevision.
-		pcsRevision := pclq.Labels[apicommon.LabelPodCliqueSetRevision]
+		pcsRevision := componentutils.PreservedPodCliqueRevision(pclq)
 		logger.Info("Left PodClique unchanged, since the ControllerRevision it was built from no longer exists",
 			"pclqObjectKey", pclqObjectKey, "revision", pcsRevision)
 		r.eventRecorder.Eventf(ss.pcsg, corev1.EventTypeWarning, constants.ReasonPodCliqueRevisionNotFound,
@@ -534,26 +534,23 @@ func (r _resource) buildResource(logger logr.Logger, ss *syncSnapshot, pcsgRepli
 		)
 	}
 
-	runningPodTemplateHash := pclq.Labels[apicommon.LabelPodTemplateHash]
-	runningRevision := pclq.Labels[apicommon.LabelPodCliqueSetRevision]
+	podTemplateHash := target.podTemplateHash(pclqTemplateSpec)
+	revision := target.name
 	resourceGenerationHash := pclq.Labels[apicommon.LabelPodCliqueSetGenerationHash]
 	if preserveRevision {
 		// Migrate an existing resource using only its previously reconciled generation.
 		if resourceGenerationHash == "" && pclq.Status.CurrentPodCliqueSetGenerationHash != nil {
 			resourceGenerationHash = *pclq.Status.CurrentPodCliqueSetGenerationHash
 		}
+		// A preserved member keeps the Pods it runs and its running revision.
+		if existingHash := pclq.Labels[apicommon.LabelPodTemplateHash]; existingHash != "" {
+			podTemplateHash = existingHash
+		}
+		revision = componentutils.PreservedPodCliqueRevision(pclq)
 	} else {
 		resourceGenerationHash = target.generationHash
 	}
-	pclq.Labels = getLabels(pcs, pcsReplicaIndex, pcsg, pcsgReplicaIndex, pclqObjectKey, pclqTemplateSpec, podGangName, target.podTemplateHash(pclqTemplateSpec))
-	revision := target.name
-	if preserveRevision {
-		// A preserved member keeps the Pods it runs.
-		if runningPodTemplateHash != "" {
-			pclq.Labels[apicommon.LabelPodTemplateHash] = runningPodTemplateHash
-		}
-		revision = runningRevision
-	}
+	pclq.Labels = getLabels(pcs, pcsReplicaIndex, pcsg, pcsgReplicaIndex, pclqObjectKey, pclqTemplateSpec, podGangName, podTemplateHash)
 	if revision != "" {
 		pclq.Labels[apicommon.LabelPodCliqueSetRevision] = revision
 	}

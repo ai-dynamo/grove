@@ -41,7 +41,7 @@ func TestPrepareSyncContextWaitsForPCSGenerationInitialization(t *testing.T) {
 	pcsg := testutils.NewPodCliqueScalingGroupBuilder("pcs-0-sg", "default", pcs.Name, 0).WithOwnerReference("PodCliqueSet", pcs.Name, pcs.UID).WithOptions(func(group *grovecorev1beta1.PodCliqueScalingGroup) { group.UID = "group-uid" }).Build()
 	cl := testutils.NewTestClientBuilder().WithObjects(pcs, pcsg).Build()
 	r := _resource{client: cl, scheme: groveclientscheme.Scheme}
-	snapshot, err := r.prepareSyncContext(t.Context(), pcsg)
+	snapshot, err := r.prepareSyncContext(t.Context(), logr.Discard(), pcsg)
 	require.Error(t, err)
 	assert.True(t, groveerr.IsRequeueAfter(err), "initialization must request a control-flow requeue, not a failure")
 	assert.Nil(t, snapshot)

@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,11 +32,13 @@ import (
 	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/sync"
 	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
 	"github.com/ai-dynamo/grove/operator/internal/mnnvl"
+	"github.com/ai-dynamo/grove/operator/internal/utils/controllerrevision"
 	testutils "github.com/ai-dynamo/grove/operator/test/utils"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -61,7 +64,7 @@ func TestBuildResourcePreservesUnreconciledPriorGeneration(t *testing.T) {
 	child := &grovecorev1beta1.PodClique{ObjectMeta: metav1.ObjectMeta{Name: "pcs-1-worker", Namespace: "default"}}
 	r := _resource{scheme: groveclientscheme.Scheme}
 	build := func(c *grovecorev1beta1.PodClique, index int, exists bool) {
-		require.NoError(t, r.buildResource(t.Context(), logr.Discard(), pcs, index, exists, c))
+		require.NoError(t, r.buildResource(logr.Discard(), pcs, index, exists, nil, c))
 	}
 
 	build(child, 1, false)
@@ -155,7 +158,7 @@ func TestBuildResourceGenerationAndRevision(t *testing.T) {
 				Status: grovecorev1beta1.PodCliqueStatus{CurrentPodCliqueSetGenerationHash: tc.statusHash}}
 			before := child.DeepCopy()
 			r := _resource{scheme: groveclientscheme.Scheme}
-			require.NoError(t, r.buildResource(t.Context(), logr.Discard(), pcs, tc.index, tc.exists, child))
+			require.NoError(t, r.buildResource(logr.Discard(), pcs, tc.index, tc.exists, nil, child))
 			assert.Equal(t, tc.wantMarker, child.Labels[apicommon.LabelPodCliqueSetGenerationHash])
 			if tc.wantMarker == "" {
 				assert.NotContains(t, child.Labels, apicommon.LabelPodCliqueSetGenerationHash)
@@ -192,7 +195,7 @@ func TestBuildResourceReportsMissingTemplate(t *testing.T) {
 	originalPCLQ := pclq.DeepCopy()
 	r := _resource{scheme: groveclientscheme.Scheme}
 
-	err := r.buildResource(t.Context(), logr.Discard(), pcs, 0, false, pclq)
+	err := r.buildResource(logr.Discard(), pcs, 0, false, nil, pclq)
 
 	var templateError *groveerr.GroveError
 	require.ErrorAs(t, err, &templateError)
@@ -219,7 +222,7 @@ func TestBuildResourceReportsControllerReferenceError(t *testing.T) {
 	originalPCLQ := pclq.DeepCopy()
 	r := _resource{scheme: groveclientscheme.Scheme}
 
-	err := r.buildResource(t.Context(), logr.Discard(), pcs, 0, true, pclq)
+	err := r.buildResource(logr.Discard(), pcs, 0, true, nil, pclq)
 
 	var referenceError *groveerr.GroveError
 	require.ErrorAs(t, err, &referenceError)
@@ -1132,7 +1135,7 @@ func TestBuildResource_MNNVLInjection(t *testing.T) {
 				eventRecorder: record.NewFakeRecorder(10),
 			}
 
-			err := operator.buildResource(t.Context(), logr.Discard(), pcs, pcsReplica, false, pclq)
+			err := operator.buildResource(logr.Discard(), pcs, pcsReplica, false, nil, pclq)
 			require.NoError(t, err)
 
 			// Verify pod-level claims
@@ -1187,7 +1190,7 @@ func TestBuildResource_StripsTopologyAnnotation(t *testing.T) {
 	}
 
 	operator := &_resource{scheme: groveclientscheme.Scheme}
-	err := operator.buildResource(t.Context(), logr.Discard(), pcs, 0, false, pclq)
+	err := operator.buildResource(logr.Discard(), pcs, 0, false, nil, pclq)
 	require.NoError(t, err)
 	require.NotNil(t, pclq.Annotations)
 	assert.Equal(t, "yes", pclq.Annotations["example.com/keep"])
@@ -1242,7 +1245,7 @@ func TestBuildResource_PreservesRevisionForReplicaNotUnderCoherentUpdate(t *test
 
 			operator := &_resource{scheme: groveclientscheme.Scheme}
 
-			err := operator.buildResource(t.Context(), logr.Discard(), pcs, tc.pcsReplica, true, pclq)
+			err := operator.buildResource(logr.Discard(), pcs, tc.pcsReplica, true, nil, pclq)
 			require.NoError(t, err)
 
 			if tc.expectPreserved {
@@ -1295,10 +1298,138 @@ func TestBuildResource_DoesNotWriteStartsAfter(t *testing.T) {
 	// pcsReplica 1 is not the replica under update, so it is preserved. Reconcile twice; the controller must
 	// leave StartsAfter untouched both times.
 	for i := range 2 {
-		err := operator.buildResource(t.Context(), logr.Discard(), pcs, pcsReplica, true, pclq)
+		err := operator.buildResource(logr.Discard(), pcs, pcsReplica, true, nil, pclq)
 		require.NoError(t, err, "reconcile %d", i)
 		assert.Equal(t, staleStartsAfter, pclq.Spec.StartsAfter, "reconcile %d", i)
 	}
+}
+
+// TestCreateOrUpdatePCLQsDuringCoherentUpdate verifies that an existing PodClique of a replica that keeps its running
+// revision keeps its spec and revision, and that a replica under update is built from spec.template.
+func TestCreateOrUpdatePCLQsDuringCoherentUpdate(t *testing.T) {
+	f := newCoherentUpdateFixture(t)
+	leader0 := f.runningPCLQ("leader")
+	worker0 := f.runningPCLQ("worker")
+	cl := testutils.SetupFakeClient(f.pcs, f.oldRevision, f.newRevision, leader0, worker0)
+	r := _resource{client: cl, scheme: groveclientscheme.Scheme, eventRecorder: record.NewFakeRecorder(20)}
+
+	require.NoError(t, r.createOrUpdatePCLQs(t.Context(), logr.Discard(), f.pcs, []string{leader0.Name, worker0.Name}, []int{0, 1}, []appsv1.ControllerRevision{*f.oldRevision, *f.newRevision}))
+
+	get := func(cliqueName string, replica int) *grovecorev1beta1.PodClique {
+		pclq := &grovecorev1beta1.PodClique{}
+		name := apicommon.GeneratePodCliqueName(apicommon.ResourceNameReplica{Name: f.pcs.Name, Replica: replica}, cliqueName)
+		require.NoError(t, cl.Get(t.Context(), client.ObjectKey{Namespace: f.pcs.Namespace, Name: name}, pclq))
+		return pclq
+	}
+
+	preserved := get("leader", 0)
+	assert.Equal(t, leader0.Spec.PodSpec, preserved.Spec.PodSpec, "an existing PodClique of replica 0 keeps its spec")
+	assert.Equal(t, f.oldRevision.Name, preserved.Labels[apicommon.LabelPodCliqueSetRevision])
+	assert.Equal(t, "old-hash", preserved.Labels[apicommon.LabelPodTemplateHash])
+
+	for _, cliqueName := range []string{"leader", "worker"} {
+		updated := get(cliqueName, 1)
+		assert.Equal(t, "new-image", updated.Spec.PodSpec.Containers[0].Image, "replica 1 is under update")
+		assert.Equal(t, f.newRevision.Name, updated.Labels[apicommon.LabelPodCliqueSetRevision])
+		assert.Equal(t, "new-generation", updated.Labels[apicommon.LabelPodCliqueSetGenerationHash])
+	}
+}
+
+// Once the update ends, nothing is preserved and every PodClique moves to the update revision.
+func TestCreateOrUpdatePCLQsMovesToUpdateRevisionAfterUpdate(t *testing.T) {
+	f := newCoherentUpdateFixture(t)
+	f.pcs.Status.UpdateProgress.UpdateEndedAt = new(metav1.Now())
+	leader0 := f.runningPCLQ("leader")
+	cl := testutils.SetupFakeClient(f.pcs, f.oldRevision, f.newRevision, leader0)
+	r := _resource{client: cl, scheme: groveclientscheme.Scheme, eventRecorder: record.NewFakeRecorder(20)}
+
+	require.NoError(t, r.createOrUpdatePCLQs(t.Context(), logr.Discard(), f.pcs, []string{leader0.Name}, []int{0}, []appsv1.ControllerRevision{*f.oldRevision, *f.newRevision}))
+
+	for _, cliqueName := range []string{"leader", "worker"} {
+		pclq := &grovecorev1beta1.PodClique{}
+		name := apicommon.GeneratePodCliqueName(apicommon.ResourceNameReplica{Name: f.pcs.Name, Replica: 0}, cliqueName)
+		require.NoError(t, cl.Get(t.Context(), client.ObjectKey{Namespace: f.pcs.Namespace, Name: name}, pclq))
+		assert.Equal(t, "new-image", pclq.Spec.PodSpec.Containers[0].Image)
+		assert.Equal(t, f.newRevision.Name, pclq.Labels[apicommon.LabelPodCliqueSetRevision])
+	}
+}
+
+// An existing PodClique of a replica that keeps its running revision is left unchanged when that revision no longer
+// exists, instead of taking its labels and annotations from spec.template. The other replicas are still synced.
+func TestCreateOrUpdatePCLQsLeavesPreservedPCLQUnchangedWhenRevisionIsMissing(t *testing.T) {
+	f := newCoherentUpdateFixture(t)
+	for _, clique := range f.pcs.Spec.Template.Cliques {
+		clique.Labels = map[string]string{"version": "new"}
+		clique.Annotations = map[string]string{"version": "new"}
+	}
+	leader0 := f.runningPCLQ("leader")
+	worker0 := f.runningPCLQ("worker")
+	// The old revision that replica 0 runs is deleted.
+	cl := testutils.SetupFakeClient(f.pcs, f.newRevision, leader0, worker0)
+	recorder := record.NewFakeRecorder(20)
+	r := _resource{client: cl, scheme: groveclientscheme.Scheme, eventRecorder: recorder}
+	get := func(cliqueName string, replica int) *grovecorev1beta1.PodClique {
+		pclq := &grovecorev1beta1.PodClique{}
+		name := apicommon.GeneratePodCliqueName(apicommon.ResourceNameReplica{Name: f.pcs.Name, Replica: replica}, cliqueName)
+		require.NoError(t, cl.Get(t.Context(), client.ObjectKey{Namespace: f.pcs.Namespace, Name: name}, pclq))
+		return pclq
+	}
+	before := map[string]*grovecorev1beta1.PodClique{"leader": get("leader", 0), "worker": get("worker", 0)}
+
+	require.NoError(t, r.createOrUpdatePCLQs(t.Context(), logr.Discard(), f.pcs, []string{leader0.Name, worker0.Name}, []int{0, 1}, []appsv1.ControllerRevision{*f.newRevision}))
+
+	for cliqueName, pclq := range before {
+		assert.Equal(t, pclq, get(cliqueName, 0), "PodClique %s of replica 0 is left unchanged", cliqueName)
+		updated := get(cliqueName, 1)
+		assert.Equal(t, f.newRevision.Name, updated.Labels[apicommon.LabelPodCliqueSetRevision], "replica 1 is still synced")
+		assert.Equal(t, "new", updated.Labels["version"])
+	}
+	close(recorder.Events)
+	var warnings int
+	for event := range recorder.Events {
+		if strings.HasPrefix(event, corev1.EventTypeWarning+" "+constants.ReasonPodCliqueRevisionNotFound) {
+			assert.Contains(t, event, f.oldRevision.Name)
+			warnings++
+		}
+	}
+	assert.Equal(t, 2, warnings, "each PodClique left unchanged is reported")
+}
+
+// TestBuildResourcePreservedPCLQMissingTemplateHashKeepsOldRevision verifies that a preserved PodClique missing
+// LabelPodTemplateHash computes a hash from its preserved revision without stamping UpdateRevision.
+func TestBuildResourcePreservedPCLQMissingTemplateHashKeepsOldRevision(t *testing.T) {
+	f := newCoherentUpdateFixture(t)
+	pclq := f.runningPCLQ("leader")
+	delete(pclq.Labels, apicommon.LabelPodTemplateHash)
+	r := _resource{scheme: groveclientscheme.Scheme}
+
+	require.NoError(t, r.buildResource(logr.Discard(), f.pcs, 0, true, []appsv1.ControllerRevision{*f.oldRevision, *f.newRevision}, pclq))
+	assert.Equal(t, f.oldRevision.Name, pclq.Labels[apicommon.LabelPodCliqueSetRevision], "preserved PodClique must not be stamped with UpdateRevision")
+	assert.NotEmpty(t, pclq.Labels[apicommon.LabelPodTemplateHash])
+}
+
+// TestCreateOrUpdatePCLQsMissingPreservedRevisionViaStatusCurrentRevision verifies that when a preserved PodClique
+// has no revision label and falls back to Status.CurrentRevision, the warning event reports that revision name.
+func TestCreateOrUpdatePCLQsMissingPreservedRevisionViaStatusCurrentRevision(t *testing.T) {
+	f := newCoherentUpdateFixture(t)
+	leader0 := f.runningPCLQ("leader")
+	delete(leader0.Labels, apicommon.LabelPodCliqueSetRevision)
+	leader0.Status.CurrentRevision = f.oldRevision.Name
+	cl := testutils.SetupFakeClient(f.pcs, f.newRevision, leader0)
+	recorder := record.NewFakeRecorder(10)
+	r := _resource{client: cl, scheme: groveclientscheme.Scheme, eventRecorder: recorder}
+
+	require.NoError(t, r.createOrUpdatePCLQs(t.Context(), logr.Discard(), f.pcs, []string{leader0.Name}, []int{0}, []appsv1.ControllerRevision{*f.newRevision}))
+
+	close(recorder.Events)
+	var foundWarning bool
+	for event := range recorder.Events {
+		if strings.HasPrefix(event, corev1.EventTypeWarning+" "+constants.ReasonPodCliqueRevisionNotFound) {
+			assert.Contains(t, event, f.oldRevision.Name)
+			foundWarning = true
+		}
+	}
+	assert.True(t, foundWarning, "expected warning event naming the missing Status.CurrentRevision")
 }
 
 func getExistingPodCliques(t *testing.T, cl client.Client, pcsObjMeta metav1.ObjectMeta) []grovecorev1beta1.PodClique {
@@ -1356,4 +1487,59 @@ func triageContainersByMNNVLClaim(containers []corev1.Container) (withClaim, wit
 		}
 	}
 	return withClaim, withoutClaim
+}
+
+// coherentUpdateFixture is a PodCliqueSet with two replicas during a coherent update from oldRevision to
+// newRevision. Replica 1 is under update. Replica 0 still runs oldRevision.
+type coherentUpdateFixture struct {
+	pcs         *grovecorev1beta1.PodCliqueSet
+	oldRevision *appsv1.ControllerRevision
+	newRevision *appsv1.ControllerRevision
+}
+
+func newCoherentUpdateFixture(t *testing.T) coherentUpdateFixture {
+	t.Helper()
+	pcs := testutils.NewPodCliqueSetBuilder(testPCSName, testPCSNamespace, uuid.NewUUID()).
+		WithReplicas(2).
+		WithStandaloneClique("leader").
+		WithStandaloneClique("worker").
+		WithUpdateStrategy(&grovecorev1beta1.PodCliqueSetUpdateStrategy{Type: grovecorev1beta1.CoherentStrategy}).
+		Build()
+	for _, clique := range pcs.Spec.Template.Cliques {
+		clique.Spec.PodSpec.Containers = []corev1.Container{{Name: "test-container", Image: "old-image"}}
+	}
+	storeRevision := func(number int64) *appsv1.ControllerRevision {
+		data, err := controllerrevision.EncodeTemplate(&pcs.Spec.Template)
+		require.NoError(t, err)
+		revision := controllerrevision.Build(pcs, data, number, 0)
+		revision.UID = uuid.NewUUID()
+		return revision
+	}
+	oldRevision := storeRevision(1)
+	for _, clique := range pcs.Spec.Template.Cliques {
+		clique.Spec.PodSpec.Containers[0].Image = "new-image"
+	}
+	newRevision := storeRevision(2)
+	pcs.Status.CurrentGenerationHash = new("new-generation")
+	pcs.Status.UpdateRevision = newRevision.Name
+	pcs.Status.CurrentRevision = oldRevision.Name
+	pcs.Status.UpdateProgress = &grovecorev1beta1.PodCliqueSetUpdateProgress{
+		UpdateStartedAt:   metav1.Now(),
+		CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{ReplicaIndex: 1}},
+	}
+	return coherentUpdateFixture{pcs: pcs, oldRevision: oldRevision, newRevision: newRevision}
+}
+
+// runningPCLQ returns a PodClique of replica 0 built from the old revision.
+func (f coherentUpdateFixture) runningPCLQ(cliqueName string) *grovecorev1beta1.PodClique {
+	return testutils.NewPodCliqueBuilder(f.pcs.Name, f.pcs.UID, cliqueName, f.pcs.Namespace, 0).
+		WithLabels(map[string]string{
+			apicommon.LabelPodCliqueSetRevision:       f.oldRevision.Name,
+			apicommon.LabelPodCliqueSetGenerationHash: "old-generation",
+			apicommon.LabelPodTemplateHash:            "old-hash",
+		}).
+		WithOptions(func(pclq *grovecorev1beta1.PodClique) {
+			pclq.Spec.PodSpec.Containers = []corev1.Container{{Name: "test-container", Image: "old-image"}}
+		}).
+		Build()
 }

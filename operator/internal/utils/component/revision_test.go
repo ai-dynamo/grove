@@ -28,6 +28,279 @@ import (
 	"k8s.io/apimachinery/pkg/util/uuid"
 )
 
+func TestResolvePodTemplateHash(t *testing.T) {
+	pcs := newRevisionTestPCS()
+	revision := storeRevision(t, pcs, 1)
+	revision.Annotations = map[string]string{apicommon.LabelPodCliqueSetGenerationHash: "original-generation"}
+	computed := ComputePCLQPodTemplateHash(pcs.Spec.Template.Cliques[0], pcs.Spec.Template.PriorityClassName)
+	changed := pcs.DeepCopy()
+	changed.Spec.Template.Cliques[0].Spec.PodSpec.Containers[0].Image = "other"
+	changedHash := ComputePCLQPodTemplateHash(changed.Spec.Template.Cliques[0], changed.Spec.Template.PriorityClassName)
+	changedRevision := storeRevision(t, changed, 2)
+	revisions := []appsv1.ControllerRevision{*revision, *changedRevision}
+
+	// Revision without the generation-hash annotation, to test rollback when that annotation is absent.
+	unannotatedPCS := newRevisionTestPCS()
+	unannotatedRevision := storeRevision(t, unannotatedPCS, 1)
+	unannotatedChanged := unannotatedPCS.DeepCopy()
+	unannotatedChanged.Spec.Template.Cliques[0].Spec.PodSpec.Containers[0].Image = "other"
+	unannotatedChangedRevision := storeRevision(t, unannotatedChanged, 2)
+	unannotatedRevisions := []appsv1.ControllerRevision{*unannotatedRevision, *unannotatedChangedRevision}
+
+	tests := []struct {
+		name           string
+		revisions      []appsv1.ControllerRevision
+		pcs            *grovecorev1beta1.PodCliqueSet
+		template       *grovecorev1beta1.PodCliqueSetTemplateSpec
+		existingLabels map[string]string
+		// convergedHash, convergedRevision and convergedGeneration are the status fields recorded on existing.
+		convergedHash       string
+		convergedRevision   string
+		convergedGeneration string
+		wantHash            string
+		wantReason          PodTemplateHashResolutionReason
+	}{
+		{
+			name:     "a rolled back update keeps the hash its Pods converged to via Status.CurrentRevision",
+			template: &pcs.Spec.Template,
+			existingLabels: map[string]string{
+				apicommon.LabelPodTemplateHash:      "hash-of-the-superseded-update",
+				apicommon.LabelPodCliqueSetRevision: changedRevision.Name,
+			},
+			convergedHash:     "hash-of-another-build",
+			convergedRevision: revision.Name,
+			wantHash:          "hash-of-another-build",
+			wantReason:        PodTemplateHashReasonPreserved,
+		},
+		{
+			name:      "a rolled back update with Status.CurrentRevision succeeds even when the generation-hash annotation is removed",
+			revisions: unannotatedRevisions,
+			pcs:       unannotatedPCS,
+			template:  &unannotatedPCS.Spec.Template,
+			existingLabels: map[string]string{
+				apicommon.LabelPodTemplateHash:      "hash-of-the-superseded-update",
+				apicommon.LabelPodCliqueSetRevision: unannotatedChangedRevision.Name,
+			},
+			convergedHash:       "hash-of-another-build",
+			convergedRevision:   unannotatedRevision.Name,
+			convergedGeneration: "original-generation",
+			wantHash:            "hash-of-another-build",
+			wantReason:          PodTemplateHashReasonPreserved,
+		},
+		{
+			name:     "a legacy rolled back update without Status.CurrentRevision resolves via generation-hash annotation",
+			template: &pcs.Spec.Template,
+			existingLabels: map[string]string{
+				apicommon.LabelPodTemplateHash:      "hash-of-the-superseded-update",
+				apicommon.LabelPodCliqueSetRevision: changedRevision.Name,
+			},
+			convergedHash:       "hash-of-another-build",
+			convergedGeneration: "original-generation",
+			wantHash:            "hash-of-another-build",
+			wantReason:          PodTemplateHashReasonPreserved,
+		},
+		{
+			name:      "a legacy rolled back update with the generation-hash annotation removed falls back with history unavailable",
+			revisions: unannotatedRevisions,
+			pcs:       unannotatedPCS,
+			template:  &unannotatedPCS.Spec.Template,
+			existingLabels: map[string]string{
+				apicommon.LabelPodTemplateHash:      "hash-of-the-superseded-update",
+				apicommon.LabelPodCliqueSetRevision: unannotatedChangedRevision.Name,
+			},
+			convergedHash:       "hash-of-another-build",
+			convergedGeneration: "original-generation",
+			wantHash:            computed,
+			wantReason:          PodTemplateHashReasonHistoryUnavailableFallback,
+		},
+		{
+			name:     "the hash Pods converged to wins over an equivalent label hash",
+			template: &pcs.Spec.Template,
+			existingLabels: map[string]string{
+				apicommon.LabelPodTemplateHash:      "hash-computed-from-another-spelling",
+				apicommon.LabelPodCliqueSetRevision: revision.Name,
+			},
+			convergedHash:       "hash-of-another-build",
+			convergedRevision:   revision.Name,
+			convergedGeneration: "original-generation",
+			wantHash:            "hash-of-another-build",
+			wantReason:          PodTemplateHashReasonPreserved,
+		},
+		{
+			name:     "Pods of an unknown generation fall back with history unavailable",
+			template: &pcs.Spec.Template,
+			existingLabels: map[string]string{
+				apicommon.LabelPodTemplateHash:      "hash-of-the-superseded-update",
+				apicommon.LabelPodCliqueSetRevision: changedRevision.Name,
+			},
+			convergedHash:       "hash-of-another-build",
+			convergedGeneration: "unknown-generation",
+			wantHash:            computed,
+			wantReason:          PodTemplateHashReasonHistoryUnavailableFallback,
+		},
+		{
+			name:       "a new PodClique gets the computed hash",
+			template:   &pcs.Spec.Template,
+			wantHash:   computed,
+			wantReason: PodTemplateHashReasonComputed,
+		},
+		{
+			name:     "an unchanged pod template keeps a hash computed differently",
+			template: &pcs.Spec.Template,
+			existingLabels: map[string]string{
+				apicommon.LabelPodTemplateHash:      "hash-of-another-build",
+				apicommon.LabelPodCliqueSetRevision: revision.Name,
+			},
+			wantHash:   "hash-of-another-build",
+			wantReason: PodTemplateHashReasonPreserved,
+		},
+		{
+			name:     "a changed pod template gets the computed hash",
+			template: &changed.Spec.Template,
+			existingLabels: map[string]string{
+				apicommon.LabelPodTemplateHash:      "hash-of-another-build",
+				apicommon.LabelPodCliqueSetRevision: revision.Name,
+			},
+			wantHash:   changedHash,
+			wantReason: PodTemplateHashReasonTemplateChanged,
+		},
+		{
+			name:           "a PodClique without a revision uses legacy fallback",
+			template:       &pcs.Spec.Template,
+			existingLabels: map[string]string{apicommon.LabelPodTemplateHash: "hash-of-another-build"},
+			wantHash:       computed,
+			wantReason:     PodTemplateHashReasonLegacyFallback,
+		},
+		{
+			name:                "a legacy PodClique with converged generation hash but no revision markers uses legacy fallback",
+			template:            &changed.Spec.Template,
+			existingLabels:      map[string]string{apicommon.LabelPodTemplateHash: "hash-of-another-build"},
+			convergedHash:       "hash-of-another-build",
+			convergedGeneration: "legacy-generation-not-in-revisions",
+			wantHash:            changedHash,
+			wantReason:          PodTemplateHashReasonLegacyFallback,
+		},
+		{
+			name:     "a deleted revision falls back to the computed hash with history unavailable",
+			template: &pcs.Spec.Template,
+			existingLabels: map[string]string{
+				apicommon.LabelPodTemplateHash:      "hash-of-another-build",
+				apicommon.LabelPodCliqueSetRevision: "deleted",
+			},
+			wantHash:   computed,
+			wantReason: PodTemplateHashReasonHistoryUnavailableFallback,
+		},
+		{
+			name:     "a deleted Status.CurrentRevision falls back with history unavailable",
+			template: &pcs.Spec.Template,
+			existingLabels: map[string]string{
+				apicommon.LabelPodTemplateHash:      "hash-of-the-superseded-update",
+				apicommon.LabelPodCliqueSetRevision: changedRevision.Name,
+			},
+			convergedHash:     "hash-of-another-build",
+			convergedRevision: "deleted",
+			wantHash:          computed,
+			wantReason:        PodTemplateHashReasonHistoryUnavailableFallback,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			testRevisions := revisions
+			if tc.revisions != nil {
+				testRevisions = tc.revisions
+			}
+			testPCS := pcs
+			if tc.pcs != nil {
+				testPCS = tc.pcs
+			}
+			var existing *grovecorev1beta1.PodClique
+			if tc.existingLabels != nil {
+				existing = testutils.NewPodCliqueBuilder("pcs", testPCS.UID, "worker", "default", 0).WithLabels(tc.existingLabels).Build()
+				if tc.convergedHash != "" {
+					existing.Status.CurrentPodTemplateHash = &tc.convergedHash
+				}
+				if tc.convergedRevision != "" {
+					existing.Status.CurrentRevision = tc.convergedRevision
+				}
+				if tc.convergedGeneration != "" {
+					existing.Status.CurrentPodCliqueSetGenerationHash = &tc.convergedGeneration
+				}
+			}
+			resolution, err := ResolvePodTemplateHash(testRevisions, tc.template, "worker", existing)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantHash, resolution.Hash)
+			assert.Equal(t, tc.wantReason, resolution.Reason)
+		})
+	}
+}
+
+// All members of a clique share the hash carried forward from an existing member.
+func TestResolvePCSGPodTemplateHashes(t *testing.T) {
+	pcs := newRevisionTestPCS()
+	revision := storeRevision(t, pcs, 1)
+	changed := pcs.DeepCopy()
+	changed.Spec.Template.Cliques[0].Spec.PodSpec.Containers[0].Image = "other"
+	changedRevision := storeRevision(t, changed, 2)
+	pcsg := testutils.NewPodCliqueScalingGroupBuilder("pcs-0-sg", "default", "pcs", 0).
+		WithCliqueNames([]string{"worker", "leader"}).WithReplicas(2).Build()
+
+	t.Run("carries forward hash from an unchanged member to all replicas of the clique", func(t *testing.T) {
+		member := testutils.NewPCSGPodCliqueBuilder("pcs-0-sg-0-worker", "default", "pcs", pcsg.Name, 0, 0).
+			WithLabels(map[string]string{
+				apicommon.LabelPodTemplateHash:      "hash-of-another-build",
+				apicommon.LabelPodCliqueSetRevision: revision.Name,
+			}).Build()
+
+		res, err := ResolvePCSGPodTemplateHashes([]appsv1.ControllerRevision{*revision}, &pcs.Spec.Template, pcsg, []grovecorev1beta1.PodClique{*member})
+
+		require.NoError(t, err)
+		assert.Equal(t, map[string]string{
+			"worker": "hash-of-another-build",
+			"leader": ComputePCLQPodTemplateHash(pcs.Spec.Template.Cliques[1], pcs.Spec.Template.PriorityClassName),
+		}, res.HashByClique)
+		assert.Empty(t, res.HistoryUnavailableCliques)
+		assert.Equal(t, "hash-of-another-build", GetPCLQTemplateHashes(pcsg, res.HashByClique)["pcs-0-sg-1-worker"])
+	})
+
+	t.Run("skips a member whose template differs and adopts a later matching member on rollback", func(t *testing.T) {
+		member0 := testutils.NewPCSGPodCliqueBuilder("pcs-0-sg-0-worker", "default", "pcs", pcsg.Name, 0, 0).
+			WithLabels(map[string]string{
+				apicommon.LabelPodTemplateHash:      "hash-of-changed-build",
+				apicommon.LabelPodCliqueSetRevision: changedRevision.Name,
+			}).Build()
+		member1 := testutils.NewPCSGPodCliqueBuilder("pcs-0-sg-1-worker", "default", "pcs", pcsg.Name, 0, 1).
+			WithLabels(map[string]string{
+				apicommon.LabelPodTemplateHash:      "hash-of-original-build",
+				apicommon.LabelPodCliqueSetRevision: revision.Name,
+			}).Build()
+
+		res, err := ResolvePCSGPodTemplateHashes(
+			[]appsv1.ControllerRevision{*revision, *changedRevision},
+			&pcs.Spec.Template,
+			pcsg,
+			[]grovecorev1beta1.PodClique{*member0, *member1},
+		)
+
+		require.NoError(t, err)
+		assert.Equal(t, "hash-of-original-build", res.HashByClique["worker"])
+		assert.Empty(t, res.HistoryUnavailableCliques)
+	})
+
+	t.Run("reports cliques that fell back due to unavailable revision history", func(t *testing.T) {
+		member := testutils.NewPCSGPodCliqueBuilder("pcs-0-sg-0-worker", "default", "pcs", pcsg.Name, 0, 0).
+			WithLabels(map[string]string{
+				apicommon.LabelPodTemplateHash:      "hash-of-another-build",
+				apicommon.LabelPodCliqueSetRevision: "deleted-revision",
+			}).Build()
+
+		res, err := ResolvePCSGPodTemplateHashes([]appsv1.ControllerRevision{*revision}, &pcs.Spec.Template, pcsg, []grovecorev1beta1.PodClique{*member})
+
+		require.NoError(t, err)
+		assert.Equal(t, ComputePCLQPodTemplateHash(pcs.Spec.Template.Cliques[0], pcs.Spec.Template.PriorityClassName), res.HashByClique["worker"])
+		assert.Equal(t, []string{"worker"}, res.HistoryUnavailableCliques)
+	})
+}
+
 func newRevisionTestPCS() *grovecorev1beta1.PodCliqueSet {
 	return testutils.NewPodCliqueSetBuilder("pcs", "default", uuid.NewUUID()).
 		WithReplicas(2).
@@ -45,132 +318,4 @@ func storeRevision(t *testing.T, pcs *grovecorev1beta1.PodCliqueSet, number int6
 	revision := controllerrevision.Build(pcs, data, number, 0)
 	revision.UID = uuid.NewUUID()
 	return revision
-}
-
-func TestResolvePodTemplateHash(t *testing.T) {
-	pcs := newRevisionTestPCS()
-	revision := storeRevision(t, pcs, 1)
-	revision.Annotations = map[string]string{apicommon.LabelPodCliqueSetGenerationHash: "original-generation"}
-	computed := ComputePCLQPodTemplateHash(pcs.Spec.Template.Cliques[0], pcs.Spec.Template.PriorityClassName)
-	changed := pcs.DeepCopy()
-	changed.Spec.Template.Cliques[0].Spec.PodSpec.Containers[0].Image = "other"
-	changedHash := ComputePCLQPodTemplateHash(changed.Spec.Template.Cliques[0], changed.Spec.Template.PriorityClassName)
-	changedRevision := storeRevision(t, changed, 2)
-	cl := testutils.SetupFakeClient(pcs, revision, changedRevision)
-
-	tests := []struct {
-		name           string
-		template       *grovecorev1beta1.PodCliqueSetTemplateSpec
-		existingLabels map[string]string
-		// convergedHash and convergedGeneration are the hash and generation all Pods converged to.
-		convergedHash       string
-		convergedGeneration string
-		want                string
-	}{
-		{
-			name:     "a rolled back update keeps the hash its Pods converged to",
-			template: &pcs.Spec.Template,
-			existingLabels: map[string]string{
-				apicommon.LabelPodTemplateHash:      "hash-of-the-superseded-update",
-				apicommon.LabelPodCliqueSetRevision: changedRevision.Name,
-			},
-			convergedHash:       "hash-of-another-build",
-			convergedGeneration: "original-generation",
-			want:                "hash-of-another-build",
-		},
-		{
-			name:     "the hash Pods converged to wins over an equivalent label hash",
-			template: &pcs.Spec.Template,
-			existingLabels: map[string]string{
-				apicommon.LabelPodTemplateHash:      "hash-computed-from-another-spelling",
-				apicommon.LabelPodCliqueSetRevision: revision.Name,
-			},
-			convergedHash:       "hash-of-another-build",
-			convergedGeneration: "original-generation",
-			want:                "hash-of-another-build",
-		},
-		{
-			name:     "Pods of another generation are not carried forward",
-			template: &pcs.Spec.Template,
-			existingLabels: map[string]string{
-				apicommon.LabelPodTemplateHash:      "hash-of-the-superseded-update",
-				apicommon.LabelPodCliqueSetRevision: changedRevision.Name,
-			},
-			convergedHash:       "hash-of-another-build",
-			convergedGeneration: "unknown-generation",
-			want:                computed,
-		},
-		{name: "a new PodClique gets the computed hash", template: &pcs.Spec.Template, want: computed},
-		{
-			name:     "an unchanged pod template keeps a hash computed differently",
-			template: &pcs.Spec.Template,
-			existingLabels: map[string]string{
-				apicommon.LabelPodTemplateHash:      "hash-of-another-build",
-				apicommon.LabelPodCliqueSetRevision: revision.Name,
-			},
-			want: "hash-of-another-build",
-		},
-		{
-			name:     "a changed pod template gets the computed hash",
-			template: &changed.Spec.Template,
-			existingLabels: map[string]string{
-				apicommon.LabelPodTemplateHash:      "hash-of-another-build",
-				apicommon.LabelPodCliqueSetRevision: revision.Name,
-			},
-			want: changedHash,
-		},
-		{
-			name:           "a PodClique without a revision gets the computed hash",
-			template:       &pcs.Spec.Template,
-			existingLabels: map[string]string{apicommon.LabelPodTemplateHash: "hash-of-another-build"},
-			want:           computed,
-		},
-		{
-			name:     "a deleted revision counts as a change",
-			template: &pcs.Spec.Template,
-			existingLabels: map[string]string{
-				apicommon.LabelPodTemplateHash:      "hash-of-another-build",
-				apicommon.LabelPodCliqueSetRevision: "deleted",
-			},
-			want: computed,
-		},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			var existing *grovecorev1beta1.PodClique
-			if tc.existingLabels != nil {
-				existing = testutils.NewPodCliqueBuilder("pcs", pcs.UID, "worker", "default", 0).WithLabels(tc.existingLabels).Build()
-				if tc.convergedHash != "" {
-					existing.Status.CurrentPodTemplateHash = &tc.convergedHash
-					existing.Status.CurrentPodCliqueSetGenerationHash = &tc.convergedGeneration
-				}
-			}
-			hash, err := ResolvePodTemplateHash(t.Context(), cl, pcs, tc.template, "worker", existing)
-			require.NoError(t, err)
-			assert.Equal(t, tc.want, hash)
-		})
-	}
-}
-
-// All members of a clique share the hash carried forward from an existing member.
-func TestResolvePCSGPodTemplateHashes(t *testing.T) {
-	pcs := newRevisionTestPCS()
-	revision := storeRevision(t, pcs, 1)
-	pcsg := testutils.NewPodCliqueScalingGroupBuilder("pcs-0-sg", "default", "pcs", 0).
-		WithCliqueNames([]string{"worker", "leader"}).WithReplicas(2).Build()
-	member := testutils.NewPCSGPodCliqueBuilder("pcs-0-sg-0-worker", "default", "pcs", pcsg.Name, 0, 0).
-		WithLabels(map[string]string{
-			apicommon.LabelPodTemplateHash:      "hash-of-another-build",
-			apicommon.LabelPodCliqueSetRevision: revision.Name,
-		}).Build()
-	cl := testutils.SetupFakeClient(pcs, revision)
-
-	hashes, err := ResolvePCSGPodTemplateHashes(t.Context(), cl, pcs, &pcs.Spec.Template, pcsg, []grovecorev1beta1.PodClique{*member})
-
-	require.NoError(t, err)
-	assert.Equal(t, map[string]string{
-		"worker": "hash-of-another-build",
-		"leader": ComputePCLQPodTemplateHash(pcs.Spec.Template.Cliques[1], pcs.Spec.Template.PriorityClassName),
-	}, hashes)
-	assert.Equal(t, "hash-of-another-build", GetPCLQTemplateHashes(pcsg, hashes)["pcs-0-sg-1-worker"])
 }
