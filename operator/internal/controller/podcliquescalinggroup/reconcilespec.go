@@ -80,6 +80,10 @@ func (r *Reconciler) processUpdate(ctx context.Context, logger logr.Logger, pcsg
 	}
 
 	if !componentutils.IsRollingUpdateStrategy(pcs) {
+		if pcsReplicaIndex, err := k8sutils.GetPodCliqueSetReplicaIndex(pcsg.ObjectMeta); err == nil &&
+			componentutils.ShouldPreservePCSReplicaRevision(pcs, pcsReplicaIndex) {
+			return ctrlcommon.ContinueReconcile()
+		}
 		if shouldResetOrTriggerUpdate(pcs, pcsg) {
 			if err = r.initOrResetUpdate(ctx, pcs, pcsg); err != nil {
 				return ctrlcommon.ReconcileWithErrors("could not initialize update for OnDelete", err)
@@ -123,7 +127,8 @@ func shouldResetOrTriggerUpdate(pcs *grovecorev1beta1.PodCliqueSet, pcsg *grovec
 	// If processing of rolling update of PCSG for PCS CurrentGenerationHash is either completed or in-progress,
 	// there is no need to reset or trigger another rolling update of this PCSG for the same PCS CurrentGenerationHash.
 	if pcsg.Status.UpdateProgress != nil &&
-		pcsg.Status.UpdateProgress.PodCliqueSetGenerationHash == *pcs.Status.CurrentGenerationHash {
+		pcsg.Status.UpdateProgress.PodCliqueSetGenerationHash == *pcs.Status.CurrentGenerationHash &&
+		(pcs.Status.UpdateRevision == "" || pcsg.Status.UpdateRevision == "" || pcsg.Status.UpdateRevision == pcs.Status.UpdateRevision) {
 		return false
 	}
 	return true
@@ -135,6 +140,9 @@ func (r *Reconciler) initOrResetUpdate(ctx context.Context, pcs *grovecorev1beta
 	pcsg.Status.UpdateProgress = &grovecorev1beta1.PodCliqueScalingGroupUpdateProgress{
 		UpdateStartedAt:            metav1.Now(),
 		PodCliqueSetGenerationHash: *pcs.Status.CurrentGenerationHash,
+	}
+	if pcs.Status.UpdateRevision != "" {
+		pcsg.Status.UpdateRevision = pcs.Status.UpdateRevision
 	}
 	// OnDelete strategy sets UpdateEndedAt too, since we do not know when all the pods will manually be deleted, and gang termination is disabled when an update is in progress
 	if !componentutils.IsRollingUpdateStrategy(pcs) {

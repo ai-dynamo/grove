@@ -260,6 +260,9 @@ func (r _resource) markRollingUpdateEnd(ctx context.Context, logger logr.Logger,
 	progress.UpdateEndedAt = ptr.To(metav1.Now())
 	pclq.Status.CurrentPodTemplateHash = ptr.To(progress.PodTemplateHash)
 	pclq.Status.CurrentPodCliqueSetGenerationHash = ptr.To(progress.PodCliqueSetGenerationHash)
+	if pclq.Status.UpdateRevision != "" {
+		pclq.Status.CurrentRevision = pclq.Status.UpdateRevision
+	}
 
 	if err := client.IgnoreNotFound(r.client.Status().Patch(ctx, pclq, patch)); err != nil {
 		return groveerr.WrapError(err,

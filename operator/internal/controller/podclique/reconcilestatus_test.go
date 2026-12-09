@@ -988,6 +988,69 @@ func TestMutateUpdateInProgressCondition(t *testing.T) {
 	}
 }
 
+// TestMutateCurrentHashesRevisionLifecycle verifies UpdateRevision and CurrentRevision transitions on PodClique.
+func TestMutateCurrentHashesRevisionLifecycle(t *testing.T) {
+	t.Run("bootstrap records UpdateRevision while pods roll out and CurrentRevision once converged", func(t *testing.T) {
+		pcs, pclq, _ := newPodCliqueHashConvergenceFixture(t)
+		pclq.Labels[apicommon.LabelPodCliqueSetGenerationHash] = *pcs.Status.CurrentGenerationHash
+		pclq.Labels[apicommon.LabelPodCliqueSetRevision] = "pcs-rev-a"
+		pclq.Status.Replicas = 2
+		pclq.Status.UpdatedReplicas = 1
+
+		require.NoError(t, mutateCurrentHashes(logr.Discard(), pcs, pclq))
+		assert.Equal(t, "pcs-rev-a", pclq.Status.UpdateRevision)
+		assert.Empty(t, pclq.Status.CurrentRevision)
+
+		pclq.Status.UpdatedReplicas = 2
+		require.NoError(t, mutateCurrentHashes(logr.Discard(), pcs, pclq))
+		assert.Equal(t, "pcs-rev-a", pclq.Status.UpdateRevision)
+		assert.Equal(t, "pcs-rev-a", pclq.Status.CurrentRevision)
+	})
+
+	t.Run("active update preserves CurrentRevision until completed", func(t *testing.T) {
+		pcs, pclq, templateHash := newPodCliqueHashConvergenceFixture(t)
+		pclq.Labels[apicommon.LabelPodCliqueSetGenerationHash] = *pcs.Status.CurrentGenerationHash
+		pclq.Labels[apicommon.LabelPodCliqueSetRevision] = "pcs-rev-b"
+		pclq.Status.Replicas = 2
+		pclq.Status.UpdatedReplicas = 1
+		pclq.Status.CurrentRevision = "pcs-rev-a"
+		pclq.Status.UpdateRevision = "pcs-rev-b"
+		pclq.Status.UpdateProgress = &grovecorev1beta1.PodCliqueUpdateProgress{
+			UpdateStartedAt:            metav1.Now(),
+			PodCliqueSetGenerationHash: *pcs.Status.CurrentGenerationHash,
+			PodTemplateHash:            templateHash,
+		}
+
+		require.NoError(t, mutateCurrentHashes(logr.Discard(), pcs, pclq))
+		assert.Equal(t, "pcs-rev-b", pclq.Status.UpdateRevision)
+		assert.Equal(t, "pcs-rev-a", pclq.Status.CurrentRevision)
+
+		pclq.Status.UpdatedReplicas = 2
+		pclq.Status.UpdateProgress.UpdateEndedAt = ptr.To(metav1.Now())
+		require.NoError(t, mutateCurrentHashes(logr.Discard(), pcs, pclq))
+		assert.Equal(t, "pcs-rev-b", pclq.Status.UpdateRevision)
+		assert.Equal(t, "pcs-rev-b", pclq.Status.CurrentRevision)
+	})
+
+	t.Run("legacy completed update adopts revision label without restarting", func(t *testing.T) {
+		pcs, pclq, templateHash := newPodCliqueHashConvergenceFixture(t)
+		pclq.Labels[apicommon.LabelPodCliqueSetGenerationHash] = *pcs.Status.CurrentGenerationHash
+		pclq.Labels[apicommon.LabelPodCliqueSetRevision] = "pcs-rev-a"
+		pclq.Status.Replicas = 2
+		pclq.Status.UpdatedReplicas = 2
+		pclq.Status.UpdateProgress = &grovecorev1beta1.PodCliqueUpdateProgress{
+			UpdateStartedAt:            metav1.Now(),
+			UpdateEndedAt:              ptr.To(metav1.Now()),
+			PodCliqueSetGenerationHash: *pcs.Status.CurrentGenerationHash,
+			PodTemplateHash:            templateHash,
+		}
+
+		require.NoError(t, mutateCurrentHashes(logr.Discard(), pcs, pclq))
+		assert.Equal(t, "pcs-rev-a", pclq.Status.UpdateRevision)
+		assert.Equal(t, "pcs-rev-a", pclq.Status.CurrentRevision)
+	})
+}
+
 func newPodCliqueHashConvergenceFixture(t *testing.T) (*grovecorev1beta1.PodCliqueSet, *grovecorev1beta1.PodClique, string) {
 	t.Helper()
 	template := &grovecorev1beta1.PodCliqueTemplateSpec{

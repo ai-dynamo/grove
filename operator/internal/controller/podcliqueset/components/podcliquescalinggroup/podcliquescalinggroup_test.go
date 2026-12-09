@@ -1401,6 +1401,44 @@ func TestGetAnnotations(t *testing.T) {
 	}
 }
 
+// TestBuildResourcePreservedPCSGMissingRevisionLabel verifies how a preserved PCSG handles a missing revision label:
+// it falls back to Status.CurrentRevision when present, and remains unlabeled for a legacy PCSG without claiming UpdateRevision.
+func TestBuildResourcePreservedPCSGMissingRevisionLabel(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, grovecorev1beta1.AddToScheme(scheme))
+	pcs := testutils.NewPodCliqueSetBuilder("test-pcs", "default", "pcs-uid").
+		WithReplicas(2).
+		WithUpdateStrategy(&grovecorev1beta1.PodCliqueSetUpdateStrategy{Type: grovecorev1beta1.CoherentStrategy}).
+		WithPodCliqueSetGenerationHash(new("gen-new")).
+		WithUpdateProgress(&grovecorev1beta1.PodCliqueSetUpdateProgress{
+			UpdateStartedAt:   metav1.Now(),
+			CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{ReplicaIndex: 1}},
+		}).
+		Build()
+	pcs.Status.UpdateRevision = "pcs-rev-new"
+	pcsgConfig := grovecorev1beta1.PodCliqueScalingGroupConfig{
+		Name:         "sga",
+		Replicas:     new(int32(1)),
+		MinAvailable: new(int32(1)),
+		CliqueNames:  []string{"worker"},
+	}
+	r := &_resource{scheme: scheme}
+
+	t.Run("falls back to Status.CurrentRevision when label is missing", func(t *testing.T) {
+		pcsg := pcsgForPCSReplica(pcs, 0, "sga")
+		pcsg.Status.CurrentRevision = "pcs-rev-old"
+		require.NoError(t, r.buildResource(pcsg, pcs, 0, pcsgConfig, true))
+		assert.Equal(t, "pcs-rev-old", pcsg.Labels[apicommon.LabelPodCliqueSetRevision])
+	})
+
+	t.Run("legacy PCSG without label or status revision stays unlabeled", func(t *testing.T) {
+		pcsg := pcsgForPCSReplica(pcs, 0, "sga")
+		require.NoError(t, r.buildResource(pcsg, pcs, 0, pcsgConfig, true))
+		_, hasRevisionLabel := pcsg.Labels[apicommon.LabelPodCliqueSetRevision]
+		assert.False(t, hasRevisionLabel, "preserved legacy PCSG must not claim UpdateRevision")
+	})
+}
+
 func pcsgForPCSReplica(
 	pcs *grovecorev1beta1.PodCliqueSet,
 	pcsReplicaIndex int,

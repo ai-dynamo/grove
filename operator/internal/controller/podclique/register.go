@@ -93,14 +93,16 @@ func (r *Reconciler) RegisterWithManager(mgr ctrl.Manager) error {
 		Complete(r)
 }
 
-// podCliqueSetGenerationLabelChangedPredicate admits owner updates that change the PodCliqueSet generation label.
-// An update that leaves the clique's pod template unchanged changes only this label, not the spec, so the generation
-// of the PodClique does not change. The new generation must still be recorded.
+// podCliqueSetGenerationLabelChangedPredicate admits owner updates that change the PodCliqueSet generation or
+// revision label. An update that leaves the clique's pod template unchanged, or adopts a legacy PodClique into a
+// revision, changes only these labels and not the spec, so the PodClique's generation does not change.
 func podCliqueSetGenerationLabelChangedPredicate() predicate.Predicate {
 	return predicate.Funcs{
 		UpdateFunc: func(updateEvent event.UpdateEvent) bool {
-			return updateEvent.ObjectOld.GetLabels()[apicommon.LabelPodCliqueSetGenerationHash] !=
-				updateEvent.ObjectNew.GetLabels()[apicommon.LabelPodCliqueSetGenerationHash]
+			oldLabels := updateEvent.ObjectOld.GetLabels()
+			newLabels := updateEvent.ObjectNew.GetLabels()
+			return oldLabels[apicommon.LabelPodCliqueSetGenerationHash] != newLabels[apicommon.LabelPodCliqueSetGenerationHash] ||
+				oldLabels[apicommon.LabelPodCliqueSetRevision] != newLabels[apicommon.LabelPodCliqueSetRevision]
 		},
 	}
 }

@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 
+	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	apiconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/internal/constants"
@@ -188,7 +189,8 @@ func shouldResetOrTriggerUpdate(pcs *grovecorev1beta1.PodCliqueSet, pclq *grovec
 	// replaced the Pods, so an update that targets another hash is stale too.
 	targetsCurrentRevision := pclq.Status.UpdateProgress != nil &&
 		pclq.Status.UpdateProgress.PodCliqueSetGenerationHash == *pcs.Status.CurrentGenerationHash &&
-		updateTargetsCurrentPodTemplateHash(pcs, pclq)
+		updateTargetsCurrentPodTemplateHash(pcs, pclq) &&
+		updateTargetsCurrentRevision(pclq)
 	inProgressPCLQUpdateNotStale := componentutils.IsPCLQRollingUpdateInProgress(pclq) && targetsCurrentRevision
 	// PCLQ had an update in the past but that was for an older PCS generation hash.
 	lastCompletedUpdateIsNotStale := componentutils.IsLastPCLQUpdateCompleted(pclq) && targetsCurrentRevision
@@ -197,6 +199,14 @@ func shouldResetOrTriggerUpdate(pcs *grovecorev1beta1.PodCliqueSet, pclq *grovec
 	}
 
 	return true
+}
+
+// updateTargetsCurrentRevision reports whether the PodClique's accepted UpdateRevision matches its revision label.
+// An unset UpdateRevision (legacy adoption) or unset label does not restart an update; status reconciliation adopts
+// the revision instead.
+func updateTargetsCurrentRevision(pclq *grovecorev1beta1.PodClique) bool {
+	labelRevision := pclq.Labels[apicommon.LabelPodCliqueSetRevision]
+	return labelRevision == "" || pclq.Status.UpdateRevision == "" || pclq.Status.UpdateRevision == labelRevision
 }
 
 // updateTargetsCurrentPodTemplateHash reports whether the PodClique's update targets the pod template hash of the
@@ -218,6 +228,9 @@ func (r *Reconciler) initOrResetUpdate(ctx context.Context, pcs *grovecorev1beta
 		UpdateStartedAt:            metav1.Now(),
 		PodCliqueSetGenerationHash: *pcs.Status.CurrentGenerationHash,
 		PodTemplateHash:            podTemplateHash,
+	}
+	if labelRevision := pclq.Labels[apicommon.LabelPodCliqueSetRevision]; labelRevision != "" {
+		pclq.Status.UpdateRevision = labelRevision
 	}
 	// OnDelete strategy sets UpdateEndedAt too, since we do not know when all the pods will manually be deleted, and gang termination is disabled when an update is in progress
 	if !componentutils.IsRollingUpdateStrategy(pcs) {

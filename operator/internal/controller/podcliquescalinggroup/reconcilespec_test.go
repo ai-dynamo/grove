@@ -551,4 +551,29 @@ func TestInitOrResetUpdate(t *testing.T) {
 			assert.Equal(t, int32(0), updatedPCSG.Status.UpdatedReplicas, "UpdatedReplicas should be reset to 0")
 		})
 	}
+
+	t.Run("sets UpdateRevision from PCS without changing CurrentRevision", func(t *testing.T) {
+		pcsUID := uuid.NewUUID()
+		pcs := testutils.NewPodCliqueSetBuilder(testPCSNamePCSG, testNamespacePCSG, pcsUID).
+			WithReplicas(1).
+			WithScalingGroup(testPCSGName, []string{"worker"}).
+			WithPodCliqueSetGenerationHash(ptr.To("gen-b")).
+			Build()
+		pcs.Status.UpdateRevision = "pcs-rev-b"
+		pcsg := testutils.NewPodCliqueScalingGroupBuilder(testPCSGName, testNamespacePCSG, testPCSNamePCSG, 0).
+			WithReplicas(1).
+			WithOwnerReference("PodCliqueSet", testPCSNamePCSG, pcsUID).
+			Build()
+		pcsg.Status.CurrentRevision = "pcs-rev-a"
+		pcsg.Status.UpdateRevision = "pcs-rev-a"
+
+		fakeClient := testutils.SetupFakeClient(pcs, pcsg)
+		reconciler := &Reconciler{client: fakeClient}
+		require.NoError(t, reconciler.initOrResetUpdate(t.Context(), pcs, pcsg))
+
+		updatedPCSG := &grovecorev1beta1.PodCliqueScalingGroup{}
+		require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(pcsg), updatedPCSG))
+		assert.Equal(t, "pcs-rev-b", updatedPCSG.Status.UpdateRevision)
+		assert.Equal(t, "pcs-rev-a", updatedPCSG.Status.CurrentRevision)
+	})
 }

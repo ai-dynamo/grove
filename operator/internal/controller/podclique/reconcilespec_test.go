@@ -742,6 +742,29 @@ func TestInitOrResetUpdate(t *testing.T) {
 			assert.Equal(t, int32(0), updatedPCLQ.Status.UpdatedReplicas, "UpdatedReplicas should be reset to 0")
 		})
 	}
+
+	t.Run("sets UpdateRevision from revision label without changing CurrentRevision", func(t *testing.T) {
+		pcsUID := uuid.NewUUID()
+		pcs := testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, pcsUID).
+			WithReplicas(1).
+			WithStandaloneClique("worker").
+			WithPodCliqueSetGenerationHash(ptr.To("gen-b")).
+			Build()
+		pclq := testutils.NewPodCliqueBuilder(testPCSName, pcsUID, "worker", testNamespace, 0).
+			WithLabels(map[string]string{apicommon.LabelPodCliqueSetRevision: "pcs-rev-b"}).
+			Build()
+		pclq.Status.CurrentRevision = "pcs-rev-a"
+		pclq.Status.UpdateRevision = "pcs-rev-a"
+
+		fakeClient := testutils.SetupFakeClient(pcs, pclq)
+		reconciler := &Reconciler{client: fakeClient}
+		require.NoError(t, reconciler.initOrResetUpdate(t.Context(), pcs, pclq))
+
+		updatedPCLQ := &grovecorev1beta1.PodClique{}
+		require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(pclq), updatedPCLQ))
+		assert.Equal(t, "pcs-rev-b", updatedPCLQ.Status.UpdateRevision)
+		assert.Equal(t, "pcs-rev-a", updatedPCLQ.Status.CurrentRevision)
+	})
 }
 
 // TestUpdateObservedGeneration tests the updateObservedGeneration function for PodClique

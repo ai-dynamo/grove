@@ -112,6 +112,9 @@ func revisionsConverged(ctx context.Context, tc *testctx.TestContext, pcs *grove
 		if label := pclq.Labels[apicommon.LabelPodCliqueSetRevision]; label != rev {
 			return fmt.Errorf("PodClique %s revision label is %q, want %q", pclq.Name, label, rev)
 		}
+		if pclq.Status.UpdateRevision != rev || pclq.Status.CurrentRevision != rev {
+			return fmt.Errorf("PodClique %s current revision %q, update revision %q, want %q", pclq.Name, pclq.Status.CurrentRevision, pclq.Status.UpdateRevision, rev)
+		}
 	}
 
 	pcsgList := &grovev1beta1.PodCliqueScalingGroupList{}
@@ -121,6 +124,9 @@ func revisionsConverged(ctx context.Context, tc *testctx.TestContext, pcs *grove
 	for _, pcsg := range pcsgList.Items {
 		if label := pcsg.Labels[apicommon.LabelPodCliqueSetRevision]; label != rev {
 			return fmt.Errorf("PodCliqueScalingGroup %s revision label is %q, want %q", pcsg.Name, label, rev)
+		}
+		if pcsg.Status.UpdateRevision != rev || pcsg.Status.CurrentRevision != rev {
+			return fmt.Errorf("PodCliqueScalingGroup %s current revision %q, update revision %q, want %q", pcsg.Name, pcsg.Status.CurrentRevision, pcsg.Status.UpdateRevision, rev)
 		}
 	}
 	return nil

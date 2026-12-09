@@ -302,7 +302,6 @@ func (r _resource) doDelete(ctx context.Context, logger logr.Logger, pcs *grovec
 // buildResource configures a PCSG with the desired state from the template. A preserved PCSG keeps its spec,
 // revision and annotations. Every other PCSG is built from spec.template and records UpdateRevision.
 func (r _resource) buildResource(pcsg *grovecorev1beta1.PodCliqueScalingGroup, pcs *grovecorev1beta1.PodCliqueSet, pcsReplica int, pcsgConfig grovecorev1beta1.PodCliqueScalingGroupConfig, pcsgExists bool) error {
-	revision := pcs.Status.UpdateRevision
 	if err := controllerutil.SetControllerReference(pcs, pcsg, r.scheme); err != nil {
 		return groveerr.WrapError(err,
 			errCodeSetControllerReference,
@@ -319,12 +318,19 @@ func (r _resource) buildResource(pcsg *grovecorev1beta1.PodCliqueScalingGroup, p
 	}
 	preserveRevision := pcsgExists && componentutils.ShouldPreservePCSReplicaRevision(pcs, pcsReplica)
 	resourceGenerationHash := pcsg.Labels[apicommon.LabelPodCliqueSetGenerationHash]
+	revision := pcs.Status.UpdateRevision
 	if preserveRevision {
 		// Migrate an existing resource using only its previously reconciled generation.
 		if resourceGenerationHash == "" && pcsg.Status.CurrentPodCliqueSetGenerationHash != nil {
 			resourceGenerationHash = *pcsg.Status.CurrentPodCliqueSetGenerationHash
 		}
+		// Keep the revision label if present, or fall back to the converged status revision. A legacy PCSG
+		// created before revisions existed has neither and stays unlabeled while preserved so it does not claim
+		// UpdateRevision; its revision label is stamped when this replica is selected for update.
 		revision = pcsg.Labels[apicommon.LabelPodCliqueSetRevision]
+		if revision == "" {
+			revision = pcsg.Status.CurrentRevision
+		}
 	} else {
 		resourceGenerationHash = *pcs.Status.CurrentGenerationHash
 		pcsg.Spec.MinAvailable = pcsgConfig.MinAvailable
