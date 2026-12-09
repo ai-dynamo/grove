@@ -16,10 +16,10 @@ package hpa
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"slices"
 	"strconv"
-	"strings"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	"github.com/ai-dynamo/grove/operator/api/common/constants"
@@ -36,9 +36,9 @@ import (
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -50,7 +50,6 @@ const (
 	errCodeCreateOrPatchHPA       grovecorev1beta1.ErrorCode = "ERR_CREATE_OR_PATCH_HPA"
 	errCodeSetControllerReference grovecorev1beta1.ErrorCode = "ERR_SET_CONTROLLER_REFERENCE"
 	errCodeGetPCSReplicaIndex     grovecorev1beta1.ErrorCode = "ERR_GET_PCS_REPLICA_INDEX"
-	errCodeInvalidHPAName         grovecorev1beta1.ErrorCode = "ERR_INVALID_HPA_NAME"
 )
 
 var (
@@ -129,13 +128,6 @@ func (r _resource) Sync(ctx context.Context, logger logr.Logger, pcs *grovecorev
 	existingHPANames := lo.Map(existingHPAs, func(hpa autoscalingv2.HorizontalPodAutoscaler, _ int) string { return hpa.Name })
 
 	expectedHPAInfos := r.computeExpectedHPAs(pcs, state.ExpectedReplicaIndices)
-	for _, expected := range expectedHPAInfos {
-		if errs := validation.IsValidLabelValue(expected.objectKey.Name); len(errs) > 0 {
-			return pcssync.Result{}, groveerr.New(errCodeInvalidHPAName, component.OperationSync,
-				fmt.Sprintf("generated HPA name %q must be valid as a %s label value: %s",
-					expected.objectKey.Name, apicommon.LabelAppNameKey, strings.Join(errs, ", ")))
-		}
-	}
 	tasks := make([]utils.Task, 0, len(existingHPANames)+len(expectedHPAInfos))
 	tasks = append(tasks, r.deleteExcessHPATasks(logger, pcs, existingHPANames, expectedHPAInfos)...)
 	tasks = append(tasks, r.createOrUpdateHPATasks(logger, pcs, expectedHPAInfos)...)
@@ -212,7 +204,7 @@ func computeExpectedHPAsForReplica(pcs *grovecorev1beta1.PodCliqueSet, replicaIn
 		pclqFQN := apicommon.GeneratePodCliqueName(apicommon.ResourceNameReplica{Name: pcs.Name, Replica: replicaIndex}, pclqTemplateSpec.Name)
 		expectedHPAInfos = append(expectedHPAInfos, hpaInfo{
 			replicaIndex:            replicaIndex,
-			objectKey:               client.ObjectKey{Namespace: pcs.Namespace, Name: pclqFQN + "-c"},
+			objectKey:               client.ObjectKey{Namespace: pcs.Namespace, Name: hpaNameForTarget(pclqFQN, "-c")},
 			targetScaleResourceKind: constants.KindPodClique,
 			targetScaleResourceName: pclqFQN,
 			scaleConfig:             *pclqTemplateSpec.Spec.ScaleConfig,
@@ -225,13 +217,24 @@ func computeExpectedHPAsForReplica(pcs *grovecorev1beta1.PodCliqueSet, replicaIn
 		pcsgFQN := apicommon.GeneratePodCliqueScalingGroupName(apicommon.ResourceNameReplica{Name: pcs.Name, Replica: replicaIndex}, pcsgConfig.Name)
 		expectedHPAInfos = append(expectedHPAInfos, hpaInfo{
 			replicaIndex:            replicaIndex,
-			objectKey:               client.ObjectKey{Namespace: pcs.Namespace, Name: pcsgFQN + "-g"},
+			objectKey:               client.ObjectKey{Namespace: pcs.Namespace, Name: hpaNameForTarget(pcsgFQN, "-g")},
 			targetScaleResourceKind: constants.KindPodCliqueScalingGroup,
 			targetScaleResourceName: pcsgFQN,
 			scaleConfig:             *pcsgConfig.ScaleConfig,
 		})
 	}
 	return expectedHPAInfos
+}
+
+func hpaNameForTarget(targetName, suffix string) string {
+	name := targetName + suffix
+	if len(name) <= content.LabelValueMaxLength {
+		return name
+	}
+
+	// The hash form has no numeric replica segment and cannot overlap with a short-form name.
+	hash := sha256.Sum256([]byte(targetName))
+	return fmt.Sprintf("hpa-h%x%s", hash[:16], suffix)
 }
 
 // createOrUpdateHPATasks generates tasks to create or update HPAs.

@@ -449,53 +449,48 @@ func TestSyncHandlesUnlabeledHPAs(t *testing.T) {
 	}
 }
 
-func TestSyncValidatesSuffixedHPANameBeforeReplacingLegacyHPA(t *testing.T) {
+func TestSyncShortensLongHPANameWithoutBlockingOtherHPAs(t *testing.T) {
 	t.Parallel()
 
-	for _, tc := range []struct {
-		name         string
-		replicaIndex int
-		wantLength   int
-	}{
-		{name: "63 characters fits", replicaIndex: 99999, wantLength: 63},
-		{name: "64 characters preserves existing HPA", replicaIndex: 100000, wantLength: 64},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			pcs := testutils.NewPodCliqueSetBuilder(strings.Repeat("a", 48), "default", pcsUID).
-				WithPodCliqueTemplateSpec(
-					testutils.NewPodCliqueTemplateSpecBuilder("worker").
-						WithScaleConfig(ptr.To(int32(1)), 3).
-						Build(),
-				).
-				Build()
-			hpa := hpaForPCSReplica(pcs, tc.replicaIndex)
-			suffixedKey := client.ObjectKeyFromObject(hpa)
-			require.Len(t, suffixedKey.Name, tc.wantLength)
-			hpa.Name = hpa.Spec.ScaleTargetRef.Name
-			hpa.Labels[apicommon.LabelAppNameKey] = hpa.Name
-			legacyKey := client.ObjectKeyFromObject(hpa)
-			cl := testutils.NewTestClientBuilder().WithObjects(hpa).Build()
-			operator := New(cl, cl.Scheme())
+	const (
+		fittingIndex  = 99999
+		overflowIndex = 100000
+	)
+	pcs := testutils.NewPodCliqueSetBuilder(strings.Repeat("a", 48), "default", pcsUID).
+		WithPodCliqueTemplateSpec(
+			testutils.NewPodCliqueTemplateSpecBuilder("worker").
+				WithScaleConfig(ptr.To(int32(1)), 3).
+				Build(),
+		).
+		Build()
 
-			_, err := operator.Sync(t.Context(), logr.Discard(), pcs,
-				&pcssync.State{ExpectedReplicaIndices: []int{tc.replicaIndex}})
+	fittingHPA := hpaForPCSReplica(pcs, fittingIndex)
+	require.Len(t, fittingHPA.Name, 63)
+	fittingHPA.Spec.MaxReplicas = 2
 
-			var existing autoscalingv2.HorizontalPodAutoscaler
-			if tc.wantLength == 64 {
-				var syncError *groveerr.GroveError
-				require.ErrorAs(t, err, &syncError)
-				assert.Equal(t, errCodeInvalidHPAName, syncError.Code)
-				require.NoError(t, cl.Get(t.Context(), legacyKey, &existing))
-				assert.True(t, apierrors.IsNotFound(cl.Get(t.Context(), suffixedKey, &existing)))
-				return
-			}
-			require.NoError(t, err)
-			assert.True(t, apierrors.IsNotFound(cl.Get(t.Context(), legacyKey, &existing)))
-			require.NoError(t, cl.Get(t.Context(), suffixedKey, &existing))
-			assert.Equal(t, legacyKey.Name, existing.Spec.ScaleTargetRef.Name)
-			assert.Equal(t, suffixedKey.Name, existing.Labels[apicommon.LabelAppNameKey])
-		})
-	}
+	legacyHPA := hpaForPCSReplica(pcs, overflowIndex)
+	require.Len(t, legacyHPA.Name, 64)
+	legacyHPA.Name = legacyHPA.Spec.ScaleTargetRef.Name
+	legacyHPA.Labels[apicommon.LabelAppNameKey] = legacyHPA.Name
+
+	excessHPA := hpaForPCSReplica(pcs, 0)
+	cl := testutils.NewTestClientBuilder().WithObjects(fittingHPA, legacyHPA, excessHPA).Build()
+	operator := New(cl, cl.Scheme())
+
+	_, err := operator.Sync(t.Context(), logr.Discard(), pcs,
+		&pcssync.State{ExpectedReplicaIndices: []int{fittingIndex, overflowIndex}})
+	require.NoError(t, err)
+
+	var persisted autoscalingv2.HorizontalPodAutoscaler
+	require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(fittingHPA), &persisted))
+	assert.EqualValues(t, 3, persisted.Spec.MaxReplicas)
+	assert.True(t, apierrors.IsNotFound(cl.Get(t.Context(), client.ObjectKeyFromObject(excessHPA), &persisted)))
+	assert.True(t, apierrors.IsNotFound(cl.Get(t.Context(), client.ObjectKeyFromObject(legacyHPA), &persisted)))
+
+	shortenedKey := client.ObjectKey{Namespace: pcs.Namespace, Name: "hpa-h256dcdb0c7ee4b118177ccab1cee5e2a-c"}
+	require.NoError(t, cl.Get(t.Context(), shortenedKey, &persisted))
+	assert.Equal(t, legacyHPA.Name, persisted.Spec.ScaleTargetRef.Name)
+	assert.Equal(t, shortenedKey.Name, persisted.Labels[apicommon.LabelAppNameKey])
 }
 
 func TestSyncPreservesHPATaskErrorCodes(t *testing.T) {
