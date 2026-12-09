@@ -40,12 +40,9 @@ const errCodeSyncControllerRevision grovecorev1beta1.ErrorCode = "ERR_SYNC_CONTR
 // A false result can still include a newly prepared update. The status is not persisted here.
 func (r *_resource) preparePCSGenerationChange(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, state *pcssync.State, reconcileTime metav1.Time) (bool, error) {
 	legacyGenerationHash, schedulingConfigurationHash, combinedGenerationHash := componentutils.ComputePCSHashes(pcs)
-	var targetRevision *appsv1.ControllerRevision
-	var controllerRevisions []appsv1.ControllerRevision
+	targetRevision := state.TargetRevision
 	var targetRevisionName string
-	if state != nil && state.TargetRevision != nil {
-		targetRevision = state.TargetRevision
-		controllerRevisions = state.ControllerRevisions
+	if targetRevision != nil {
 		targetRevisionName = targetRevision.Name
 	}
 
@@ -62,7 +59,7 @@ func (r *_resource) preparePCSGenerationChange(ctx context.Context, pcs *groveco
 	startUpdate := false
 	var previousTemplate *grovecorev1beta1.PodCliqueSetTemplateSpec
 	if pcs.Status.UpdateRevision != "" {
-		previousRevision := controllerrevision.FindByName(controllerRevisions, pcs.Status.UpdateRevision)
+		previousRevision := controllerrevision.FindByName(state.ControllerRevisions, pcs.Status.UpdateRevision)
 		if previousRevision != nil {
 			var err error
 			previousTemplate, err = controllerrevision.Template(previousRevision)

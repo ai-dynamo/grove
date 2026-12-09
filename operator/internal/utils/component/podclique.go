@@ -306,8 +306,8 @@ func computePCLQPodTemplateHashFromPCS(pcs *grovecorev1beta1.PodCliqueSet, pclqO
 // PreservedPodCliqueRevision returns the ControllerRevision name recorded on a preserved PodClique,
 // reading LabelPodCliqueSetRevision first and falling back to Status.CurrentRevision when the label is absent.
 func PreservedPodCliqueRevision(pclq *grovecorev1beta1.PodClique) string {
-	if rev := pclq.Labels[apicommon.LabelPodCliqueSetRevision]; rev != "" {
-		return rev
+	if pcsRevision := pclq.Labels[apicommon.LabelPodCliqueSetRevision]; pcsRevision != "" {
+		return pcsRevision
 	}
 	return pclq.Status.CurrentRevision
 }

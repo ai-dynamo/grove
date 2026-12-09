@@ -79,9 +79,14 @@ func (r *Reconciler) processUpdate(ctx context.Context, logger logr.Logger, pcsg
 		return ctrlcommon.ReconcileWithErrors(fmt.Sprintf("could not get owner PodCliqueSet for PodCliqueScalingGroup: %v", pcsgObjectKey), err)
 	}
 
+	pcsReplicaIndex, err := k8sutils.GetPodCliqueSetReplicaIndex(pcsg.ObjectMeta)
+	if err != nil {
+		logger.Error(err, "Cannot process pending updates for PodCliqueScalingGroup because its PodCliqueSet replica index is invalid", "podCliqueScalingGroup", pcsgObjectKey)
+		return ctrlcommon.ContinueReconcile()
+	}
+
 	if !componentutils.IsRollingUpdateStrategy(pcs) {
-		if pcsReplicaIndex, err := k8sutils.GetPodCliqueSetReplicaIndex(pcsg.ObjectMeta); err == nil &&
-			componentutils.ShouldPreservePCSReplicaRevision(pcs, pcsReplicaIndex) {
+		if componentutils.ShouldPreservePCSReplicaRevision(pcs, pcsReplicaIndex) {
 			return ctrlcommon.ContinueReconcile()
 		}
 		if shouldResetOrTriggerUpdate(pcs, pcsg) {
@@ -94,11 +99,6 @@ func (r *Reconciler) processUpdate(ctx context.Context, logger logr.Logger, pcsg
 
 	if pcs.Status.UpdateProgress == nil || len(pcs.Status.UpdateProgress.CurrentlyUpdating) == 0 {
 		// No update has yet been triggered for the PodCliqueSet. Nothing to do here.
-		return ctrlcommon.ContinueReconcile()
-	}
-	pcsReplicaIndex, err := k8sutils.GetPodCliqueSetReplicaIndex(pcsg.ObjectMeta)
-	if err != nil {
-		logger.Error(err, "Cannot process pending updates for PodCliqueScalingGroup because its PodCliqueSet replica index is invalid", "podCliqueScalingGroup", pcsgObjectKey)
 		return ctrlcommon.ContinueReconcile()
 	}
 	if !componentutils.IsPCSReplicaSelectedForUpdate(pcs, pcsReplicaIndex) {

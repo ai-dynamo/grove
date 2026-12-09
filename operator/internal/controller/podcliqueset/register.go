@@ -103,10 +103,12 @@ func (r *Reconciler) controllerRevisionPredicate() predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc: func(_ event.CreateEvent) bool { return false },
 		DeleteFunc: func(e event.DeleteEvent) bool {
-			if e.Object != nil {
-				if ownerRef := metav1.GetControllerOf(e.Object); ownerRef != nil && ownerRef.Kind == constants.KindPodCliqueSet {
-					r.controllerRevisionExpectations.ObserveDeletion(e.Object.GetNamespace(), ownerRef.Name, ownerRef.UID, e.Object.GetName(), e.Object.GetUID())
-				}
+			if e.Object == nil {
+				return true
+			}
+			ownerRef := metav1.GetControllerOf(e.Object)
+			if ownerRef != nil && ownerRef.Kind == constants.KindPodCliqueSet {
+				r.controllerRevisionExpectations.ObserveDeletion(e.Object.GetNamespace(), ownerRef.Name, ownerRef.UID, e.Object.GetName(), e.Object.GetUID())
 			}
 			return true
 		},

@@ -775,6 +775,24 @@ func TestCurrentGenerationPodGangNames(t *testing.T) {
 	assert.Equal(t, sets.New(apicommon.GenerateAnchorPodGangName(rnr, "200")), got)
 }
 
+// TestReconcileStandalonePCLQDistributionProceedsOnceTemplatePropagated verifies the coherent-update wait ends once
+// the owner has written the PodClique for the current generation. The pod template hash label always equals the
+// expected hash, so only the generation label shows that the template is current.
+func TestReconcileStandalonePCLQDistributionProceedsOnceTemplatePropagated(t *testing.T) {
+	ss := &syncSnapshot{
+		pcs: pcsCoherentUpdating(), pcsReplicaIndex: testPCSReplicaIndex, pclq: pclqAtGeneration("new-generation"), cliqueName: testCliqueName,
+		expectedPodTemplateHash: "hash",
+		// No anchor entry for the clique, so the distribution stops at the next check with a different requeue.
+		pgm: pgmWithEntries(),
+	}
+	r := &_resource{client: testutils.NewTestClientBuilder().Build()}
+
+	err := r.reconcileStandalonePCLQDistribution(context.Background(), logr.Discard(), ss)
+
+	require.True(t, groveerr.IsRequeueAfter(err))
+	assert.NotContains(t, err.Error(), "template not yet propagated")
+}
+
 // anchorEntryWithCliques builds an Anchor PodGangEntry carrying the given standalone PodClique counts.
 func anchorEntryWithCliques(epoch string, cliques map[string]int32) grovecorev1beta1.PodGangEntry {
 	return testutils.NewPodGangEntryBuilder("hash", epoch).
@@ -812,24 +830,6 @@ func pclqAtGeneration(generation string) *grovecorev1beta1.PodClique {
 			apicommon.LabelPodCliqueSetGenerationHash: generation,
 		}).
 		Build()
-}
-
-// TestReconcileStandalonePCLQDistributionProceedsOnceTemplatePropagated verifies the coherent-update wait ends once
-// the owner has written the PodClique for the current generation. The pod template hash label always equals the
-// expected hash, so only the generation label shows that the template is current.
-func TestReconcileStandalonePCLQDistributionProceedsOnceTemplatePropagated(t *testing.T) {
-	ss := &syncSnapshot{
-		pcs: pcsCoherentUpdating(), pcsReplicaIndex: testPCSReplicaIndex, pclq: pclqAtGeneration("new-generation"), cliqueName: testCliqueName,
-		expectedPodTemplateHash: "hash",
-		// No anchor entry for the clique, so the distribution stops at the next check with a different requeue.
-		pgm: pgmWithEntries(),
-	}
-	r := &_resource{client: testutils.NewTestClientBuilder().Build()}
-
-	err := r.reconcileStandalonePCLQDistribution(context.Background(), logr.Discard(), ss)
-
-	require.True(t, groveerr.IsRequeueAfter(err))
-	assert.NotContains(t, err.Error(), "template not yet propagated")
 }
 
 // listPodsForPodGang lists pods in the test namespace carrying the given PodGang label.

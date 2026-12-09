@@ -38,7 +38,6 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/samber/lo"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -64,8 +63,8 @@ type syncSnapshot struct {
 type memberRevision struct {
 	// name is the ControllerRevision name. It is empty while the PodCliqueSet has no revision.
 	name string
-	// template is the PodCliqueSet template of the revision.
-	template *grovecorev1beta1.PodCliqueSetTemplateSpec
+	// pcsTemplate is the PodCliqueSet template of the revision.
+	pcsTemplate *grovecorev1beta1.PodCliqueSetTemplateSpec
 	// generationHash is the PodCliqueSet generation of members built from the revision.
 	generationHash string
 	// hashByClique is the pod template hash of the members of each clique built from the revision.
@@ -79,19 +78,12 @@ type memberRevision struct {
 //   - Every other member is built from spec.template.
 func (ss *syncSnapshot) targetRevisionForMember(pclq *grovecorev1beta1.PodClique, preserveRevision bool) (memberRevision, error) {
 	latest := ss.latestRevision
-	if latest.template == nil {
-		latest = memberRevision{
-			name:           ss.pcs.Status.UpdateRevision,
-			template:       &ss.pcs.Spec.Template,
-			generationHash: ptr.Deref(ss.pcs.Status.CurrentGenerationHash, ""),
-		}
-	}
 	if !preserveRevision {
 		return latest, nil
 	}
 	pcsRevision := componentutils.PreservedPodCliqueRevision(pclq)
-	if template, ok := ss.templatesByRevision[pcsRevision]; ok {
-		return memberRevision{name: pcsRevision, template: template, generationHash: latest.generationHash, hashByClique: latest.hashByClique}, nil
+	if pcsTemplate, ok := ss.templatesByRevision[pcsRevision]; ok {
+		return memberRevision{name: pcsRevision, pcsTemplate: pcsTemplate, generationHash: latest.generationHash, hashByClique: latest.hashByClique}, nil
 	}
 	if pcsRevision != "" && pcsRevision != latest.name {
 		return memberRevision{}, fmt.Errorf("%w: ControllerRevision %s of PodClique %v", componentutils.ErrPreservedRevisionNotFound, pcsRevision, client.ObjectKeyFromObject(pclq))
@@ -104,25 +96,23 @@ func (m memberRevision) podTemplateHash(cliqueTemplate *grovecorev1beta1.PodCliq
 	if hash, ok := m.hashByClique[cliqueTemplate.Name]; ok {
 		return hash
 	}
-	return componentutils.ComputePCLQPodTemplateHash(cliqueTemplate, m.template.PriorityClassName)
+	return componentutils.ComputePCLQPodTemplateHash(cliqueTemplate, m.pcsTemplate.PriorityClassName)
 }
 
-// resolveMemberRevisions fills the revisions that member PodCliques are built from, see targetRevisionForMember.
-// ControllerRevisions owned by the PodCliqueSet are listed once and shared across hash resolution and preserved
-// member template decoding.
+// resolveMemberRevisions fills the revisions that member PodCliques are built from, see targetRevisionForMember, and
+// the expected pod template hash of each member PodClique in expectedPCLQPodTemplateHashMap. ControllerRevisions
+// owned by the PodCliqueSet are listed once and shared across hash resolution and preserved member template decoding.
 func (r _resource) resolveMemberRevisions(ctx context.Context, logger logr.Logger, ss *syncSnapshot) error {
 	pcs, pcsg := ss.pcs, ss.pcsg
-	wrap := func(err error, message string) error {
-		return groveerr.WrapError(err, errCodeResolveMemberRevision, component.OperationSync,
-			fmt.Sprintf("%s for PodCliqueScalingGroup %v", message, client.ObjectKeyFromObject(pcsg)))
-	}
 	controllerRevisions, err := controllerrevision.ListOwned(ctx, r.client, pcs)
 	if err != nil {
-		return wrap(err, "failed to list ControllerRevisions")
+		return groveerr.WrapError(err, errCodeResolveMemberRevision, component.OperationSync,
+			fmt.Sprintf("failed to list ControllerRevisions for PodCliqueScalingGroup %v", client.ObjectKeyFromObject(pcsg)))
 	}
 	hashResolution, err := componentutils.ResolvePCSGPodTemplateHashes(controllerRevisions, &pcs.Spec.Template, pcsg, ss.existingPCLQs)
 	if err != nil {
-		return wrap(err, "failed to resolve the pod template hashes of members")
+		return groveerr.WrapError(err, errCodeResolveMemberRevision, component.OperationSync,
+			fmt.Sprintf("failed to resolve the pod template hashes of members for PodCliqueScalingGroup %v", client.ObjectKeyFromObject(pcsg)))
 	}
 	if len(hashResolution.HistoryUnavailableCliques) > 0 {
 		logger.Info("ControllerRevision history unavailable while resolving member pod template hashes; falling back to freshly computed hashes",
@@ -130,7 +120,7 @@ func (r _resource) resolveMemberRevisions(ctx context.Context, logger logr.Logge
 	}
 	ss.latestRevision = memberRevision{
 		name:           pcs.Status.UpdateRevision,
-		template:       &pcs.Spec.Template,
+		pcsTemplate:    &pcs.Spec.Template,
 		generationHash: *pcs.Status.CurrentGenerationHash,
 		hashByClique:   hashResolution.HashByClique,
 	}
@@ -151,11 +141,12 @@ func (r _resource) resolveMemberRevisions(ctx context.Context, logger logr.Logge
 		if matchedRevision == nil {
 			continue
 		}
-		template, err := controllerrevision.Template(matchedRevision)
+		pcsTemplate, err := controllerrevision.Template(matchedRevision)
 		if err != nil {
-			return wrap(err, fmt.Sprintf("failed to decode ControllerRevision %s", pcsRevision))
+			return groveerr.WrapError(err, errCodeResolveMemberRevision, component.OperationSync,
+				fmt.Sprintf("failed to decode ControllerRevision %s for PodCliqueScalingGroup %v", pcsRevision, client.ObjectKeyFromObject(pcsg)))
 		}
-		ss.templatesByRevision[pcsRevision] = template
+		ss.templatesByRevision[pcsRevision] = pcsTemplate
 	}
 	return nil
 }
@@ -178,8 +169,8 @@ func (r _resource) relabelUnchangedPCLQs(ctx context.Context, logger logr.Logger
 				pclq.Labels[apicommon.LabelPodCliqueSetGenerationHash] == target.generationHash) {
 			continue
 		}
-		expectedHash, ok := ss.expectedPCLQPodTemplateHashMap[pclq.Name]
-		if !ok || pclq.Labels[apicommon.LabelPodTemplateHash] != expectedHash {
+		expectedPodTemplateHash, ok := ss.expectedPCLQPodTemplateHashMap[pclq.Name]
+		if !ok || pclq.Labels[apicommon.LabelPodTemplateHash] != expectedPodTemplateHash {
 			continue
 		}
 		patch := client.MergeFrom(pclq.DeepCopy())

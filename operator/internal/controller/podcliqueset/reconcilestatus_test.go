@@ -1211,34 +1211,6 @@ func TestUpdateInProgressState(t *testing.T) {
 	}
 }
 
-func markStandalonePCLQConverged(t testing.TB, pcs *grovecorev1beta1.PodCliqueSet, pclq *grovecorev1beta1.PodClique, generationHash string) *grovecorev1beta1.PodClique {
-	t.Helper()
-	expectedTemplateHash, err := componentutils.GetExpectedPCLQPodTemplateHash(pcs, pclq.ObjectMeta)
-	require.NoError(t, err)
-	if pclq.Labels == nil {
-		pclq.Labels = map[string]string{}
-	}
-	pclq.Labels[apicommon.LabelPodTemplateHash] = expectedTemplateHash
-	pclq.Status.CurrentPodTemplateHash = ptr.To(expectedTemplateHash)
-	pclq.Status.CurrentPodCliqueSetGenerationHash = ptr.To(generationHash)
-	pclq.Status.ReadyReplicas = *pclq.Spec.MinAvailable
-	pclq.Status.UpdatedReplicas = *pclq.Spec.MinAvailable
-	return pclq
-}
-
-// pcsgName returns the FQN for a PCSG owned by `testPCSName` at the given replica index, using
-// the same naming scheme as the expected PodCliqueScalingGroups.
-func pcsgName(replicaIndex int) string {
-	switch replicaIndex {
-	case 0:
-		return "test-pcs-0-compute"
-	case 1:
-		return "test-pcs-1-compute"
-	default:
-		return ""
-	}
-}
-
 func TestMutateCurrentRevision(t *testing.T) {
 	tests := []struct {
 		name            string
@@ -1278,5 +1250,33 @@ func TestMutateCurrentRevision(t *testing.T) {
 
 			assert.Equal(t, tc.want, pcs.Status.CurrentRevision)
 		})
+	}
+}
+
+func markStandalonePCLQConverged(t testing.TB, pcs *grovecorev1beta1.PodCliqueSet, pclq *grovecorev1beta1.PodClique, generationHash string) *grovecorev1beta1.PodClique {
+	t.Helper()
+	expectedTemplateHash, err := componentutils.GetExpectedPCLQPodTemplateHash(pcs, pclq.ObjectMeta)
+	require.NoError(t, err)
+	if pclq.Labels == nil {
+		pclq.Labels = map[string]string{}
+	}
+	pclq.Labels[apicommon.LabelPodTemplateHash] = expectedTemplateHash
+	pclq.Status.CurrentPodTemplateHash = ptr.To(expectedTemplateHash)
+	pclq.Status.CurrentPodCliqueSetGenerationHash = ptr.To(generationHash)
+	pclq.Status.ReadyReplicas = *pclq.Spec.MinAvailable
+	pclq.Status.UpdatedReplicas = *pclq.Spec.MinAvailable
+	return pclq
+}
+
+// pcsgName returns the FQN for a PCSG owned by `testPCSName` at the given replica index, using
+// the same naming scheme as the expected PodCliqueScalingGroups.
+func pcsgName(replicaIndex int) string {
+	switch replicaIndex {
+	case 0:
+		return "test-pcs-0-compute"
+	case 1:
+		return "test-pcs-1-compute"
+	default:
+		return ""
 	}
 }

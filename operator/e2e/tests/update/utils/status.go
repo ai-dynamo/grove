@@ -215,14 +215,13 @@ func AssertLegacyGenerationHashConverged(tc *testctx.TestContext) {
 	}
 }
 
-// AssertRevisionsConverged waits until the PodCliqueSet's CurrentRevision equals its UpdateRevision, and every
-// PodClique and PodCliqueScalingGroup of the workload carries that revision label. The PodCliqueSet status moves
-// after its children, so this polls.
+// AssertRevisionsConverged waits until CheckRevisionsConverged reports that the workload's revisions have
+// converged. The PodCliqueSet status moves after its children, so this polls.
 func AssertRevisionsConverged(tc *testctx.TestContext) {
 	tc.T.Helper()
 	var reason error
 	err := wait.PollUntilContextTimeout(tc.Ctx, 2*time.Second, time.Minute, true, func(ctx context.Context) (bool, error) {
-		reason = revisionsNotConverged(ctx, tc)
+		reason = CheckRevisionsConverged(ctx, tc)
 		return reason == nil, nil
 	})
 	if err != nil {
@@ -230,8 +229,10 @@ func AssertRevisionsConverged(tc *testctx.TestContext) {
 	}
 }
 
-// revisionsNotConverged returns why the workload's revisions have not converged, or nil.
-func revisionsNotConverged(ctx context.Context, tc *testctx.TestContext) error {
+// CheckRevisionsConverged returns nil once the workload's PodCliqueSet has an UpdateRevision that is also its
+// CurrentRevision, and every PodClique and PodCliqueScalingGroup of the workload carries that revision on its revision
+// label, UpdateRevision and CurrentRevision. Otherwise it returns why the revisions have not converged.
+func CheckRevisionsConverged(ctx context.Context, tc *testctx.TestContext) error {
 	pcs := &grovev1beta1.PodCliqueSet{}
 	if err := tc.Client.Get(ctx, client.ObjectKey{Name: tc.Workload.Name, Namespace: tc.Namespace}, pcs); err != nil {
 		return err
@@ -245,6 +246,9 @@ func revisionsNotConverged(ctx context.Context, tc *testctx.TestContext) error {
 	var pclqList grovev1beta1.PodCliqueList
 	if err := tc.Client.List(ctx, &pclqList, inNamespace, matchingPCS); err != nil {
 		return err
+	}
+	if len(pclqList.Items) == 0 {
+		return fmt.Errorf("PodCliqueSet %s has no PodCliques", pcs.Name)
 	}
 	for _, pclq := range pclqList.Items {
 		if label := pclq.Labels[apicommon.LabelPodCliqueSetRevision]; label != revision {

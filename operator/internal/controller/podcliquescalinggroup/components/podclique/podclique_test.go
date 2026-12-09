@@ -65,6 +65,8 @@ func TestBuildResourcePreservesUnreconciledPriorGeneration(t *testing.T) {
 	build := func(c *grovecorev1beta1.PodClique, index int, exists bool) {
 		ss.pcsg.Name = fmt.Sprintf("pcs-%d-sg", index)
 		ss.pcsReplicaIndex = index
+		// Every sync resolves the latest revision from the current PodCliqueSet status.
+		ss.latestRevision = latestMemberRevision(pcs)
 		require.NoError(t, r.buildResource(logr.Discard(), ss, 0, c, exists))
 	}
 
@@ -107,7 +109,7 @@ func TestBuildResourceMatchesCliqueByFullName(t *testing.T) {
 	pcs := testutils.NewPodCliqueSetBuilder("pcs", "default", "pcs-uid").WithReplicas(1).WithPodCliqueSetGenerationHash(new("S0")).
 		WithPodCliqueTemplateSpec(a).WithPodCliqueTemplateSpec(za).Build()
 	pcsg := testutils.NewPodCliqueScalingGroupBuilder("pcs-0-sg", "default", pcs.Name, 0).WithCliqueNames([]string{"za", "a"}).Build()
-	ss := &syncSnapshot{pcs: pcs, pcsg: pcsg, pcsReplicaIndex: 0, pgm: newAnchorPodGangMap()}
+	ss := &syncSnapshot{pcs: pcs, pcsg: pcsg, pcsReplicaIndex: 0, pgm: newAnchorPodGangMap(), latestRevision: latestMemberRevision(pcs)}
 	r := _resource{scheme: groveclientscheme.Scheme}
 
 	for _, tc := range []struct {
@@ -152,7 +154,7 @@ func TestDoCreateOrUpdateLeavesPreservedMemberUnchangedWhenRevisionIsMissing(t *
 	cl := testutils.SetupFakeClient(member)
 	recorder := record.NewFakeRecorder(2)
 	r := _resource{client: cl, scheme: groveclientscheme.Scheme, eventRecorder: recorder}
-	ss := &syncSnapshot{pcs: pcs, pcsg: pcsg, pcsReplicaIndex: 1, pgm: newAnchorPodGangMap()}
+	ss := &syncSnapshot{pcs: pcs, pcsg: pcsg, pcsReplicaIndex: 1, pgm: newAnchorPodGangMap(), latestRevision: latestMemberRevision(pcs)}
 	key := client.ObjectKeyFromObject(member)
 	before := &grovecorev1beta1.PodClique{}
 	require.NoError(t, cl.Get(t.Context(), key, before))
@@ -232,7 +234,7 @@ func TestBuildResourceGenerationAndRevision(t *testing.T) {
 			before := child.DeepCopy()
 			r := _resource{scheme: groveclientscheme.Scheme}
 			pcsg := testutils.NewPodCliqueScalingGroupBuilder(fmt.Sprintf("pcs-%d-sg", tc.index), "default", pcs.Name, tc.index).WithCliqueNames([]string{"worker"}).Build()
-			ss := &syncSnapshot{pcs: pcs, pcsg: pcsg, pcsReplicaIndex: tc.index, pgm: newAnchorPodGangMap()}
+			ss := &syncSnapshot{pcs: pcs, pcsg: pcsg, pcsReplicaIndex: tc.index, pgm: newAnchorPodGangMap(), latestRevision: latestMemberRevision(pcs)}
 			require.NoError(t, r.buildResource(logr.Discard(), ss, 0, child, tc.exists))
 			assert.Equal(t, tc.wantMarker, child.Labels[apicommon.LabelPodCliqueSetGenerationHash])
 			if tc.wantMarker == "" {
@@ -952,7 +954,7 @@ func TestBuildResource_MNNVLInjection(t *testing.T) {
 			pcs := newBuildResourcePCS("worker", tc.cliqueAnnotations, tc.containers, tc.initContainers)
 			pcsg := newBuildResourcePCSG(tc.pcsgAnnotations)
 			pclq := emptyMemberPodClique("test-pcs-0-sg-0-worker")
-			ss := &syncSnapshot{pcs: pcs, pcsg: pcsg, pcsReplicaIndex: 0, pgm: newAnchorPodGangMap()}
+			ss := &syncSnapshot{pcs: pcs, pcsg: pcsg, pcsReplicaIndex: 0, pgm: newAnchorPodGangMap(), latestRevision: latestMemberRevision(pcs)}
 
 			require.NoError(t, operator.buildResource(logr.Discard(), ss, 0, pclq, false))
 
@@ -970,7 +972,7 @@ func TestBuildResource_StripsTopologyAnnotation(t *testing.T) {
 	}, nil, nil)
 	pcsg := newBuildResourcePCSG(nil)
 	pclq := emptyMemberPodClique("test-pcs-0-sg-0-worker")
-	ss := &syncSnapshot{pcs: pcs, pcsg: pcsg, pcsReplicaIndex: 0, pgm: newAnchorPodGangMap()}
+	ss := &syncSnapshot{pcs: pcs, pcsg: pcsg, pcsReplicaIndex: 0, pgm: newAnchorPodGangMap(), latestRevision: latestMemberRevision(pcs)}
 
 	operator := &_resource{scheme: groveclientscheme.Scheme}
 	require.NoError(t, operator.buildResource(logr.Discard(), ss, 0, pclq, false))
@@ -1883,7 +1885,17 @@ func newPodCliqueMutationSnapshot() *syncSnapshot {
 	pcsg := testutils.NewPodCliqueScalingGroupBuilder("test-pcs-0-sg", "default", pcs.Name, 0).
 		WithCliqueNames([]string{"worker"}).
 		WithOptions(func(group *grovecorev1beta1.PodCliqueScalingGroup) { group.UID = "current-pcsg-uid" }).Build()
-	return &syncSnapshot{pcs: pcs, pcsg: pcsg, pgm: newAnchorPodGangMap()}
+	return &syncSnapshot{pcs: pcs, pcsg: pcsg, pgm: newAnchorPodGangMap(), latestRevision: latestMemberRevision(pcs)}
+}
+
+// latestMemberRevision returns the revision that resolveMemberRevisions records for spec.template when no member
+// carries a pod template hash forward.
+func latestMemberRevision(pcs *grovecorev1beta1.PodCliqueSet) memberRevision {
+	return memberRevision{
+		name:           pcs.Status.UpdateRevision,
+		pcsTemplate:    &pcs.Spec.Template,
+		generationHash: ptr.Deref(pcs.Status.CurrentGenerationHash, ""),
+	}
 }
 
 func newPodCliqueMutationCandidate(ss *syncSnapshot, tc podCliqueMutationOwnershipCase) *grovecorev1beta1.PodClique {

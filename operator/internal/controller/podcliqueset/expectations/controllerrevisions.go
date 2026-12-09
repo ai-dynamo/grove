@@ -39,12 +39,12 @@ type ControllerRevisions struct {
 
 // Record stores the ControllerRevision name, UID, and revision number that must be observed through the
 // informer cache.
-func (e *ControllerRevisions) Record(pcsObjectMeta metav1.ObjectMeta, name string, uid types.UID, revision int64) {
+func (e *ControllerRevisions) Record(pcsObjectMeta metav1.ObjectMeta, name string, uid types.UID, revisionNumber int64) {
 	e.expectations.Store(controllerRevisionExpectationKey(pcsObjectMeta.Namespace, pcsObjectMeta.Name, pcsObjectMeta.UID), &controllerRevisionExpectation{
-		name:      name,
-		uid:       uid,
-		revision:  revision,
-		expiresAt: e.currentTime().Add(defaultControllerRevisionExpectationTTL),
+		name:           name,
+		uid:            uid,
+		revisionNumber: revisionNumber,
+		expiresAt:      e.currentTime().Add(defaultControllerRevisionExpectationTTL),
 	})
 }
 
@@ -62,8 +62,8 @@ func (e *ControllerRevisions) ClearIfSatisfied(pcsObjectMeta metav1.ObjectMeta, 
 		return e.expectations.CompareAndDelete(key, stored)
 	}
 	for i := range controllerRevisions {
-		rev := &controllerRevisions[i]
-		if rev.Name == expected.name && rev.UID == expected.uid && rev.Revision >= expected.revision {
+		controllerRevision := &controllerRevisions[i]
+		if controllerRevision.Name == expected.name && controllerRevision.UID == expected.uid && controllerRevision.Revision >= expected.revisionNumber {
 			return e.expectations.CompareAndDelete(key, stored)
 		}
 	}
@@ -99,10 +99,10 @@ func (e *ControllerRevisions) currentTime() time.Time {
 // controllerRevisionExpectation is an immutable snapshot. Pointer identity prevents acknowledging an older
 // snapshot from clearing a newer Record.
 type controllerRevisionExpectation struct {
-	name      string
-	uid       types.UID
-	revision  int64
-	expiresAt time.Time
+	name           string
+	uid            types.UID
+	revisionNumber int64
+	expiresAt      time.Time
 }
 
 func controllerRevisionExpectationKey(namespace, name string, uid types.UID) string {

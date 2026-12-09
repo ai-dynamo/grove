@@ -25,6 +25,7 @@ import (
 	k8sutils "github.com/ai-dynamo/grove/operator/internal/utils/kubernetes"
 
 	appsv1 "k8s.io/api/apps/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/utils/ptr"
 )
 
@@ -221,10 +222,29 @@ func compareCliqueWithRevision(
 	if err != nil {
 		return cliqueRevisionUnrecorded, err
 	}
-	if controllerrevision.CliqueTemplatesEqual(revisionTemplate, targetPCSTemplate, cliqueName) {
+	if CliqueTemplatesEqual(revisionTemplate, targetPCSTemplate, cliqueName) {
 		return cliqueRevisionUnchanged, nil
 	}
 	return cliqueRevisionChanged, nil
+}
+
+// CliqueTemplatesEqual reports whether the named clique has the same pod template in both templates.
+// It compares the inputs of the pod template hash: the clique's labels, annotations and pod spec, and the
+// template's priority class name, which overrides the one in the clique's pod spec. A clique missing from either
+// template counts as different.
+func CliqueTemplatesEqual(a, b *grovecorev1beta1.PodCliqueSetTemplateSpec, cliqueName string) bool {
+	if a == nil || b == nil || a.PriorityClassName != b.PriorityClassName {
+		return false
+	}
+	cliqueA, cliqueB := FindPodCliqueTemplateSpecByName(a, cliqueName), FindPodCliqueTemplateSpecByName(b, cliqueName)
+	if cliqueA == nil || cliqueB == nil {
+		return false
+	}
+	podSpecA, podSpecB := cliqueA.Spec.PodSpec, cliqueB.Spec.PodSpec
+	podSpecA.PriorityClassName, podSpecB.PriorityClassName = "", ""
+	return apiequality.Semantic.DeepEqual(cliqueA.Labels, cliqueB.Labels) &&
+		apiequality.Semantic.DeepEqual(cliqueA.Annotations, cliqueB.Annotations) &&
+		apiequality.Semantic.DeepEqual(podSpecA, podSpecB)
 }
 
 // ResolvePCSGPodTemplateHashes selects one target pod-template-hash per clique in pcsg for targetPCSTemplate,

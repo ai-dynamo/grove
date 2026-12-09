@@ -88,20 +88,20 @@ func (r *_resource) Sync(ctx context.Context, logger logr.Logger, pcs *grovecore
 		return pcssync.Result{}, groveerr.WrapError(err, errCodeListControllerRevisions, component.OperationSync,
 			fmt.Sprintf("could not list ControllerRevisions of PodCliqueSet: %v", client.ObjectKeyFromObject(pcs)))
 	}
-	if r.expectations != nil && !r.expectations.ClearIfSatisfied(pcs.ObjectMeta, controllerRevisions) {
+	if !r.expectations.ClearIfSatisfied(pcs.ObjectMeta, controllerRevisions) {
 		logger.V(1).Info("Waiting for ControllerRevision change to become visible in the informer cache")
 		return pcssync.Result{RequeueAfter: new(constants.InformerCacheSyncRetryInterval), StopAndRequeue: true}, nil
 	}
 
-	targetRevision, changed, err := revisionutils.EnsureForTemplate(ctx, r.client, pcs, controllerRevisions, generationHashForNewRevision(pcs))
+	targetRevision, changed, err := revisionutils.EnsureForTemplate(ctx, r.client, pcs, controllerRevisions, func(revisionName string) string {
+		return generationHashForNewRevision(pcs, revisionName)
+	})
 	if err != nil {
 		return pcssync.Result{}, groveerr.WrapError(err, errCodeSyncControllerRevision, component.OperationSync,
 			fmt.Sprintf("could not ensure ControllerRevision of PodCliqueSet: %v", client.ObjectKeyFromObject(pcs)))
 	}
 	if changed {
-		if r.expectations != nil {
-			r.expectations.Record(pcs.ObjectMeta, targetRevision.Name, targetRevision.UID, targetRevision.Revision)
-		}
+		r.expectations.Record(pcs.ObjectMeta, targetRevision.Name, targetRevision.UID, targetRevision.Revision)
 		logger.V(1).Info("Waiting for ControllerRevision to become visible in the informer cache",
 			"revision", targetRevision.Name, "revisionNumber", targetRevision.Revision)
 		return pcssync.Result{RequeueAfter: new(constants.InformerCacheSyncRetryInterval), StopAndRequeue: true}, nil
@@ -147,24 +147,22 @@ func (r *_resource) Delete(ctx context.Context, _ logr.Logger, pcsObjMeta metav1
 	return nil
 }
 
-// generationHashForNewRevision returns the PodCliqueSet generation hash to record on a newly created
-// ControllerRevision:
-//   - When reconstructing a deleted UpdateRevision whose template still hashes to the same name,
-//     CurrentGenerationHash is preserved so rollback generation matching stays aligned with running children.
+// generationHashForNewRevision returns the PodCliqueSet generation hash to record on a ControllerRevision that is
+// created with the name revisionName:
+//   - When reconstructing a deleted UpdateRevision, the revision for spec.template gets the name of UpdateRevision
+//     again. CurrentGenerationHash is preserved so rollback generation matching stays aligned with running children.
 //   - When adopting an existing PodCliqueSet created before ControllerRevisions existed whose spec has not
 //     changed, the existing CurrentGenerationHash is preserved.
 //   - Otherwise the combined generation hash of the current spec is used.
-func generationHashForNewRevision(pcs *grovecorev1beta1.PodCliqueSet) string {
+func generationHashForNewRevision(pcs *grovecorev1beta1.PodCliqueSet, revisionName string) string {
 	legacyGenerationHash, schedulingConfigurationHash, combinedGenerationHash := componentutils.ComputePCSHashes(pcs)
 	if pcs.Status.CurrentGenerationHash == nil {
 		return combinedGenerationHash
 	}
+	if revisionName == pcs.Status.UpdateRevision {
+		return *pcs.Status.CurrentGenerationHash
+	}
 	if pcs.Status.UpdateRevision != "" {
-		if data, err := revisionutils.EncodeTemplate(&pcs.Spec.Template); err == nil {
-			if revisionutils.Build(pcs, data, 1, 0).Name == pcs.Status.UpdateRevision {
-				return *pcs.Status.CurrentGenerationHash
-			}
-		}
 		return combinedGenerationHash
 	}
 	recordedSchedulingHash := ptr.Deref(pcs.Status.AppliedSchedulingConfigurationHash, "")
@@ -198,11 +196,11 @@ func (r *_resource) deleteStaleRevisions(ctx context.Context, pcs *grovecorev1be
 	limit := revisionHistoryLimit(pcs)
 	candidates := make([]*appsv1.ControllerRevision, 0, len(controllerRevisions))
 	for i := range controllerRevisions {
-		revision := &controllerRevisions[i]
-		if revision.Name == pcs.Status.UpdateRevision || revision.Name == pcs.Status.CurrentRevision {
+		controllerRevision := &controllerRevisions[i]
+		if controllerRevision.Name == pcs.Status.UpdateRevision || controllerRevision.Name == pcs.Status.CurrentRevision {
 			continue
 		}
-		candidates = append(candidates, revision)
+		candidates = append(candidates, controllerRevision)
 	}
 	// Avoid listing the children when there is nothing to delete.
 	if len(candidates) <= limit {
@@ -212,8 +210,8 @@ func (r *_resource) deleteStaleRevisions(ctx context.Context, pcs *grovecorev1be
 	if err != nil {
 		return controllerRevisions, 0, err
 	}
-	candidates = slices.DeleteFunc(candidates, func(revision *appsv1.ControllerRevision) bool {
-		return referenced.Has(revision.Name)
+	candidates = slices.DeleteFunc(candidates, func(controllerRevision *appsv1.ControllerRevision) bool {
+		return referenced.Has(controllerRevision.Name)
 	})
 	excess := len(candidates) - limit
 	if excess <= 0 {
@@ -230,14 +228,14 @@ func (r *_resource) deleteStaleRevisions(ctx context.Context, pcs *grovecorev1be
 	})
 	var deleteErrors []error
 	deletedNames := sets.New[string]()
-	for _, revision := range candidates[:excess] {
+	for _, controllerRevision := range candidates[:excess] {
 		// Refuse to delete revisions updated since they were listed, or if the cache is not up to date.
-		preconditions := client.Preconditions{UID: &revision.UID, ResourceVersion: &revision.ResourceVersion}
-		if err := client.IgnoreNotFound(r.client.Delete(ctx, revision, preconditions)); err != nil {
-			deleteErrors = append(deleteErrors, fmt.Errorf("failed to delete ControllerRevision %s: %w", client.ObjectKeyFromObject(revision), err))
+		preconditions := client.Preconditions{UID: &controllerRevision.UID, ResourceVersion: &controllerRevision.ResourceVersion}
+		if err := client.IgnoreNotFound(r.client.Delete(ctx, controllerRevision, preconditions)); err != nil {
+			deleteErrors = append(deleteErrors, fmt.Errorf("failed to delete ControllerRevision %s: %w", client.ObjectKeyFromObject(controllerRevision), err))
 			continue
 		}
-		deletedNames.Insert(revision.Name)
+		deletedNames.Insert(controllerRevision.Name)
 	}
 	if deletedNames.Len() == 0 {
 		return controllerRevisions, 0, errors.Join(deleteErrors...)

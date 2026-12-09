@@ -165,6 +165,57 @@ func TestEnsurePCSGResourceClaimsDeletesUnlabeledStaleClaims(t *testing.T) {
 	}
 }
 
+// TestRelabelUnchangedPCLQsMovesRevisionAndGeneration verifies that a member whose pod template is unchanged gets both
+// the update revision and the current generation label. The PodClique controller waits for the generation label, so a
+// member that only moves its revision label never converges and blocks the update.
+func TestRelabelUnchangedPCLQsMovesRevisionAndGeneration(t *testing.T) {
+	t.Parallel()
+
+	pcs := testutils.NewPodCliqueSetBuilder("pcs", "default", "pcs-uid").
+		WithPodCliqueSetGenerationHash(new("new-generation")).
+		WithUpdateRevision("new-revision").
+		Build()
+	member := func(name, podTemplateHash, revision, generation string) *grovecorev1beta1.PodClique {
+		return testutils.NewPCSGPodCliqueBuilder(name, "default", pcs.Name, "pcs-0-sg", 0, 0).
+			WithLabels(map[string]string{
+				apicommon.LabelPodTemplateHash:            podTemplateHash,
+				apicommon.LabelPodCliqueSetRevision:       revision,
+				apicommon.LabelPodCliqueSetGenerationHash: generation,
+			}).Build()
+	}
+	unchanged := member("pcs-0-sg-0-a", "hash-a", "old-revision", "old-generation")
+	revisionOnly := member("pcs-0-sg-0-b", "hash-b", "new-revision", "old-generation")
+	changed := member("pcs-0-sg-0-c", "old-hash-c", "old-revision", "old-generation")
+	cl := testutils.NewTestClientBuilder().WithObjects(pcs, unchanged, revisionOnly, changed).Build()
+	r := _resource{client: cl, scheme: cl.Scheme()}
+	ss := &syncSnapshot{
+		pcs:            pcs,
+		existingPCLQs:  []grovecorev1beta1.PodClique{*unchanged, *revisionOnly, *changed},
+		latestRevision: memberRevision{name: "new-revision", generationHash: "new-generation"},
+		expectedPCLQPodTemplateHashMap: map[string]string{
+			unchanged.Name:    "hash-a",
+			revisionOnly.Name: "hash-b",
+			changed.Name:      "new-hash-c",
+		},
+	}
+
+	require.NoError(t, r.relabelUnchangedPCLQs(t.Context(), logr.Discard(), ss))
+
+	get := func(name string) *grovecorev1beta1.PodClique {
+		pclq := &grovecorev1beta1.PodClique{}
+		require.NoError(t, cl.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: name}, pclq))
+		return pclq
+	}
+	for _, name := range []string{unchanged.Name, revisionOnly.Name} {
+		pclq := get(name)
+		assert.Equal(t, "new-revision", pclq.Labels[apicommon.LabelPodCliqueSetRevision], name)
+		assert.Equal(t, "new-generation", pclq.Labels[apicommon.LabelPodCliqueSetGenerationHash], name)
+	}
+	untouched := get(changed.Name)
+	assert.Equal(t, "old-revision", untouched.Labels[apicommon.LabelPodCliqueSetRevision], "a changed member waits for the update")
+	assert.Equal(t, "old-generation", untouched.Labels[apicommon.LabelPodCliqueSetGenerationHash])
+}
+
 func pcsgResourceClaimSyncSnapshot() *syncSnapshot {
 	const pcsReplicaIndex = 2
 
@@ -257,55 +308,4 @@ func legacyPCSGResourceClaim(
 		},
 		Spec: *claimSpec,
 	}
-}
-
-// TestRelabelUnchangedPCLQsMovesRevisionAndGeneration verifies that a member whose pod template is unchanged gets both
-// the update revision and the current generation label. The PodClique controller waits for the generation label, so a
-// member that only moves its revision label never converges and blocks the update.
-func TestRelabelUnchangedPCLQsMovesRevisionAndGeneration(t *testing.T) {
-	t.Parallel()
-
-	pcs := testutils.NewPodCliqueSetBuilder("pcs", "default", "pcs-uid").
-		WithPodCliqueSetGenerationHash(new("new-generation")).
-		WithUpdateRevision("new-revision").
-		Build()
-	member := func(name, podTemplateHash, revision, generation string) *grovecorev1beta1.PodClique {
-		return testutils.NewPCSGPodCliqueBuilder(name, "default", pcs.Name, "pcs-0-sg", 0, 0).
-			WithLabels(map[string]string{
-				apicommon.LabelPodTemplateHash:            podTemplateHash,
-				apicommon.LabelPodCliqueSetRevision:       revision,
-				apicommon.LabelPodCliqueSetGenerationHash: generation,
-			}).Build()
-	}
-	unchanged := member("pcs-0-sg-0-a", "hash-a", "old-revision", "old-generation")
-	revisionOnly := member("pcs-0-sg-0-b", "hash-b", "new-revision", "old-generation")
-	changed := member("pcs-0-sg-0-c", "old-hash-c", "old-revision", "old-generation")
-	cl := testutils.NewTestClientBuilder().WithObjects(pcs, unchanged, revisionOnly, changed).Build()
-	r := _resource{client: cl, scheme: cl.Scheme()}
-	ss := &syncSnapshot{
-		pcs:            pcs,
-		existingPCLQs:  []grovecorev1beta1.PodClique{*unchanged, *revisionOnly, *changed},
-		latestRevision: memberRevision{name: "new-revision", generationHash: "new-generation"},
-		expectedPCLQPodTemplateHashMap: map[string]string{
-			unchanged.Name:    "hash-a",
-			revisionOnly.Name: "hash-b",
-			changed.Name:      "new-hash-c",
-		},
-	}
-
-	require.NoError(t, r.relabelUnchangedPCLQs(t.Context(), logr.Discard(), ss))
-
-	get := func(name string) *grovecorev1beta1.PodClique {
-		pclq := &grovecorev1beta1.PodClique{}
-		require.NoError(t, cl.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: name}, pclq))
-		return pclq
-	}
-	for _, name := range []string{unchanged.Name, revisionOnly.Name} {
-		pclq := get(name)
-		assert.Equal(t, "new-revision", pclq.Labels[apicommon.LabelPodCliqueSetRevision], name)
-		assert.Equal(t, "new-generation", pclq.Labels[apicommon.LabelPodCliqueSetGenerationHash], name)
-	}
-	untouched := get(changed.Name)
-	assert.Equal(t, "old-revision", untouched.Labels[apicommon.LabelPodCliqueSetRevision], "a changed member waits for the update")
-	assert.Equal(t, "old-generation", untouched.Labels[apicommon.LabelPodCliqueSetGenerationHash])
 }

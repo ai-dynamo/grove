@@ -23,7 +23,8 @@ import (
 )
 
 // State contains PodCliqueSet component input derived once for the current reconciliation.
-// Replica index slices and ControllerRevisions must not be modified by component operators.
+// Replica index slices are sorted and contain no duplicates. Replica index slices and ControllerRevisions must not
+// be modified by component operators.
 type State struct {
 	// TargetRevision is the ControllerRevision storing the PodCliqueSet's current spec.template.
 	// It is populated by the ControllerRevision component before replica planning runs.

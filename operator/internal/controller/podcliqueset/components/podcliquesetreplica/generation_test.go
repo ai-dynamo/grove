@@ -443,15 +443,15 @@ func ensureRevisionState(t *testing.T, cl client.Client, pcs *grovecorev1beta1.P
 
 func ensureRevisionStateWithHash(t *testing.T, cl client.Client, pcs *grovecorev1beta1.PodCliqueSet, generationHash string) *pcssync.State {
 	t.Helper()
-	revisions, err := controllerrevision.ListOwned(t.Context(), cl, pcs)
+	controllerRevisions, err := controllerrevision.ListOwned(t.Context(), cl, pcs)
 	require.NoError(t, err)
-	target, _, err := controllerrevision.EnsureForTemplate(t.Context(), cl, pcs, revisions, generationHash)
+	target, _, err := controllerrevision.EnsureForTemplate(t.Context(), cl, pcs, controllerRevisions, func(string) string { return generationHash })
 	require.NoError(t, err)
-	revisions, err = controllerrevision.ListOwned(t.Context(), cl, pcs)
+	controllerRevisions, err = controllerrevision.ListOwned(t.Context(), cl, pcs)
 	require.NoError(t, err)
 	return &pcssync.State{
 		TargetRevision:      target,
-		ControllerRevisions: revisions,
+		ControllerRevisions: controllerRevisions,
 	}
 }
 

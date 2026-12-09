@@ -676,10 +676,10 @@ func TestReconcileStatus_EdgeCases(t *testing.T) {
 	}
 }
 
-// TestPCSGMutateReplicasWritesUpdateProgressCounts asserts that mutateReplicas only writes the
+// TestPCSGMutateUpdatedReplicasWritesUpdateProgressCounts asserts that mutateUpdatedReplicas only writes the
 // new bounded count fields when UpdateProgress is non-nil. The counts are derived from the
 // child PCLQs already loaded into pclqsPerPCSGReplica (no extra API calls).
-func TestPCSGMutateReplicasWritesUpdateProgressCounts(t *testing.T) {
+func TestPCSGMutateUpdatedReplicasWritesUpdateProgressCounts(t *testing.T) {
 	pcsHash := "gen-hash-current"
 	otherHash := "gen-hash-old"
 	pcs := testutils.NewPodCliqueSetBuilder("test-pcs", "test-ns", uuid.NewUUID()).
@@ -786,7 +786,7 @@ func TestPCSGMutateReplicasWritesUpdateProgressCounts(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			mutateReplicas(logr.Discard(), pcs, tt.pcsg, specHashByClique(pcs, tt.pcsg), tt.pclqsPerReplica(t, tt.pcsg))
+			mutateUpdatedReplicas(logr.Discard(), pcs, tt.pcsg, specHashByClique(pcs, tt.pcsg), tt.pclqsPerReplica(t, tt.pcsg))
 
 			if !tt.wantWritten {
 				require.Nil(t, tt.pcsg.Status.UpdateProgress, "UpdateProgress must remain nil")

@@ -64,7 +64,7 @@ func (r *Reconciler) RegisterWithManager(mgr ctrl.Manager) error {
 					predicate.Or(
 						predicate.GenerationChangedPredicate{},
 						predicate.AnnotationChangedPredicate{},
-						podCliqueSetGenerationLabelChangedPredicate(),
+						podCliqueSetGenerationOrRevisionLabelChangedPredicate(),
 					),
 				),
 			),
@@ -93,10 +93,10 @@ func (r *Reconciler) RegisterWithManager(mgr ctrl.Manager) error {
 		Complete(r)
 }
 
-// podCliqueSetGenerationLabelChangedPredicate admits owner updates that change the PodCliqueSet generation or
+// podCliqueSetGenerationOrRevisionLabelChangedPredicate admits owner updates that change the PodCliqueSet generation or
 // revision label. An update that leaves the clique's pod template unchanged, or adopts a legacy PodClique into a
 // revision, changes only these labels and not the spec, so the PodClique's generation does not change.
-func podCliqueSetGenerationLabelChangedPredicate() predicate.Predicate {
+func podCliqueSetGenerationOrRevisionLabelChangedPredicate() predicate.Predicate {
 	return predicate.Funcs{
 		UpdateFunc: func(updateEvent event.UpdateEvent) bool {
 			oldLabels := updateEvent.ObjectOld.GetLabels()

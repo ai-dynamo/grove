@@ -20,7 +20,6 @@ import (
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
-	"github.com/ai-dynamo/grove/operator/internal/utils/controllerrevision"
 
 	"k8s.io/apimachinery/pkg/util/sets"
 )
@@ -44,7 +43,7 @@ func (r *_resource) computeCoherentUpdateScope(ctx context.Context, pcs *groveco
 	var newInScope updateScope
 	if previousTemplate != nil {
 		newInScope = changedInScope(pcs, func(cliqueTemplate *grovecorev1beta1.PodCliqueTemplateSpec) bool {
-			return !controllerrevision.CliqueTemplatesEqual(previousTemplate, &pcs.Spec.Template, cliqueTemplate.Name)
+			return !componentutils.CliqueTemplatesEqual(previousTemplate, &pcs.Spec.Template, cliqueTemplate.Name)
 		})
 	} else {
 		deployedHashByClique, err := r.deployedPodTemplateHashByClique(ctx, pcs)

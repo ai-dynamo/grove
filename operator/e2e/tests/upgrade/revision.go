@@ -18,13 +18,12 @@ package upgrade
 
 import (
 	"context"
-	"fmt"
 	"testing"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	corev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
-	grovev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/e2e/testctx"
+	updateutils "github.com/ai-dynamo/grove/operator/e2e/tests/update/utils"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -71,65 +70,17 @@ func (h workloadHashes) requireUnchanged(t *testing.T, tc *testctx.TestContext) 
 	}
 }
 
-// waitForRevisionsConverged waits until the workload's PodCliqueSet has an update revision that is also its
-// current revision, and every PodClique and PodCliqueScalingGroup is labelled with it.
+// waitForRevisionsConverged waits until updateutils.CheckRevisionsConverged reports that the workload's revisions have
+// converged. It polls with the timeouts of the upgrade tests.
 func waitForRevisionsConverged(t *testing.T, tc *testctx.TestContext) {
 	t.Helper()
-	pcsKey := types.NamespacedName{Namespace: tc.Workload.Namespace, Name: tc.Workload.Name}
-	pcs := &grovev1beta1.PodCliqueSet{}
 	var lastErr error
 	err := wait.PollUntilContextTimeout(t.Context(), defaultPollInterval, defaultPollTimeout, true,
 		func(ctx context.Context) (bool, error) {
-			if err := tc.Client.Get(ctx, pcsKey, pcs); err != nil {
-				return false, err
-			}
-			lastErr = revisionsConverged(ctx, tc, pcs)
+			lastErr = updateutils.CheckRevisionsConverged(ctx, tc)
 			return lastErr == nil, nil
 		})
 	require.NoErrorf(t, err, "revisions did not converge: %v", lastErr)
-}
-
-// revisionsConverged returns why the revisions of pcs and its children have not converged, or nil.
-func revisionsConverged(ctx context.Context, tc *testctx.TestContext, pcs *grovev1beta1.PodCliqueSet) error {
-	rev := pcs.Status.UpdateRevision
-	if rev == "" {
-		return fmt.Errorf("PodCliqueSet %s has no update revision", pcs.Name)
-	}
-	if pcs.Status.CurrentRevision != rev {
-		return fmt.Errorf("PodCliqueSet %s current revision %q is not update revision %q", pcs.Name, pcs.Status.CurrentRevision, rev)
-	}
-	inNamespace := client.InNamespace(pcs.Namespace)
-	partOfPCS := client.MatchingLabels{apicommon.LabelPartOfKey: pcs.Name}
-
-	pclqList := &grovev1beta1.PodCliqueList{}
-	if err := tc.Client.List(ctx, pclqList, inNamespace, partOfPCS); err != nil {
-		return err
-	}
-	if len(pclqList.Items) == 0 {
-		return fmt.Errorf("PodCliqueSet %s has no PodCliques", pcs.Name)
-	}
-	for _, pclq := range pclqList.Items {
-		if label := pclq.Labels[apicommon.LabelPodCliqueSetRevision]; label != rev {
-			return fmt.Errorf("PodClique %s revision label is %q, want %q", pclq.Name, label, rev)
-		}
-		if pclq.Status.UpdateRevision != rev || pclq.Status.CurrentRevision != rev {
-			return fmt.Errorf("PodClique %s current revision %q, update revision %q, want %q", pclq.Name, pclq.Status.CurrentRevision, pclq.Status.UpdateRevision, rev)
-		}
-	}
-
-	pcsgList := &grovev1beta1.PodCliqueScalingGroupList{}
-	if err := tc.Client.List(ctx, pcsgList, inNamespace, partOfPCS); err != nil {
-		return err
-	}
-	for _, pcsg := range pcsgList.Items {
-		if label := pcsg.Labels[apicommon.LabelPodCliqueSetRevision]; label != rev {
-			return fmt.Errorf("PodCliqueScalingGroup %s revision label is %q, want %q", pcsg.Name, label, rev)
-		}
-		if pcsg.Status.UpdateRevision != rev || pcsg.Status.CurrentRevision != rev {
-			return fmt.Errorf("PodCliqueScalingGroup %s current revision %q, update revision %q, want %q", pcsg.Name, pcsg.Status.CurrentRevision, pcsg.Status.UpdateRevision, rev)
-		}
-	}
-	return nil
 }
 
 // listPodCliques lists the metadata of the workload's PodCliques. It reads grove.io/v1alpha1, which every

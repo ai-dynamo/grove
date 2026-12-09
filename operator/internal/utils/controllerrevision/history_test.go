@@ -36,7 +36,7 @@ func TestEnsureForTemplateCreatesMissingRevision(t *testing.T) {
 	pcs := newTestPCS()
 	cl := testutils.SetupFakeClient(pcs)
 
-	revision, changed, err := EnsureForTemplate(t.Context(), cl, pcs, nil, "generation")
+	revision, changed, err := EnsureForTemplate(t.Context(), cl, pcs, nil, recordGenerationHash("generation"))
 	require.NoError(t, err)
 	assert.True(t, changed)
 
@@ -58,10 +58,10 @@ func TestEnsureForTemplateIsIdempotent(t *testing.T) {
 	pcs := newTestPCS()
 	cl := testutils.SetupFakeClient(pcs)
 
-	first, changed, err := EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), "generation")
+	first, changed, err := EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), recordGenerationHash("generation"))
 	require.NoError(t, err)
 	assert.True(t, changed)
-	second, changed, err := EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), "generation")
+	second, changed, err := EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), recordGenerationHash("generation"))
 	require.NoError(t, err)
 	assert.False(t, changed)
 
@@ -72,12 +72,12 @@ func TestEnsureForTemplateIsIdempotent(t *testing.T) {
 func TestEnsureForTemplateCreatesRevisionPerTemplate(t *testing.T) {
 	pcs := newTestPCS()
 	cl := testutils.SetupFakeClient(pcs)
-	first, changed, err := EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), "")
+	first, changed, err := EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), recordGenerationHash(""))
 	require.NoError(t, err)
 	assert.True(t, changed)
 
 	pcs.Spec.Template.PriorityClassName = "high-priority"
-	second, changed, err := EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), "")
+	second, changed, err := EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), recordGenerationHash(""))
 	require.NoError(t, err)
 	assert.True(t, changed)
 
@@ -91,12 +91,12 @@ func TestEnsureForTemplateReusesSemanticallyEqualRevision(t *testing.T) {
 	pcs := newTestPCS()
 	pcs.Spec.Template.Cliques[0].Spec.PodSpec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
 	cl := testutils.SetupFakeClient(pcs)
-	first, changed, err := EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), "")
+	first, changed, err := EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), recordGenerationHash(""))
 	require.NoError(t, err)
 	assert.True(t, changed)
 
 	pcs.Spec.Template.Cliques[0].Spec.PodSpec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1000m")}
-	second, changed, err := EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), "")
+	second, changed, err := EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), recordGenerationHash(""))
 	require.NoError(t, err)
 	assert.False(t, changed)
 
@@ -108,16 +108,16 @@ func TestEnsureForTemplateReusesSemanticallyEqualRevision(t *testing.T) {
 func TestEnsureForTemplateReusesOlderRevision(t *testing.T) {
 	pcs := newTestPCS()
 	cl := testutils.SetupFakeClient(pcs)
-	original, changed, err := EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), "original-generation")
+	original, changed, err := EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), recordGenerationHash("original-generation"))
 	require.NoError(t, err)
 	assert.True(t, changed)
 	pcs.Spec.Template.PriorityClassName = "high-priority"
-	_, changed, err = EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), "new-generation")
+	_, changed, err = EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), recordGenerationHash("new-generation"))
 	require.NoError(t, err)
 	assert.True(t, changed)
 
 	pcs.Spec.Template.PriorityClassName = ""
-	reused, changed, err := EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), "other-generation")
+	reused, changed, err := EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), recordGenerationHash("other-generation"))
 	require.NoError(t, err)
 	assert.True(t, changed)
 
@@ -139,11 +139,14 @@ func TestEnsureForTemplateRecoversFromNameCollision(t *testing.T) {
 	colliding.OwnerReferences[0].UID = uuid.NewUUID()
 	cl := testutils.SetupFakeClient(pcs, colliding)
 
-	revision, changed, err := EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), "")
+	revision, changed, err := EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), func(revisionName string) string {
+		return "generation-of-" + revisionName
+	})
 	require.NoError(t, err)
 	assert.True(t, changed)
 
 	assert.NotEqual(t, colliding.Name, revision.Name)
+	assert.Equal(t, "generation-of-"+revision.Name, GenerationHash(revision), "the generation hash is chosen for the name the revision gets")
 	owned := listOwned(t, cl, pcs)
 	require.Len(t, owned, 1)
 	template, err := DecodeTemplate(owned[0].Data.Raw)
@@ -175,7 +178,13 @@ func newTestPCS() *grovecorev1beta1.PodCliqueSet {
 
 func listOwned(t *testing.T, cl client.Client, pcs *grovecorev1beta1.PodCliqueSet) []appsv1.ControllerRevision {
 	t.Helper()
-	revisions, err := ListOwned(t.Context(), cl, pcs)
+	controllerRevisions, err := ListOwned(t.Context(), cl, pcs)
 	require.NoError(t, err)
-	return revisions
+	return controllerRevisions
+}
+
+// recordGenerationHash returns a generationHashFor function for EnsureForTemplate that records generationHash on
+// every created revision.
+func recordGenerationHash(generationHash string) func(string) string {
+	return func(string) string { return generationHash }
 }

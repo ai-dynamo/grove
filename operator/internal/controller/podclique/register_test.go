@@ -192,8 +192,8 @@ func TestMapPodCliqueSetToPCLQs(t *testing.T) {
 	}, requests)
 }
 
-func TestPodCliqueSetGenerationLabelChangedPredicate(t *testing.T) {
-	pred := podCliqueSetGenerationLabelChangedPredicate()
+func TestPodCliqueSetGenerationOrRevisionLabelChangedPredicate(t *testing.T) {
+	pred := podCliqueSetGenerationOrRevisionLabelChangedPredicate()
 	oldPCLQ := &grovecorev1beta1.PodClique{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
 		apicommon.LabelPodCliqueSetGenerationHash: "old-generation",
 		apicommon.LabelPodTemplateHash:            "old-hash",

@@ -132,6 +132,28 @@ func TestSyncWaitsWhileExpectationIsUnsatisfied(t *testing.T) {
 	assert.Empty(t, ownedRevisionNumbers(t, fakeClient, pcs), "must not create a duplicate revision while waiting on expectation")
 }
 
+// TestSyncReconstructsDeletedUpdateRevisionWithCurrentGenerationHash verifies that a deleted UpdateRevision is
+// created again under its name and keeps CurrentGenerationHash, so it still matches the children built from it.
+func TestSyncReconstructsDeletedUpdateRevisionWithCurrentGenerationHash(t *testing.T) {
+	pcs := testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, uuid.NewUUID()).
+		WithPodCliqueParameters("worker", 1, nil).Build()
+	data, err := revisionutils.EncodeTemplate(&pcs.Spec.Template)
+	require.NoError(t, err)
+	pcs.Status.UpdateRevision = revisionutils.Build(pcs, data, 1, 0).Name
+	pcs.Status.CurrentGenerationHash = new("previous-build-generation-hash")
+	fakeClient := testutils.SetupFakeClient(pcs)
+	op := New(fakeClient, &pcsexpectations.ControllerRevisions{})
+
+	_, err = op.Sync(t.Context(), logr.Discard(), pcs, &pcssync.State{})
+	require.NoError(t, err)
+
+	controllerRevisions, err := revisionutils.ListOwned(t.Context(), fakeClient, pcs)
+	require.NoError(t, err)
+	require.Len(t, controllerRevisions, 1)
+	assert.Equal(t, pcs.Status.UpdateRevision, controllerRevisions[0].Name)
+	assert.Equal(t, "previous-build-generation-hash", revisionutils.GenerationHash(&controllerRevisions[0]))
+}
+
 func TestCleanupControllerRevisionsKeepsTenUnusedRevisions(t *testing.T) {
 	for _, count := range []int64{10, 11, 12, 15} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
@@ -345,14 +367,14 @@ func TestGenerationHashForNewRevision(t *testing.T) {
 	legacyHash, schedulingHash, combinedHash := componentutils.ComputePCSHashes(pcs)
 
 	t.Run("new PCS uses combined generation hash", func(t *testing.T) {
-		assert.Equal(t, combinedHash, generationHashForNewRevision(pcs.DeepCopy()))
+		assert.Equal(t, combinedHash, generationHashForNewRevision(pcs.DeepCopy(), "new-revision"))
 	})
 
 	t.Run("legacy PCS adoption preserves legacy generation hash", func(t *testing.T) {
 		legacyPCS := pcs.DeepCopy()
 		legacyPCS.Status.CurrentGenerationHash = new(legacyHash)
 		legacyPCS.Status.AppliedSchedulingConfigurationHash = new(schedulingHash)
-		assert.Equal(t, legacyHash, generationHashForNewRevision(legacyPCS))
+		assert.Equal(t, legacyHash, generationHashForNewRevision(legacyPCS, "new-revision"))
 	})
 
 	t.Run("legacy PCS with pending edit uses combined generation hash", func(t *testing.T) {
@@ -361,16 +383,21 @@ func TestGenerationHashForNewRevision(t *testing.T) {
 		editedPCS.Status.AppliedSchedulingConfigurationHash = new(schedulingHash)
 		editedPCS.Spec.Template.Cliques[0].Annotations = map[string]string{"revision": "new"}
 		_, _, wantCombined := componentutils.ComputePCSHashes(editedPCS)
-		assert.Equal(t, wantCombined, generationHashForNewRevision(editedPCS))
+		assert.Equal(t, wantCombined, generationHashForNewRevision(editedPCS, "new-revision"))
 	})
 
 	t.Run("reconstructing a deleted UpdateRevision preserves CurrentGenerationHash", func(t *testing.T) {
 		reconstructPCS := pcs.DeepCopy()
-		data, err := revisionutils.EncodeTemplate(&reconstructPCS.Spec.Template)
-		require.NoError(t, err)
-		reconstructPCS.Status.UpdateRevision = revisionutils.Build(reconstructPCS, data, 1, 0).Name
+		reconstructPCS.Status.UpdateRevision = "update-revision"
 		reconstructPCS.Status.CurrentGenerationHash = new("previous-build-generation-hash")
-		assert.Equal(t, "previous-build-generation-hash", generationHashForNewRevision(reconstructPCS))
+		assert.Equal(t, "previous-build-generation-hash", generationHashForNewRevision(reconstructPCS, "update-revision"))
+	})
+
+	t.Run("a revision for a changed template uses combined generation hash", func(t *testing.T) {
+		changedPCS := pcs.DeepCopy()
+		changedPCS.Status.UpdateRevision = "update-revision"
+		changedPCS.Status.CurrentGenerationHash = new("previous-build-generation-hash")
+		assert.Equal(t, combinedHash, generationHashForNewRevision(changedPCS, "new-revision"))
 	})
 }
 

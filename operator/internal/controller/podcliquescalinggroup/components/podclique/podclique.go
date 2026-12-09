@@ -405,10 +405,10 @@ func getLabelsToDeletePCSGReplicaIndexPCLQs(pcsName, pcsgName, pcsgReplicaIndex 
 }
 
 // getPCSGTemplateNumPods calculates the total number of pods across all PodCliques in the PodCliqueScalingGroup template
-func (r _resource) getPCSGTemplateNumPods(template *grovecorev1beta1.PodCliqueSetTemplateSpec, pcsg *grovecorev1beta1.PodCliqueScalingGroup) int {
+func (r _resource) getPCSGTemplateNumPods(pcsTemplate *grovecorev1beta1.PodCliqueSetTemplateSpec, pcsg *grovecorev1beta1.PodCliqueScalingGroup) int {
 	var pcsgTemplateNumPods int
-	pcMap := make(map[string]*grovecorev1beta1.PodCliqueTemplateSpec, len(template.Cliques))
-	for _, pclqTemplateSpec := range template.Cliques {
+	pcMap := make(map[string]*grovecorev1beta1.PodCliqueTemplateSpec, len(pcsTemplate.Cliques))
+	for _, pclqTemplateSpec := range pcsTemplate.Cliques {
 		pcMap[pclqTemplateSpec.Name] = pclqTemplateSpec
 	}
 	for _, pclqTemplateName := range pcsg.Spec.CliqueNames {
@@ -502,7 +502,7 @@ func (r _resource) buildResource(logger logr.Logger, ss *syncSnapshot, pcsgRepli
 	}
 	// Match the full name, since a clique name can be a suffix of another, for example "a" of "za".
 	pcsgReplica := apicommon.ResourceNameReplica{Name: pcsg.Name, Replica: pcsgReplicaIndex}
-	pclqTemplateSpec, ok := lo.Find(target.template.Cliques, func(pclqTemplateSpec *grovecorev1beta1.PodCliqueTemplateSpec) bool {
+	pclqTemplateSpec, ok := lo.Find(target.pcsTemplate.Cliques, func(pclqTemplateSpec *grovecorev1beta1.PodCliqueTemplateSpec) bool {
 		return pclq.Name == apicommon.GeneratePodCliqueName(pcsgReplica, pclqTemplateSpec.Name)
 	})
 	if !ok {
@@ -535,7 +535,7 @@ func (r _resource) buildResource(logger logr.Logger, ss *syncSnapshot, pcsgRepli
 	}
 
 	podTemplateHash := target.podTemplateHash(pclqTemplateSpec)
-	revision := target.name
+	pcsRevision := target.name
 	resourceGenerationHash := pclq.Labels[apicommon.LabelPodCliqueSetGenerationHash]
 	if preserveRevision {
 		// Migrate an existing resource using only its previously reconciled generation.
@@ -543,16 +543,16 @@ func (r _resource) buildResource(logger logr.Logger, ss *syncSnapshot, pcsgRepli
 			resourceGenerationHash = *pclq.Status.CurrentPodCliqueSetGenerationHash
 		}
 		// A preserved member keeps the Pods it runs and its running revision.
-		if existingHash := pclq.Labels[apicommon.LabelPodTemplateHash]; existingHash != "" {
-			podTemplateHash = existingHash
+		if existingPodTemplateHash := pclq.Labels[apicommon.LabelPodTemplateHash]; existingPodTemplateHash != "" {
+			podTemplateHash = existingPodTemplateHash
 		}
-		revision = componentutils.PreservedPodCliqueRevision(pclq)
+		pcsRevision = componentutils.PreservedPodCliqueRevision(pclq)
 	} else {
 		resourceGenerationHash = target.generationHash
 	}
 	pclq.Labels = getLabels(pcs, pcsReplicaIndex, pcsg, pcsgReplicaIndex, pclqObjectKey, pclqTemplateSpec, podGangName, podTemplateHash)
-	if revision != "" {
-		pclq.Labels[apicommon.LabelPodCliqueSetRevision] = revision
+	if pcsRevision != "" {
+		pclq.Labels[apicommon.LabelPodCliqueSetRevision] = pcsRevision
 	}
 	componentutils.SetMaterializedPCSGenerationHash(&pclq.ObjectMeta, resourceGenerationHash)
 	pclq.Annotations = maps.Clone(pclqTemplateSpec.Annotations)
@@ -584,7 +584,7 @@ func (r _resource) buildResource(logger logr.Logger, ss *syncSnapshot, pcsgRepli
 	} else {
 		pclq.Spec = *pclqTemplateSpec.Spec.DeepCopy()
 	}
-	pcsgTemplateNumPods := r.getPCSGTemplateNumPods(target.template, pcsg)
+	pcsgTemplateNumPods := r.getPCSGTemplateNumPods(target.pcsTemplate, pcsg)
 	r.addEnvironmentVariablesToPodContainerSpecs(pclq, pcsgTemplateNumPods)
 
 	// Inject MNNVL resourceClaims: resolve group hierarchically (PCLQ → PCSG).

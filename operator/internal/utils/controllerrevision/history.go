@@ -57,10 +57,10 @@ func ListOwned(ctx context.Context, reader client.Reader, pcs metav1.Object) ([]
 }
 
 // FindByName returns the revision with the given name, or nil.
-func FindByName(revisions []appsv1.ControllerRevision, name string) *appsv1.ControllerRevision {
-	for i := range revisions {
-		if revisions[i].Name == name {
-			return &revisions[i]
+func FindByName(controllerRevisions []appsv1.ControllerRevision, name string) *appsv1.ControllerRevision {
+	for i := range controllerRevisions {
+		if controllerRevisions[i].Name == name {
+			return &controllerRevisions[i]
 		}
 	}
 	return nil
@@ -68,15 +68,15 @@ func FindByName(revisions []appsv1.ControllerRevision, name string) *appsv1.Cont
 
 // FindForTemplate returns the revision whose stored template is semantically equal to template, or nil.
 // Revisions that cannot be decoded are skipped.
-func FindForTemplate(revisions []appsv1.ControllerRevision, template *grovecorev1beta1.PodCliqueSetTemplateSpec) *appsv1.ControllerRevision {
+func FindForTemplate(controllerRevisions []appsv1.ControllerRevision, template *grovecorev1beta1.PodCliqueSetTemplateSpec) *appsv1.ControllerRevision {
 	normalized := NormalizeTemplate(template)
 	var found *appsv1.ControllerRevision
-	for i := range revisions {
-		stored, err := Template(&revisions[i])
+	for i := range controllerRevisions {
+		stored, err := Template(&controllerRevisions[i])
 		if err == nil && apiequality.Semantic.DeepEqual(stored, normalized) {
 			// Only one revision should match. Prefer the newest if history holds duplicates.
-			if found == nil || revisions[i].Revision > found.Revision {
-				found = &revisions[i]
+			if found == nil || controllerRevisions[i].Revision > found.Revision {
+				found = &controllerRevisions[i]
 			}
 		}
 	}
@@ -85,33 +85,33 @@ func FindForTemplate(revisions []appsv1.ControllerRevision, template *grovecorev
 
 // FindByGenerationHash returns the newest revision recorded with generationHash, or nil. Revisions of one generation
 // share their pod templates and scheduling configuration.
-func FindByGenerationHash(revisions []appsv1.ControllerRevision, generationHash string) *appsv1.ControllerRevision {
+func FindByGenerationHash(controllerRevisions []appsv1.ControllerRevision, generationHash string) *appsv1.ControllerRevision {
 	var found *appsv1.ControllerRevision
-	for i := range revisions {
-		if GenerationHash(&revisions[i]) != generationHash {
+	for i := range controllerRevisions {
+		if GenerationHash(&controllerRevisions[i]) != generationHash {
 			continue
 		}
-		if found == nil || revisions[i].Revision > found.Revision {
-			found = &revisions[i]
+		if found == nil || controllerRevisions[i].Revision > found.Revision {
+			found = &controllerRevisions[i]
 		}
 	}
 	return found
 }
 
 // NextRevisionNumber returns the number that the next new revision gets.
-func NextRevisionNumber(revisions []appsv1.ControllerRevision) int64 {
+func NextRevisionNumber(controllerRevisions []appsv1.ControllerRevision) int64 {
 	var next int64 = 1
-	for i := range revisions {
-		if revisions[i].Revision >= next {
-			next = revisions[i].Revision + 1
+	for i := range controllerRevisions {
+		if controllerRevisions[i].Revision >= next {
+			next = controllerRevisions[i].Revision + 1
 		}
 	}
 	return next
 }
 
 // GenerationHash returns the PodCliqueSet generation hash recorded on the revision, or "".
-func GenerationHash(revision *appsv1.ControllerRevision) string {
-	return revision.Annotations[apicommon.LabelPodCliqueSetGenerationHash]
+func GenerationHash(controllerRevision *appsv1.ControllerRevision) string {
+	return controllerRevision.Annotations[apicommon.LabelPodCliqueSetGenerationHash]
 }
 
 // EnsureForTemplate returns the revision that stores the PodCliqueSet template and is the newest in history,
@@ -119,26 +119,27 @@ func GenerationHash(revision *appsv1.ControllerRevision) string {
 //   - An equivalent revision is reused. It gets the next revision number if it is not the newest.
 //   - Otherwise a revision is created.
 //
-// generationHash is recorded on a created revision. It is the generation hash of the children built from the
-// template. A reused revision keeps the one recorded when it was created.
-func EnsureForTemplate(ctx context.Context, cl client.Client, pcs *grovecorev1beta1.PodCliqueSet, revisions []appsv1.ControllerRevision, generationHash string) (*appsv1.ControllerRevision, bool, error) {
-	nextRevision := NextRevisionNumber(revisions)
-	if existing := FindForTemplate(revisions, &pcs.Spec.Template); existing != nil {
-		revision := existing.DeepCopy()
-		if revision.Revision == nextRevision-1 {
-			return revision, false, nil
+// generationHashFor returns the generation hash recorded on a created revision, given the revision's name. It is the
+// generation hash of the children built from the template. It is called only when a revision is created, since a
+// reused revision keeps the one recorded when it was created.
+func EnsureForTemplate(ctx context.Context, cl client.Client, pcs *grovecorev1beta1.PodCliqueSet, controllerRevisions []appsv1.ControllerRevision, generationHashFor func(revisionName string) string) (*appsv1.ControllerRevision, bool, error) {
+	nextRevisionNumber := NextRevisionNumber(controllerRevisions)
+	if existing := FindForTemplate(controllerRevisions, &pcs.Spec.Template); existing != nil {
+		controllerRevision := existing.DeepCopy()
+		if controllerRevision.Revision == nextRevisionNumber-1 {
+			return controllerRevision, false, nil
 		}
-		revision.Revision = nextRevision
-		if err := cl.Update(ctx, revision); err != nil {
+		controllerRevision.Revision = nextRevisionNumber
+		if err := cl.Update(ctx, controllerRevision); err != nil {
 			return nil, false, err
 		}
-		return revision, true, nil
+		return controllerRevision, true, nil
 	}
 	data, err := EncodeTemplate(&pcs.Spec.Template)
 	if err != nil {
 		return nil, false, err
 	}
-	created, err := create(ctx, cl, pcs, data, nextRevision, generationHash)
+	created, err := create(ctx, cl, pcs, data, nextRevisionNumber, generationHashFor)
 	if err != nil {
 		return nil, false, err
 	}
@@ -148,21 +149,21 @@ func EnsureForTemplate(ctx context.Context, cl client.Client, pcs *grovecorev1be
 // create creates the revision for data. The name is a content hash plus a collision count.
 // A clash with a revision of the PodCliqueSet holding the same data adopts it. Any other clash bumps the
 // collision count, so a foreign object holding the hashed name cannot block creation.
-func create(ctx context.Context, cl client.Client, pcs *grovecorev1beta1.PodCliqueSet, data []byte, revisionNumber int64, generationHash string) (*appsv1.ControllerRevision, error) {
+func create(ctx context.Context, cl client.Client, pcs *grovecorev1beta1.PodCliqueSet, data []byte, revisionNumber int64, generationHashFor func(revisionName string) string) (*appsv1.ControllerRevision, error) {
 	for collisionCount := int32(0); ; collisionCount++ {
-		revision := Build(pcs, data, revisionNumber, collisionCount)
-		if generationHash != "" {
-			revision.Annotations = map[string]string{apicommon.LabelPodCliqueSetGenerationHash: generationHash}
+		controllerRevision := Build(pcs, data, revisionNumber, collisionCount)
+		if generationHash := generationHashFor(controllerRevision.Name); generationHash != "" {
+			controllerRevision.Annotations = map[string]string{apicommon.LabelPodCliqueSetGenerationHash: generationHash}
 		}
-		err := cl.Create(ctx, revision)
+		err := cl.Create(ctx, controllerRevision)
 		if err == nil {
-			return revision, nil
+			return controllerRevision, nil
 		}
 		if !apierrors.IsAlreadyExists(err) {
 			return nil, err
 		}
 		existing := &appsv1.ControllerRevision{}
-		if getErr := cl.Get(ctx, client.ObjectKeyFromObject(revision), existing); getErr != nil {
+		if getErr := cl.Get(ctx, client.ObjectKeyFromObject(controllerRevision), existing); getErr != nil {
 			return nil, getErr
 		}
 		if bytes.Equal(existing.Data.Raw, data) && metav1.IsControlledBy(existing, pcs) {
