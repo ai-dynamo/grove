@@ -137,7 +137,7 @@ func selectOldestPods(pods []*corev1.Pod, n int) []*corev1.Pod {
 // rollingUpdateConfigForPCLQ returns the RollingUpdate configuration for the PodClique from its
 // PodCliqueSet template, or nil when the template or the field is absent.
 func rollingUpdateConfigForPCLQ(ss *syncSnapshot) *grovecorev1beta1.RollingUpdateConfiguration {
-	templateSpec := componentutils.FindPodCliqueTemplateSpecByName(ss.pcs, ss.cliqueName)
+	templateSpec := componentutils.FindPodCliqueTemplateSpecByName(&ss.pcs.Spec.Template, ss.cliqueName)
 	if templateSpec == nil {
 		return nil
 	}

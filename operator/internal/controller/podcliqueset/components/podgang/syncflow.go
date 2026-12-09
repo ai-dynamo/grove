@@ -338,7 +338,7 @@ func buildPCLQInfosAndTopoConstraintsForPCSGReplica(ss *syncState, pcsReplicaInd
 	pclqFQNs := make([]string, 0, len(pcsgConfig.CliqueNames))
 	pclqs := make([]pclqInfo, 0, len(pcsgConfig.CliqueNames))
 	for _, cliqueName := range pcsgConfig.CliqueNames {
-		pclqTemplateSpec := componentutils.FindPodCliqueTemplateSpecByName(ss.pcs, cliqueName)
+		pclqTemplateSpec := componentutils.FindPodCliqueTemplateSpecByName(&ss.pcs.Spec.Template, cliqueName)
 		if pclqTemplateSpec == nil {
 			return nil, nil, fmt.Errorf("PodCliqueScalingGroup %q references a PodClique %q that does not exist in the PodCliqueSet: %v", pcsgFQN, cliqueName, client.ObjectKeyFromObject(ss.pcs))
 		}

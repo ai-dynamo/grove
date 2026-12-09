@@ -751,7 +751,7 @@ func (v *pcsValidator) validatePodTemplateUpdatesDuringReplicaRecreation(oldPCS 
 		allErrs = append(allErrs, field.Forbidden(fldPath.Child("priorityClassName"), message))
 	}
 	for i, clique := range v.pcs.Spec.Template.Cliques {
-		oldClique := componentutils.FindPodCliqueTemplateSpecByName(oldPCS, clique.Name)
+		oldClique := componentutils.FindPodCliqueTemplateSpecByName(&oldPCS.Spec.Template, clique.Name)
 		if oldClique == nil {
 			// Clique composition changes are rejected by validatePodCliqueUpdate.
 			continue

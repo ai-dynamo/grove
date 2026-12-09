@@ -296,18 +296,30 @@ func computePCLQPodTemplateHashFromPCS(pcs *grovecorev1beta1.PodCliqueSet, pclqO
 	if err != nil {
 		return "", err
 	}
-	matchingPCLQTemplateSpec := FindPodCliqueTemplateSpecByName(pcs, cliqueName)
+	matchingPCLQTemplateSpec := FindPodCliqueTemplateSpecByName(&pcs.Spec.Template, cliqueName)
 	if matchingPCLQTemplateSpec == nil {
 		return "", fmt.Errorf("pod clique template not found for cliqueName: %s", cliqueName)
 	}
 	return ComputePCLQPodTemplateHash(matchingPCLQTemplateSpec, pcs.Spec.Template.PriorityClassName), nil
 }
 
-// FindPodCliqueTemplateSpecByName retrieves the PodCliqueTemplateSpec from the PodCliqueSet by its name.
+// PreservedPodCliqueRevision returns the ControllerRevision name recorded on a preserved PodClique,
+// reading LabelPodCliqueSetRevision first and falling back to Status.CurrentRevision when the label is absent.
+func PreservedPodCliqueRevision(pclq *grovecorev1beta1.PodClique) string {
+	if rev := pclq.Labels[apicommon.LabelPodCliqueSetRevision]; rev != "" {
+		return rev
+	}
+	return pclq.Status.CurrentRevision
+}
+
+// FindPodCliqueTemplateSpecByName retrieves the PodCliqueTemplateSpec from the PodCliqueSet template by its name.
 // If there is no matching PodCliqueTemplateSpec, it returns nil.
-func FindPodCliqueTemplateSpecByName(pcs *grovecorev1beta1.PodCliqueSet, pclqName string) *grovecorev1beta1.PodCliqueTemplateSpec {
-	matchingPCLQTemplateSpec, ok := lo.Find(pcs.Spec.Template.Cliques, func(pclqTemplateSpec *grovecorev1beta1.PodCliqueTemplateSpec) bool {
-		return pclqName == pclqTemplateSpec.Name
+func FindPodCliqueTemplateSpecByName(pcsTemplate *grovecorev1beta1.PodCliqueSetTemplateSpec, pclqName string) *grovecorev1beta1.PodCliqueTemplateSpec {
+	if pcsTemplate == nil {
+		return nil
+	}
+	matchingPCLQTemplateSpec, ok := lo.Find(pcsTemplate.Cliques, func(pclqTemplateSpec *grovecorev1beta1.PodCliqueTemplateSpec) bool {
+		return pclqTemplateSpec != nil && pclqName == pclqTemplateSpec.Name
 	})
 	if !ok {
 		return nil

@@ -379,7 +379,7 @@ func progressDeadlineForPCLQ(pcs *grovecorev1beta1.PodCliqueSet, pclq *grovecore
 	if err != nil {
 		return nil, err
 	}
-	templateSpec := componentutils.FindPodCliqueTemplateSpecByName(pcs, cliqueName)
+	templateSpec := componentutils.FindPodCliqueTemplateSpecByName(&pcs.Spec.Template, cliqueName)
 	if templateSpec == nil || templateSpec.RollingUpdate == nil {
 		return nil, nil
 	}

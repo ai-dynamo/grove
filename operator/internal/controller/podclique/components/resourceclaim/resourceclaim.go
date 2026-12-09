@@ -210,7 +210,7 @@ func (r _resource) Sync(ctx context.Context, _ logr.Logger, pclq *grovecorev1bet
 			fmt.Sprintf("failed to extract clique name from PCLQ %s", client.ObjectKeyFromObject(pclq)),
 		)
 	}
-	pclqTemplateSpec := componentutils.FindPodCliqueTemplateSpecByName(pcs, cliqueName)
+	pclqTemplateSpec := componentutils.FindPodCliqueTemplateSpecByName(&pcs.Spec.Template, cliqueName)
 	if pclqTemplateSpec == nil || len(pclqTemplateSpec.ResourceSharing) == 0 {
 		return component.NoResult{}, nil
 	}

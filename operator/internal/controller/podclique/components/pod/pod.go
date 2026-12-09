@@ -328,7 +328,7 @@ func injectAllResourceClaimRefs(pcs *grovecorev1beta1.PodCliqueSet, pclq *grovec
 	if err != nil {
 		return fmt.Errorf("failed to get PodClique name: %w", err)
 	}
-	pclqTemplateSpec := componentutils.FindPodCliqueTemplateSpecByName(pcs, cliqueName)
+	pclqTemplateSpec := componentutils.FindPodCliqueTemplateSpecByName(&pcs.Spec.Template, cliqueName)
 	if pclqTemplateSpec == nil {
 		return fmt.Errorf("PodClique template %q not found in PCS spec", cliqueName)
 	}

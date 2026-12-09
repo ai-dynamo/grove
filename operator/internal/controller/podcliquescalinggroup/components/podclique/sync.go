@@ -433,7 +433,7 @@ func getPCSGPodIndexOffset(ss *syncSnapshot, pcsgReplicaIndex int, cliqueName st
 			return pclq.Name == pclqName
 		}); ok {
 			replicas = existingPCLQ.Spec.Replicas
-		} else if template := componentutils.FindPodCliqueTemplateSpecByName(ss.pcs, memberCliqueName); template != nil {
+		} else if template := componentutils.FindPodCliqueTemplateSpecByName(&ss.pcs.Spec.Template, memberCliqueName); template != nil {
 			replicas = template.Spec.Replicas
 		} else {
 			return 0, fmt.Errorf("PodClique template %q not found in PodCliqueSet %q", memberCliqueName, ss.pcs.Name)

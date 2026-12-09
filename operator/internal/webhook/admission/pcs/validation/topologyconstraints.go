@@ -252,7 +252,7 @@ func (v *topologyConstraintsValidator) validateHierarchicalTopologyConstraints(f
 		pcsgPreferredDomain := pcsg.TopologyConstraint.PreferredDomain()
 		for _, cliqueName := range pcsg.CliqueNames {
 			// Find the clique by name
-			matchingPCLQTemplate := componentutils.FindPodCliqueTemplateSpecByName(v.pcs, cliqueName)
+			matchingPCLQTemplate := componentutils.FindPodCliqueTemplateSpecByName(&v.pcs.Spec.Template, cliqueName)
 			if matchingPCLQTemplate != nil && matchingPCLQTemplate.TopologyConstraint != nil {
 				if hasHierarchyViolation(pcsgRequiredDomain, matchingPCLQTemplate.TopologyConstraint.RequiredDomain(), v.clusterTopologyDomains) {
 					allErrs = append(allErrs, field.Invalid(

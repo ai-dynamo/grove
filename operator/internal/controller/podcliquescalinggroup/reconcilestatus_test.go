@@ -1348,7 +1348,7 @@ func assertCondition(t *testing.T, pcsg *grovecorev1beta1.PodCliqueScalingGroup,
 func specHashByClique(pcs *grovecorev1beta1.PodCliqueSet, pcsg *grovecorev1beta1.PodCliqueScalingGroup) map[string]string {
 	hashes := make(map[string]string, len(pcsg.Spec.CliqueNames))
 	for _, cliqueName := range pcsg.Spec.CliqueNames {
-		if cliqueTemplate := componentutils.FindPodCliqueTemplateSpecByName(pcs, cliqueName); cliqueTemplate != nil {
+		if cliqueTemplate := componentutils.FindPodCliqueTemplateSpecByName(&pcs.Spec.Template, cliqueName); cliqueTemplate != nil {
 			hashes[cliqueName] = componentutils.ComputePCLQPodTemplateHash(cliqueTemplate, pcs.Spec.Template.PriorityClassName)
 		}
 	}

@@ -36,7 +36,7 @@ func TestNewlyChangedInScope(t *testing.T) {
 		WithScalingGroupConfig("decode", []string{"decodeworker"}, 3, 1).
 		Build()
 	hashOf := func(cliqueName string) string {
-		return componentutils.ComputePCLQPodTemplateHash(componentutils.FindPodCliqueTemplateSpecByName(pcs, cliqueName), pcs.Spec.Template.PriorityClassName)
+		return componentutils.ComputePCLQPodTemplateHash(componentutils.FindPodCliqueTemplateSpecByName(&pcs.Spec.Template, cliqueName), pcs.Spec.Template.PriorityClassName)
 	}
 	testCases := []struct {
 		description       string
@@ -139,7 +139,7 @@ func TestComputeCoherentUpdateScope(t *testing.T) {
 			WithStandaloneCliqueReplicas("router", 1)
 	}
 	hashOf := func(pcs *grovecorev1beta1.PodCliqueSet, cliqueName string) string {
-		return componentutils.ComputePCLQPodTemplateHash(componentutils.FindPodCliqueTemplateSpecByName(pcs, cliqueName), pcs.Spec.Template.PriorityClassName)
+		return componentutils.ComputePCLQPodTemplateHash(componentutils.FindPodCliqueTemplateSpecByName(&pcs.Spec.Template, cliqueName), pcs.Spec.Template.PriorityClassName)
 	}
 	pclqWithHash := func(cliqueName, podTemplateHash string) *grovecorev1beta1.PodClique {
 		return testutils.NewPodCliqueBuilder(testPCSName, "uid", cliqueName, testNamespace, 0).
