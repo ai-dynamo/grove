@@ -450,9 +450,10 @@ func TestBackend_ValidatePodCliqueSetQueueOnUpdate(t *testing.T) {
 			description: "unchanged default queue is not re-checked",
 		},
 		{
-			description:  "terminating PodCliqueSet is not re-checked",
+			// team-b does not exist, so this case only passes through the deletion check.
+			description:  "terminating PodCliqueSet is not re-checked even when its queue changes",
 			oldQueue:     "team-a",
-			newQueue:     "team-a",
+			newQueue:     "team-b",
 			terminating:  true,
 			existingObjs: []client.Object{makeQueue("team-a", volcanov1beta1.QueueStateClosed)},
 		},
