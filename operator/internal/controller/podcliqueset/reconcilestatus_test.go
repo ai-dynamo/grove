@@ -1242,11 +1242,16 @@ func pcsgName(replicaIndex int) string {
 func TestMutateCurrentRevision(t *testing.T) {
 	tests := []struct {
 		name            string
+		currentRevision *string
 		updateProgress  *grovecorev1beta1.PodCliqueSetUpdateProgress
 		updatedReplicas int32
 		want            string
 	}{
 		{name: "moves once every replica is updated", updatedReplicas: 2, want: "update"},
+		// A PodCliqueSet adopted from an operator without revisions has no CurrentRevision. Under OnDelete its replicas
+		// can still run an older template, so it waits for them as well.
+		{name: "an adopted PodCliqueSet waits for every replica", currentRevision: new(""), updatedReplicas: 0, want: ""},
+		{name: "an adopted PodCliqueSet moves once every replica is updated", currentRevision: new(""), updatedReplicas: 2, want: "update"},
 		{name: "waits for every replica", updatedReplicas: 1, want: "current"},
 		{
 			name:            "waits for an active update",
@@ -1264,7 +1269,7 @@ func TestMutateCurrentRevision(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			pcs := testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, "uid").WithReplicas(2).Build()
-			pcs.Status.CurrentRevision = "current"
+			pcs.Status.CurrentRevision = ptr.Deref(tc.currentRevision, "current")
 			pcs.Status.UpdateRevision = "update"
 			pcs.Status.UpdateProgress = tc.updateProgress
 			pcs.Status.UpdatedReplicas = tc.updatedReplicas

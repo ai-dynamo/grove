@@ -118,6 +118,10 @@ func TestNormalizeTemplate(t *testing.T) {
 			tpl.Cliques[0].Labels = map[string]string{"app": "other"}
 		}},
 		{name: "priority class", wantChanged: true, edit: func(tpl *grovecorev1beta1.PodCliqueSetTemplateSpec) { tpl.PriorityClassName = "high" }},
+		// The template's priority class name overrides the one in a clique's pod spec.
+		{name: "clique pod spec priority class", edit: func(tpl *grovecorev1beta1.PodCliqueSetTemplateSpec) {
+			tpl.Cliques[0].Spec.PodSpec.PriorityClassName = "high"
+		}},
 		{name: "clique minAvailable", wantChanged: true, edit: func(tpl *grovecorev1beta1.PodCliqueSetTemplateSpec) {
 			tpl.Cliques[1].Spec.MinAvailable = new(int32(2))
 		}},
@@ -133,9 +137,9 @@ func TestNormalizeTemplate(t *testing.T) {
 		})
 	}
 
-	// A missing minAvailable falls back to replicas, as in the scheduling configuration.
+	// minAvailable is copied as is. A missing value is not defaulted, since admission rejects it.
 	template := newTemplate()
 	template.Cliques[1].Spec.MinAvailable = nil
 	template.Cliques[1].Spec.Replicas = 3
-	assert.Equal(t, int32(3), *NormalizeTemplate(template).Cliques[1].Spec.MinAvailable)
+	assert.Nil(t, NormalizeTemplate(template).Cliques[1].Spec.MinAvailable)
 }

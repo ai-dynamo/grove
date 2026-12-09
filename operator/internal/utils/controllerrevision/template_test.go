@@ -72,6 +72,13 @@ func TestCliqueTemplatesEqual(t *testing.T) {
 			expected: false,
 		},
 		{
+			name: "changed clique pod spec priority class is ignored",
+			mutate: func(template *grovecorev1beta1.PodCliqueSetTemplateSpec) {
+				template.Cliques[0].Spec.PodSpec.PriorityClassName = "high"
+			},
+			expected: true,
+		},
+		{
 			name:     "changed replicas are ignored",
 			mutate:   func(template *grovecorev1beta1.PodCliqueSetTemplateSpec) { template.Cliques[0].Spec.Replicas = 7 },
 			expected: true,

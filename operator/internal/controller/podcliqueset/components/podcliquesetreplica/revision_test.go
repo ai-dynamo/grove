@@ -87,6 +87,13 @@ func TestPreparePCSGenerationChangeWithRevisions(t *testing.T) {
 			},
 		},
 		{
+			// Admission accepts this edit during a PCS replica recreation, so it must not restart the recreation.
+			name: "a clique pod spec priority class edit changes nothing",
+			edit: func(pcs *grovecorev1beta1.PodCliqueSet) {
+				pcs.Spec.Template.Cliques[0].Spec.PodSpec.PriorityClassName = "high"
+			},
+		},
+		{
 			name: "a pod template edit starts an update",
 			edit: func(pcs *grovecorev1beta1.PodCliqueSet) {
 				pcs.Spec.Template.Cliques[0].Spec.PodSpec.Containers[0].Image = "main:v2"
@@ -175,7 +182,8 @@ func TestPreparePCSGenerationChangeAdoptsLegacyPodCliqueSet(t *testing.T) {
 	assert.Nil(t, pcs.Status.UpdateProgress)
 	assert.Equal(t, new(legacyHash), pcs.Status.CurrentGenerationHash)
 	require.NotEmpty(t, pcs.Status.UpdateRevision)
-	assert.Equal(t, pcs.Status.UpdateRevision, pcs.Status.CurrentRevision)
+	// Replicas can still run another template, for example under OnDelete, so the status confirms convergence first.
+	assert.Empty(t, pcs.Status.CurrentRevision, "an adopted PodCliqueSet gets CurrentRevision once every replica is updated")
 	revisions, err := controllerrevision.ListOwned(t.Context(), cl, pcs)
 	require.NoError(t, err)
 	require.Len(t, revisions, 1)

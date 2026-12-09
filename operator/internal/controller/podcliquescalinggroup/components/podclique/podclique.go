@@ -487,8 +487,10 @@ func (r _resource) buildResource(logger logr.Logger, ss *syncSnapshot, pcsgRepli
 	}
 	preserveRevision := pclqExists && componentutils.ShouldPreservePCSReplicaRevision(pcs, pcsReplicaIndex)
 	target := ss.targetRevisionForMember(pclq, preserveRevision)
+	// Match the full name, since a clique name can be a suffix of another, for example "a" of "za".
+	pcsgReplica := apicommon.ResourceNameReplica{Name: pcsg.Name, Replica: pcsgReplicaIndex}
 	pclqTemplateSpec, ok := lo.Find(target.template.Cliques, func(pclqTemplateSpec *grovecorev1beta1.PodCliqueTemplateSpec) bool {
-		return strings.HasSuffix(pclq.Name, pclqTemplateSpec.Name)
+		return pclq.Name == apicommon.GeneratePodCliqueName(pcsgReplica, pclqTemplateSpec.Name)
 	})
 	if !ok {
 		logger.Info("Error building PodClique resource, PodClique template spec not found in PodCliqueSet", "podCliqueObjectKey", pclqObjectKey, "podCliqueSetObjectKey", pcsObjectKey)

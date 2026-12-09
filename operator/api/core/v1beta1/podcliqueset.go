@@ -121,7 +121,10 @@ type PodCliqueSetStatus struct {
 	// PodCliqueSet replicas. Its value is the metadata.name of the ControllerRevision owned by this
 	// PodCliqueSet that stores this configuration. Updating or recreating an individual replica does not
 	// change CurrentRevision. CurrentRevision is set to UpdateRevision only after all replicas have reached
-	// the target configuration and no update is in progress.
+	// the target configuration and no update is in progress. A new PodCliqueSet is the exception: it has no
+	// replicas yet, so CurrentRevision is set when its first ControllerRevision is created. A PodCliqueSet created
+	// before ControllerRevisions were introduced keeps an empty CurrentRevision until all its replicas have reached
+	// the target configuration.
 	// +optional
 	CurrentRevision string `json:"currentRevision,omitempty"`
 	// UpdateRevision references the target pod templates and scheduling configuration

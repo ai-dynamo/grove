@@ -42,6 +42,10 @@ type revisionPayload struct {
 //
 // Every other field is left zero, so editing it, for example replicas, does not change the revision.
 // Cliques and PodCliqueScalingGroups are sorted by name, so their order does not change it either.
+//
+// The priority class name in each clique's pod spec is left empty. The pod template hash and the validation of
+// updates during PCS replica recreation treat the template's priority class name as overriding it, so a revision
+// does so too. Otherwise an edit that admission accepts during recreation would start another update.
 func NormalizeTemplate(template *grovecorev1beta1.PodCliqueSetTemplateSpec) *grovecorev1beta1.PodCliqueSetTemplateSpec {
 	normalized := &grovecorev1beta1.PodCliqueSetTemplateSpec{
 		PriorityClassName: template.PriorityClassName,
@@ -51,20 +55,18 @@ func NormalizeTemplate(template *grovecorev1beta1.PodCliqueSetTemplateSpec) *gro
 		if clique == nil {
 			continue
 		}
-		// Admission defaults minAvailable. A missing value falls back to replicas, as in the scheduling configuration.
-		minAvailable := clique.Spec.Replicas
-		if clique.Spec.MinAvailable != nil {
-			minAvailable = *clique.Spec.MinAvailable
-		}
-		normalized.Cliques = append(normalized.Cliques, &grovecorev1beta1.PodCliqueTemplateSpec{
+		normalizedClique := &grovecorev1beta1.PodCliqueTemplateSpec{
 			Name:        clique.Name,
 			Labels:      maps.Clone(clique.Labels),
 			Annotations: maps.Clone(clique.Annotations),
-			Spec: grovecorev1beta1.PodCliqueSpec{
-				PodSpec:      *clique.Spec.PodSpec.DeepCopy(),
-				MinAvailable: &minAvailable,
-			},
-		})
+			Spec:        grovecorev1beta1.PodCliqueSpec{PodSpec: *clique.Spec.PodSpec.DeepCopy()},
+		}
+		normalizedClique.Spec.PodSpec.PriorityClassName = ""
+		// The CRD defaults minAvailable and admission rejects a missing value, so it is copied as is.
+		if clique.Spec.MinAvailable != nil {
+			normalizedClique.Spec.MinAvailable = new(*clique.Spec.MinAvailable)
+		}
+		normalized.Cliques = append(normalized.Cliques, normalizedClique)
 	}
 	slices.SortFunc(normalized.Cliques, func(a, b *grovecorev1beta1.PodCliqueTemplateSpec) int {
 		return strings.Compare(a.Name, b.Name)

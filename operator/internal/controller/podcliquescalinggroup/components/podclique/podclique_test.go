@@ -95,6 +95,35 @@ func TestBuildResourcePreservesUnreconciledPriorGeneration(t *testing.T) {
 	assert.Equal(t, "S0", child.Labels[apicommon.LabelPodCliqueSetGenerationHash])
 }
 
+// TestBuildResourceMatchesCliqueByFullName verifies that a member PodClique is built from its own clique when another
+// clique name is a suffix of it. A revision sorts cliques by name, so "a" comes before "za" there.
+func TestBuildResourceMatchesCliqueByFullName(t *testing.T) {
+	t.Parallel()
+	za := testutils.NewPodCliqueTemplateSpecBuilder("za").WithReplicas(2).WithMinAvailable(1).
+		WithLabels(map[string]string{"clique": "za"}).WithAnnotations(map[string]string{"clique": "za"}).Build()
+	a := testutils.NewPodCliqueTemplateSpecBuilder("a").WithReplicas(3).WithMinAvailable(1).
+		WithLabels(map[string]string{"clique": "a"}).WithAnnotations(map[string]string{"clique": "a"}).Build()
+	pcs := testutils.NewPodCliqueSetBuilder("pcs", "default", "pcs-uid").WithReplicas(1).WithPodCliqueSetGenerationHash(new("S0")).
+		WithPodCliqueTemplateSpec(a).WithPodCliqueTemplateSpec(za).Build()
+	pcsg := testutils.NewPodCliqueScalingGroupBuilder("pcs-0-sg", "default", pcs.Name, 0).WithCliqueNames([]string{"za", "a"}).Build()
+	ss := &syncSnapshot{pcs: pcs, pcsg: pcsg, pcsReplicaIndex: 0, pgm: newAnchorPodGangMap()}
+	r := _resource{scheme: groveclientscheme.Scheme}
+
+	for _, tc := range []struct {
+		clique     string
+		wantOffset string
+	}{
+		{clique: "za", wantOffset: "0"},
+		{clique: "a", wantOffset: "2"},
+	} {
+		pclq := &grovecorev1beta1.PodClique{ObjectMeta: metav1.ObjectMeta{Name: "pcs-0-sg-0-" + tc.clique, Namespace: "default"}}
+		require.NoError(t, r.buildResource(logr.Discard(), ss, 0, pclq, false))
+		assert.Equal(t, tc.clique, pclq.Labels["clique"], tc.clique)
+		assert.Equal(t, tc.clique, pclq.Annotations["clique"], tc.clique)
+		assert.Equal(t, tc.wantOffset, pclq.Annotations[apiconstants.AnnotationPodCliqueScalingGroupPodIndexOffset], tc.clique)
+	}
+}
+
 // TestBuildResourceGenerationAndRevision verifies child revision selection follows the PCS update mode.
 func TestBuildResourceGenerationAndRevision(t *testing.T) {
 	cases := []struct {

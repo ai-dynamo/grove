@@ -52,11 +52,13 @@ func (r *_resource) preparePCSGenerationChange(ctx context.Context, pcs *groveco
 	legacyGenerationHash, schedulingConfigurationHash, combinedGenerationHash := computePCSHashes(pcs)
 	isNewPCS := pcs.Status.CurrentGenerationHash == nil
 	if initializePCSGenerationBaseline(pcs, schedulingConfigurationHash, combinedGenerationHash) {
-		// A new PodCliqueSet runs spec.template from the start. An existing one is compared with its hashes first.
+		// A new PodCliqueSet has no replicas yet, so each one is built from its first revision. An existing one is
+		// compared with its hashes first.
 		if isNewPCS {
 			if err := r.recordUpdateRevision(ctx, pcs, nil); err != nil {
 				return false, err
 			}
+			pcs.Status.CurrentRevision = pcs.Status.UpdateRevision
 		}
 		return true, nil
 	}
@@ -138,9 +140,12 @@ func targetGenerationHash(revisions []appsv1.ControllerRevision, template *grove
 }
 
 // recordUpdateRevision ensures the ControllerRevision of spec.template and records it as UpdateRevision. The
-// revision records CurrentGenerationHash, the generation of the children built from it. Without an active
-// update and a CurrentRevision, every replica runs this revision, so it also becomes CurrentRevision. revisions
-// is listed when nil.
+// revision records CurrentGenerationHash, the generation of the children built from it. revisions is listed when
+// nil.
+//
+// CurrentRevision is left as is. A PodCliqueSet adopted from an operator without revisions can have replicas that do
+// not run spec.template, for example under OnDelete before Pods are deleted, so its CurrentRevision is set only once
+// the status confirms that every replica is updated.
 func (r *_resource) recordUpdateRevision(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, revisions []appsv1.ControllerRevision) error {
 	if revisions == nil {
 		var err error
@@ -155,10 +160,6 @@ func (r *_resource) recordUpdateRevision(ctx context.Context, pcs *grovecorev1be
 			fmt.Sprintf("could not ensure the ControllerRevision of PodCliqueSet: %v", client.ObjectKeyFromObject(pcs)))
 	}
 	pcs.Status.UpdateRevision = revision.Name
-	isUpdateActive := componentutils.IsRollingUpdateInProgress(pcs) || componentutils.IsPCSReplicaRecreationInProgress(pcs)
-	if pcs.Status.CurrentRevision == "" && !isUpdateActive {
-		pcs.Status.CurrentRevision = revision.Name
-	}
 	return nil
 }
 
