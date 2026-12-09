@@ -182,6 +182,7 @@ func (s *podSurvivalUpgrade) downgradeAndVerify(t *testing.T, tc *testctx.TestCo
 	pcsKey := types.NamespacedName{Namespace: s.workload.Namespace, Name: s.workload.Name}
 
 	waitForStoredVersions(t, tc, withCurrentStorageVersion(s.storedVersionsBefore)...)
+	s.verifyAdopted(t, tc)
 	verifyPodUIDsUnchanged(t, tc, s.podsBeforeUpgrade)
 	pcsBeforeDowngrade := &corev1alpha1.PodCliqueSet{}
 	require.NoError(t, tc.Client.Get(t.Context(), pcsKey, pcsBeforeDowngrade), "get PodCliqueSet at v1alpha1")
