@@ -128,6 +128,7 @@ func (r _resource) Sync(ctx context.Context, logger logr.Logger, pcs *grovecorev
 	existingHPANames := lo.Map(existingHPAs, func(hpa autoscalingv2.HorizontalPodAutoscaler, _ int) string { return hpa.Name })
 
 	expectedHPAInfos := r.computeExpectedHPAs(pcs, state.ExpectedReplicaIndices)
+	reuseExistingHPANames(expectedHPAInfos, existingHPAs)
 	tasks := make([]utils.Task, 0, len(existingHPANames)+len(expectedHPAInfos))
 	tasks = append(tasks, r.deleteExcessHPATasks(logger, pcs, existingHPANames, expectedHPAInfos)...)
 	tasks = append(tasks, r.createOrUpdateHPATasks(logger, pcs, expectedHPAInfos)...)
@@ -204,7 +205,7 @@ func computeExpectedHPAsForReplica(pcs *grovecorev1beta1.PodCliqueSet, replicaIn
 		pclqFQN := apicommon.GeneratePodCliqueName(apicommon.ResourceNameReplica{Name: pcs.Name, Replica: replicaIndex}, pclqTemplateSpec.Name)
 		expectedHPAInfos = append(expectedHPAInfos, hpaInfo{
 			replicaIndex:            replicaIndex,
-			objectKey:               client.ObjectKey{Namespace: pcs.Namespace, Name: hpaNameForTarget(pclqFQN, "-c")},
+			objectKey:               client.ObjectKey{Namespace: pcs.Namespace, Name: hpaNameForTarget(pclqFQN, constants.KindPodClique, false)},
 			targetScaleResourceKind: constants.KindPodClique,
 			targetScaleResourceName: pclqFQN,
 			scaleConfig:             *pclqTemplateSpec.Spec.ScaleConfig,
@@ -217,7 +218,7 @@ func computeExpectedHPAsForReplica(pcs *grovecorev1beta1.PodCliqueSet, replicaIn
 		pcsgFQN := apicommon.GeneratePodCliqueScalingGroupName(apicommon.ResourceNameReplica{Name: pcs.Name, Replica: replicaIndex}, pcsgConfig.Name)
 		expectedHPAInfos = append(expectedHPAInfos, hpaInfo{
 			replicaIndex:            replicaIndex,
-			objectKey:               client.ObjectKey{Namespace: pcs.Namespace, Name: hpaNameForTarget(pcsgFQN, "-g")},
+			objectKey:               client.ObjectKey{Namespace: pcs.Namespace, Name: hpaNameForTarget(pcsgFQN, constants.KindPodCliqueScalingGroup, false)},
 			targetScaleResourceKind: constants.KindPodCliqueScalingGroup,
 			targetScaleResourceName: pcsgFQN,
 			scaleConfig:             *pcsgConfig.ScaleConfig,
@@ -226,15 +227,48 @@ func computeExpectedHPAsForReplica(pcs *grovecorev1beta1.PodCliqueSet, replicaIn
 	return expectedHPAInfos
 }
 
-func hpaNameForTarget(targetName, suffix string) string {
+func hpaNameForTarget(targetName, targetKind string, forceHash bool) string {
+	suffix := "-c"
+	if targetKind == constants.KindPodCliqueScalingGroup {
+		suffix = "-g"
+	}
 	name := targetName + suffix
-	if len(name) <= content.LabelValueMaxLength {
+	if !forceHash && len(name) <= content.LabelValueMaxLength {
 		return name
 	}
 
 	// The hash form has no numeric replica segment and cannot overlap with a short-form name.
 	hash := sha256.Sum256([]byte(targetName))
 	return fmt.Sprintf("hpa-h%x%s", hash[:16], suffix)
+}
+
+func reuseExistingHPANames(expectedHPAs []hpaInfo, existingHPAs []autoscalingv2.HorizontalPodAutoscaler) {
+	targetsByHPAName := make(map[string]autoscalingv2.CrossVersionObjectReference, len(existingHPAs))
+	for _, hpa := range existingHPAs {
+		targetsByHPAName[hpa.Name] = hpa.Spec.ScaleTargetRef
+	}
+	for i := range expectedHPAs {
+		expected := &expectedHPAs[i]
+		matchesTarget := func(name string) bool {
+			target := targetsByHPAName[name]
+			return target.Kind == expected.targetScaleResourceKind && target.Name == expected.targetScaleResourceName
+		}
+		preferredName := expected.objectKey.Name
+		hashedName := hpaNameForTarget(expected.targetScaleResourceName, expected.targetScaleResourceKind, true)
+		legacyName := expected.targetScaleResourceName
+		switch {
+		case matchesTarget(preferredName):
+		case matchesTarget(hashedName):
+			expected.objectKey.Name = hashedName
+		case matchesTarget(legacyName):
+			expected.objectKey.Name = legacyName
+		default:
+			// A different target may already use the preferred name as its legacy name.
+			if _, occupied := targetsByHPAName[preferredName]; occupied {
+				expected.objectKey.Name = hashedName
+			}
+		}
+	}
 }
 
 // createOrUpdateHPATasks generates tasks to create or update HPAs.
