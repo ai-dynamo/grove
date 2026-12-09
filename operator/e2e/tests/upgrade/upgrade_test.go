@@ -700,7 +700,7 @@ func assertLegacyUpdateIdentity(t *testing.T, before, after *grovev1beta1.PodCli
 	t.Helper()
 	require.Equal(t, before.UID, after.UID)
 	require.Equal(t, before.Generation, after.Generation)
-	require.Equal(t, before.Spec, after.Spec)
+	require.Equal(t, expectedSpecAfterUpgrade(before.Spec), after.Spec)
 	require.Equal(t, before.Status.CurrentGenerationHash, after.Status.CurrentGenerationHash)
 	require.NotNil(t, after.Status.UpdateProgress)
 	require.Equal(t, before.Status.UpdateProgress.UpdateStartedAt, after.Status.UpdateProgress.UpdateStartedAt)
@@ -748,9 +748,19 @@ func assertLegacyPCSUnchanged(t *testing.T, before, after *grovev1beta1.PodCliqu
 	t.Helper()
 	assert.Equal(t, before.UID, after.UID)
 	assert.Equal(t, before.Generation, after.Generation)
-	assert.Equal(t, before.Spec, after.Spec)
+	assert.Equal(t, expectedSpecAfterUpgrade(before.Spec), after.Spec)
 	assert.Equal(t, before.Status.CurrentGenerationHash, after.Status.CurrentGenerationHash)
 	assert.Equal(t, before.Status.UpdateProgress, after.Status.UpdateProgress)
+}
+
+// expectedSpecAfterUpgrade returns before's spec with OpenAPI defaults that the upgraded CRD applies on read
+// for fields that did not exist in the pre-upgrade release.
+func expectedSpecAfterUpgrade(before grovev1beta1.PodCliqueSetSpec) grovev1beta1.PodCliqueSetSpec {
+	expected := *before.DeepCopy()
+	if expected.RevisionHistoryLimit == nil {
+		expected.RevisionHistoryLimit = ptr.To(int32(10))
+	}
+	return expected
 }
 
 // standaloneAnchorInventory returns the committed pod count and anchor epochs for a standalone clique.
