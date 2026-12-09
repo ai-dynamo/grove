@@ -299,8 +299,8 @@ func (r _resource) doDelete(ctx context.Context, logger logr.Logger, pcs *grovec
 	return nil
 }
 
-// buildResource configures a PCSG with the desired state from the template. A preserved PCSG keeps its spec and
-// revision. Every other PCSG is built from spec.template and records UpdateRevision.
+// buildResource configures a PCSG with the desired state from the template. A preserved PCSG keeps its spec,
+// revision and annotations. Every other PCSG is built from spec.template and records UpdateRevision.
 func (r _resource) buildResource(pcsg *grovecorev1beta1.PodCliqueScalingGroup, pcs *grovecorev1beta1.PodCliqueSet, pcsReplica int, pcsgConfig grovecorev1beta1.PodCliqueScalingGroupConfig, pcsgExists bool) error {
 	revision := pcs.Status.UpdateRevision
 	if err := controllerutil.SetControllerReference(pcs, pcsg, r.scheme); err != nil {
@@ -335,8 +335,12 @@ func (r _resource) buildResource(pcsg *grovecorev1beta1.PodCliqueScalingGroup, p
 		pcsg.Labels[apicommon.LabelPodCliqueSetRevision] = revision
 	}
 	componentutils.SetMaterializedPCSGenerationHash(&pcsg.ObjectMeta, resourceGenerationHash)
-	pcsg.Annotations = getAnnotations(pcsgConfig)
-	pcsg.Annotations = propagateMNNVLAnnotations(pcsg.Annotations, pcs.Annotations)
+	// A preserved PCSG keeps its annotations. The revision it was built from does not store the annotations of
+	// PodCliqueScalingGroup configs, so spec.template is the only source and would mix revisions in the replica.
+	if !preserveRevision {
+		pcsg.Annotations = getAnnotations(pcsgConfig)
+		pcsg.Annotations = propagateMNNVLAnnotations(pcsg.Annotations, pcs.Annotations)
+	}
 	// A PCS pod-template change does not necessarily change the PCSG spec, so it would not trigger
 	// the PCSG's primary watch. Under OnDelete, changing this annotation wakes the actual PCSG resource
 	// so it can propagate the latest template to its member PodCliques without deriving sparse PCS

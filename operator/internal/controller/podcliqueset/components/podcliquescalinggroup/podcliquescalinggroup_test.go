@@ -148,8 +148,10 @@ func TestBuildResourceGenerationAndRevision(t *testing.T) {
 				WithUpdateStrategy(&grovecorev1beta1.PodCliqueSetUpdateStrategy{Type: strategy}).
 				WithPodCliqueTemplateSpec(template).Build()
 
-			cfg := grovecorev1beta1.PodCliqueScalingGroupConfig{Name: "sg", Replicas: new(int32(4)), MinAvailable: new(int32(2)), CliqueNames: []string{"worker"}}
-			child := &grovecorev1beta1.PodCliqueScalingGroup{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("pcs-%d-sg", tc.index), Namespace: "default", Labels: map[string]string{apicommon.LabelPodCliqueSetGenerationHash: tc.marker}},
+			cfg := grovecorev1beta1.PodCliqueScalingGroupConfig{Name: "sg", Replicas: new(int32(4)), MinAvailable: new(int32(2)), CliqueNames: []string{"worker"},
+				Annotations: map[string]string{"version": "new"}}
+			child := &grovecorev1beta1.PodCliqueScalingGroup{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("pcs-%d-sg", tc.index), Namespace: "default", Labels: map[string]string{apicommon.LabelPodCliqueSetGenerationHash: tc.marker},
+				Annotations: map[string]string{"version": "old"}},
 				Spec:   grovecorev1beta1.PodCliqueScalingGroupSpec{Replicas: 7, MinAvailable: new(int32(1)), CliqueNames: []string{"old-worker"}},
 				Status: grovecorev1beta1.PodCliqueScalingGroupStatus{CurrentPodCliqueSetGenerationHash: tc.statusHash}}
 			before := child.DeepCopy()
@@ -166,9 +168,11 @@ func TestBuildResourceGenerationAndRevision(t *testing.T) {
 			assert.NotEmpty(t, child.Finalizers)
 			if tc.wantPreserved {
 				assert.Equal(t, before.Spec, child.Spec)
+				assert.Equal(t, "old", child.Annotations["version"], "a preserved PCSG keeps its annotations")
 			} else {
 				assert.Equal(t, int32(2), *child.Spec.MinAvailable)
 				assert.Equal(t, []string{"worker"}, child.Spec.CliqueNames)
+				assert.Equal(t, "new", child.Annotations["version"])
 				if tc.exists {
 					assert.Equal(t, int32(7), child.Spec.Replicas)
 				} else {

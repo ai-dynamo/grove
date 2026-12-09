@@ -16,6 +16,7 @@ package podclique
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"strconv"
@@ -311,6 +312,16 @@ func (r _resource) doCreateOrUpdate(ctx context.Context, logger logr.Logger, pcs
 	opResult, err := k8sutils.CreateOrPatchSpec(ctx, r.client, pclq, func() error {
 		return r.buildResource(ctx, logger, pcs, pcsReplica, pclqExists, pclq)
 	})
+	if errors.Is(err, componentutils.ErrPreservedRevisionNotFound) {
+		// Retrying does not bring a deleted revision back. The PodClique keeps running its revision, and is built
+		// from spec.template once an update moves its replica to UpdateRevision.
+		pcsRevision := pclq.Labels[apicommon.LabelPodCliqueSetRevision]
+		logger.Info("Left PodClique unchanged, since the ControllerRevision it was built from no longer exists",
+			"pclqObjectKey", pclqObjectKey, "revision", pcsRevision)
+		r.eventRecorder.Eventf(pcs, corev1.EventTypeWarning, constants.ReasonPodCliqueRevisionNotFound,
+			"PodClique %v was left unchanged, since the ControllerRevision %s it was built from no longer exists", pclqObjectKey, pcsRevision)
+		return nil
+	}
 	if err != nil {
 		r.eventRecorder.Eventf(pcs, corev1.EventTypeWarning, constants.ReasonPodCliqueCreateOrUpdateFailed, "PodClique %v creation or updation failed: %v", pclqObjectKey, err)
 		return groveerr.WrapError(err,
@@ -336,23 +347,24 @@ func (r _resource) doCreateOrUpdate(ctx context.Context, logger logr.Logger, pcs
 // such as MinAvailable does not propagate in place to replicas that have not yet been recreated, which would
 // let them converge without the structural recreation that the change requires.
 //
-// A preserved PodClique keeps its spec. Every other PodClique is built from spec.template.
+// A preserved PodClique keeps its spec, and its labels and annotations come from the revision it was built from. It
+// is left unchanged when that revision no longer exists, see componentutils.ErrPreservedRevisionNotFound. Every other
+// PodClique is built from spec.template.
 func (r _resource) buildResource(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, pcsReplica int, pclqExists bool, pclq *grovecorev1beta1.PodClique) error {
 	cliqueName := apicommon.ExtractPodCliqueNameFromStandalonePCLQFQN(pclq.Name, apicommon.ResourceNameReplica{Name: pcs.Name, Replica: pcsReplica})
 	preserveRevision := pclqExists && componentutils.ShouldPreservePCSReplicaRevision(pcs, pcsReplica)
 	template := &pcs.Spec.Template
-	if preserveRevision {
-		// Labels and annotations come from the revision the PodClique was built from, when known.
-		if name := pclq.Labels[apicommon.LabelPodCliqueSetRevision]; name != "" && name != pcs.Status.UpdateRevision {
-			revisionTemplate, err := controllerrevision.GetTemplate(ctx, r.client, pcs, name)
-			if err != nil && !apierrors.IsNotFound(err) {
-				return groveerr.WrapError(err, errCodeResolvePodCliqueRevision, component.OperationSync,
-					fmt.Sprintf("Error getting ControllerRevision %s for PodClique: %v", name, client.ObjectKeyFromObject(pclq)))
-			}
-			if err == nil {
-				template = revisionTemplate
-			}
+	pcsRevision := pclq.Labels[apicommon.LabelPodCliqueSetRevision]
+	if preserveRevision && pcsRevision != "" && pcsRevision != pcs.Status.UpdateRevision {
+		revisionTemplate, err := controllerrevision.GetTemplate(ctx, r.client, pcs, pcsRevision)
+		if apierrors.IsNotFound(err) {
+			return fmt.Errorf("%w: ControllerRevision %s of PodClique %v", componentutils.ErrPreservedRevisionNotFound, pcsRevision, client.ObjectKeyFromObject(pclq))
 		}
+		if err != nil {
+			return groveerr.WrapError(err, errCodeResolvePodCliqueRevision, component.OperationSync,
+				fmt.Sprintf("Error getting ControllerRevision %s for PodClique: %v", pcsRevision, client.ObjectKeyFromObject(pclq)))
+		}
+		template = revisionTemplate
 	}
 	pclqTemplate := findPodCliqueTemplate(template, cliqueName)
 	if pclqTemplate == nil {

@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -122,6 +123,49 @@ func TestBuildResourceMatchesCliqueByFullName(t *testing.T) {
 		assert.Equal(t, tc.clique, pclq.Annotations["clique"], tc.clique)
 		assert.Equal(t, tc.wantOffset, pclq.Annotations[apiconstants.AnnotationPodCliqueScalingGroupPodIndexOffset], tc.clique)
 	}
+}
+
+// TestDoCreateOrUpdateLeavesPreservedMemberUnchangedWhenRevisionIsMissing verifies that a member of a PodCliqueSet
+// replica that keeps its running revision is left unchanged when that revision no longer exists, instead of taking
+// its labels and annotations from spec.template.
+func TestDoCreateOrUpdateLeavesPreservedMemberUnchangedWhenRevisionIsMissing(t *testing.T) {
+	t.Parallel()
+	template := testutils.NewPodCliqueTemplateSpecBuilder("worker").WithReplicas(2).WithMinAvailable(1).
+		WithLabels(map[string]string{"version": "new"}).WithAnnotations(map[string]string{"version": "new"}).Build()
+	// Replica 0 is under a coherent update, so replica 1 keeps its running revision.
+	progress := &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: new(false),
+		CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{ReplicaIndex: 0}}}
+	pcs := testutils.NewPodCliqueSetBuilder("pcs", "default", "pcs-uid").WithReplicas(2).
+		WithPodCliqueSetGenerationHash(new("S1")).WithUpdateProgress(progress).
+		WithUpdateStrategy(&grovecorev1beta1.PodCliqueSetUpdateStrategy{Type: grovecorev1beta1.CoherentStrategy}).
+		WithPodCliqueTemplateSpec(template).Build()
+	pcs.Status.UpdateRevision = "pcs-new"
+	pcsg := testutils.NewPodCliqueScalingGroupBuilder("pcs-1-sg", "default", pcs.Name, 1).WithCliqueNames([]string{"worker"}).Build()
+	member := &grovecorev1beta1.PodClique{
+		ObjectMeta: metav1.ObjectMeta{Name: "pcs-1-sg-0-worker", Namespace: "default", Labels: map[string]string{
+			apicommon.LabelPodCliqueSetRevision:       "pcs-deleted",
+			apicommon.LabelPodCliqueSetGenerationHash: "S0",
+			apicommon.LabelPodTemplateHash:            "old-template",
+		}},
+		Spec: grovecorev1beta1.PodCliqueSpec{Replicas: 2, MinAvailable: new(int32(1)), PodSpec: corev1.PodSpec{Containers: []corev1.Container{{Name: "worker", Image: "old"}}}},
+	}
+	cl := testutils.SetupFakeClient(member)
+	recorder := record.NewFakeRecorder(2)
+	r := _resource{client: cl, scheme: groveclientscheme.Scheme, eventRecorder: recorder}
+	ss := &syncSnapshot{pcs: pcs, pcsg: pcsg, pcsReplicaIndex: 1, pgm: newAnchorPodGangMap()}
+	key := client.ObjectKeyFromObject(member)
+	before := &grovecorev1beta1.PodClique{}
+	require.NoError(t, cl.Get(t.Context(), key, before))
+
+	require.NoError(t, r.doCreateOrUpdate(t.Context(), logr.Discard(), ss, 0, key, true))
+
+	after := &grovecorev1beta1.PodClique{}
+	require.NoError(t, cl.Get(t.Context(), key, after))
+	assert.Equal(t, before, after)
+	require.Len(t, recorder.Events, 1)
+	event := <-recorder.Events
+	assert.True(t, strings.HasPrefix(event, corev1.EventTypeWarning+" "+constants.ReasonPodCliqueRevisionNotFound), event)
+	assert.Contains(t, event, "pcs-deleted")
 }
 
 // TestBuildResourceGenerationAndRevision verifies child revision selection follows the PCS update mode.

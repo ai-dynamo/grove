@@ -54,6 +54,11 @@ func (r *Reconciler) RegisterWithManager(mgr manager.Manager) error {
 		For(&grovecorev1beta1.PodCliqueSet{}, builder.WithPredicates(podCliqueSetPredicate())).
 		Owns(&grovecorev1beta1.PodGangMap{}, builder.WithPredicates(deleteOnlyPredicate())).
 		Owns(&groveschedulerv1alpha1.PodGang{}, builder.WithPredicates(deleteOnlyPredicate())).
+		// Only UpdateRevision can be reconstructed after a deletion, since it stores spec.template. Any other
+		// revision, such as CurrentRevision or the revision that a preserved PodCliqueSet replica runs, stores a
+		// template that spec.template no longer holds, so a deleted one is lost. The children of a preserved replica
+		// that were built from a lost revision are then left unchanged until an update moves the replica to
+		// UpdateRevision.
 		Owns(&appsv1.ControllerRevision{}, builder.WithPredicates(deleteOnlyPredicate())).
 		Watches(
 			&grovecorev1beta1.ClusterTopologyBinding{},
@@ -93,7 +98,8 @@ func podCliqueSetPredicate() predicate.Predicate {
 }
 
 // deleteOnlyPredicate returns a predicate that triggers a reconcile only on a delete event, so an
-// externally deleted owned resource is reconstructed. Create and update events are the reconciler's own
+// externally deleted owned resource is reconstructed when it can be. A ControllerRevision other than
+// UpdateRevision cannot be, see RegisterWithManager. Create and update events are the reconciler's own
 // writes and are ignored.
 func deleteOnlyPredicate() predicate.Predicate {
 	return predicate.Funcs{

@@ -43,6 +43,17 @@ type revisionPayload struct {
 // Every other field is left zero, so editing it, for example replicas, does not change the revision.
 // Cliques and PodCliqueScalingGroups are sorted by name, so their order does not change it either.
 //
+// A revision is therefore not a complete template for the children of a PodCliqueSet replica, and it does not need
+// to be. Each field left out falls into one of these groups:
+//   - It applies to every replica without an update, such as replicas and autoscaling, so its latest value in
+//     spec.template is the right one for every replica.
+//   - It cannot be changed, such as startsAfter, so spec.template holds the value that every revision would.
+//   - It is the annotations of a PodCliqueScalingGroup config. A PodCliqueScalingGroup of a replica that keeps its
+//     running revision keeps its own annotations instead.
+//
+// The labels and annotations of the PodCliqueSet are not part of the template. They are mirrored onto PodGangs as
+// they change, so that a scheduler backend acts on them without an update.
+//
 // The priority class name in each clique's pod spec is left empty. The pod template hash and the validation of
 // updates during PCS replica recreation treat the template's priority class name as overriding it, so a revision
 // does so too. Otherwise an edit that admission accepts during recreation would start another update.

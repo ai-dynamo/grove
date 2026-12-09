@@ -456,6 +456,16 @@ func (r _resource) doCreateOrUpdate(ctx context.Context, logger logr.Logger, ss 
 	opResult, err := k8sutils.CreateOrPatchSpec(ctx, r.client, pclq, func() error {
 		return r.buildResource(logger, ss, pcsgReplicaIndex, pclq, pclqExists)
 	})
+	if errors.Is(err, componentutils.ErrPreservedRevisionNotFound) {
+		// Retrying does not bring a deleted revision back. The PodClique keeps running its revision, and is built
+		// from spec.template once an update moves its PodCliqueSet replica to UpdateRevision.
+		pcsRevision := pclq.Labels[apicommon.LabelPodCliqueSetRevision]
+		logger.Info("Left PodClique unchanged, since the ControllerRevision it was built from no longer exists",
+			"pclqObjectKey", pclqObjectKey, "revision", pcsRevision)
+		r.eventRecorder.Eventf(ss.pcsg, corev1.EventTypeWarning, constants.ReasonPodCliqueRevisionNotFound,
+			"PodClique %v was left unchanged, since the ControllerRevision %s it was built from no longer exists", pclqObjectKey, pcsRevision)
+		return nil
+	}
 	if err != nil {
 		r.eventRecorder.Eventf(ss.pcsg, corev1.EventTypeWarning, constants.ReasonPodCliqueCreateOrUpdateFailed, "PodClique %v creation or update failed: %v", pclqObjectKey, err)
 		return groveerr.WrapError(err,
@@ -486,7 +496,10 @@ func (r _resource) buildResource(logger logr.Logger, ss *syncSnapshot, pcsgRepli
 		)
 	}
 	preserveRevision := pclqExists && componentutils.ShouldPreservePCSReplicaRevision(pcs, pcsReplicaIndex)
-	target := ss.targetRevisionForMember(pclq, preserveRevision)
+	target, err := ss.targetRevisionForMember(pclq, preserveRevision)
+	if err != nil {
+		return err
+	}
 	// Match the full name, since a clique name can be a suffix of another, for example "a" of "za".
 	pcsgReplica := apicommon.ResourceNameReplica{Name: pcsg.Name, Replica: pcsgReplicaIndex}
 	pclqTemplateSpec, ok := lo.Find(target.template.Cliques, func(pclqTemplateSpec *grovecorev1beta1.PodCliqueTemplateSpec) bool {
