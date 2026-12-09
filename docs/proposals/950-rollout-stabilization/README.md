@@ -10,6 +10,7 @@
 - [Design Details](#design-details)
   - [Component API](#component-api)
     - [Validation](#validation)
+    - [Rollout tracking API](#rollout-tracking-api)
   - [Scope](#scope)
   - [Readiness and timing](#readiness-and-timing)
   - [Stabilization tracking and recovery](#stabilization-tracking-and-recovery)
@@ -23,7 +24,7 @@
 
 ## Summary
 
-Add an optional per-component stabilization window before Grove advances a rolling update. RollingRecreate waits for each replacement unit, while Coherent waits for the current sub-step's replacement batch to remain ready before permitting the next disruptive step. The default is zero, preserving existing behavior.
+Add an optional per-component `minReadyDuration` before Grove advances a rolling update. RollingRecreate waits for each replacement unit, while Coherent waits for the current sub-step's replacement batch to remain ready before permitting the next disruptive step. The default is zero, preserving existing behavior.
 
 Tracking issue: [#950](https://github.com/ai-dynamo/grove/issues/950).
 
@@ -59,7 +60,7 @@ Pod readiness and discovery remain unchanged, allowing frontend initialization t
 
 This is a time-based mitigation, not proof that every frontend can serve through the replacements. Initialization can exceed the chosen window, and larger windows slow rollouts. No validated nonzero value is proposed. Applications can choose a value from measured Ready-to-routable delays plus a buffer, and remain responsible for version-compatible routing and graceful draining.
 
-Readiness loss resets an active window even if frontend initialization remains intact. Persistent readiness flapping can therefore stall a rollout indefinitely. Grove reports the blocking replacement and does not bypass the window after a timeout.
+Readiness loss resets an active interval even if frontend initialization remains intact. Persistent readiness flapping can therefore stall a rollout indefinitely. Use `minReadyDuration` to control when Grove may advance and `progressDeadline` to report a lack of observable progress. Kubernetes Deployment pairs `minReadySeconds` with [`progressDeadlineSeconds`](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#progress-deadline-seconds) for similar purposes. Grove reports the blocking replacement and keeps enforcing the readiness interval after a deadline breach.
 
 The policy requires sufficient remaining capacity. A 1P1D deployment without spare capacity can still experience downtime. The window does not restore capacity already removed within the current batch or change the configured disruption budget.
 
@@ -67,50 +68,86 @@ The policy requires sufficient remaining capacity. A 1P1D deployment without spa
 
 ### Component API
 
-Add an optional `stabilizationWindow` field of type `*metav1.Duration` to `RollingUpdateConfiguration`, alongside `maxUnavailable` and `progressDeadline`. Set it on the component's existing `rollingUpdate` block.
+Add an optional `minReadyDuration` field of type `*metav1.Duration` to `RollingUpdateConfiguration`, alongside `maxUnavailable` and `progressDeadline`. It specifies how long the replacement readiness criteria must remain satisfied continuously before Grove can advance the rollout or mark the update complete. A readiness loss before advancement resets the interval.
 
 | Component | Configuration path | Replacement unit |
 | --- | --- | --- |
-| Standalone PodClique | `spec.template.cliques[].rollingUpdate.stabilizationWindow` | One Pod |
-| PodCliqueScalingGroup (PCSG) | `spec.template.podCliqueScalingGroupConfigs[].rollingUpdate.stabilizationWindow` | One PCSG replica |
+| Standalone PodClique | `spec.template.cliques[].rollingUpdate.minReadyDuration` | One Pod |
+| PodCliqueScalingGroup (PCSG) | `spec.template.podCliqueScalingGroupConfigs[].rollingUpdate.minReadyDuration` | One PCSG replica |
 
-A PCSG's window applies to the entire replica. Configure it on the PCSG configuration, not on its member PodClique templates. Each component defaults independently to zero. Coherent adds no stabilization wait when every component in the batch has a zero window.
+Each component defaults independently to zero. A Coherent batch uses one interval that starts once all its replacement units meet their readiness criteria. Its duration is the maximum `minReadyDuration` among the participating components. Coherent adds no wait for an all-zero batch. Previously completed batches do not repeat the interval.
 
 #### Validation
 
-- Reject negative durations. An omitted value and `0s` both mean a zero window.
-- Keep the existing rejection of per-component `rollingUpdate` blocks under OnDelete.
-- Keep the existing rejection of `rollingUpdate` blocks on PCSG-member PodClique templates. The owning PCSG supplies their rolling-update configuration.
+- Reject negative durations. An omitted value and `0s` both disable the wait for that component.
+- Reject per-component `rollingUpdate` blocks under OnDelete, as today.
+- If a PCSG configuration references a PodClique template in `cliqueNames`, reject any `rollingUpdate` block on that template, as today. Configure `rollingUpdate`, including `minReadyDuration`, on the corresponding `spec.template.podCliqueScalingGroupConfigs[]` entry. Its duration applies to the PCSG replica as a whole.
+
+#### Rollout tracking API
+
+The fields below are controller-owned. Field names are JSON names and types are Go types. A field marked optional may be omitted. All fields inside a present entry are required unless marked optional.
+
+| Resource and strategy | New field | Type | Writer |
+| --- | --- | --- | --- |
+| PodCliqueScalingGroup, RollingRecreate | `status.updateProgress.replicaStabilization` | Optional `[]PCSGReplicaStabilization`, keyed by `replicaIndex` | PCSG controller |
+| PodCliqueSet, Coherent | `status.updateProgress.currentlyUpdating[].batchStabilization` | Optional `*CoherentBatchStabilization` on the active replica entry | PCS controller |
+| PodGangMap, Coherent | `spec.coherentReplacementBatch` | Optional `*CoherentReplacementBatch` | PCS controller |
+
+RollingRecreate adds no PodClique status field. The PodClique controller uses the existing Pod UID, target template hash, and Pod `Ready` condition. A PCSG rollout reuses `status.updateProgress.podCliqueSetGenerationHash` as its target revision and the UID of the enclosing PCSG object. A Coherent rollout reuses the enclosing PCS UID and the existing `currentlyUpdating[].replicaIndex`.
+
+**`PCSGReplicaStabilization`**
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `replicaIndex` | `int32` | PCSG replica index within the enclosing PCSG. |
+| `memberPodCliqueUIDs` | `map[string]types.UID` | Expected member PodClique names and their observed UIDs. |
+| `minReadyDuration` | `metav1.Duration` | Effective duration for this replica. |
+| `readySince` | Optional `*metav1.Time` | When the PCSG controller first observed the criteria for the current interval being satisfied. |
+
+**`CoherentReplacementBatch`**
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `id` | `string` | A unique ID generated for this committed sub-step within the PodGangMap. Each new sub-step gets a new ID, even when it reuses an anchor epoch. |
+| `podCliqueSetGenerationHash` | `string` | Target PCS generation hash for this batch. |
+| `standalonePods` | Optional `[]CoherentStandalonePodSlot` | Standalone Pod slots added to the target revision by this sub-step. |
+| `pcsgReplicas` | Optional `[]CoherentPCSGReplicaSlot` | PCSG replica slots moved to the target revision by this sub-step. |
+
+A `CoherentStandalonePodSlot` has `podCliqueName string`, `epoch string`, and `podIndex int32`. The PodClique controller uses the existing Pod index label to materialize the committed slots. The planner assigns indices only to slots that this sub-step moves to the target revision. A replacement for a deleted Pod uses the same committed slot with a new UID. A `CoherentPCSGReplicaSlot` has `scalingGroupName string` (the PCSG configuration name), `epoch string`, and `replicaIndex int32`. Both slot types reuse the epoch of the target PodGangMap entry to locate the PodGang.
+
+**`CoherentBatchStabilization`**
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `id` | `string` | ID of the committed sub-step in `PodGangMap.spec.coherentReplacementBatch`. |
+| `podGangMapUID` | `types.UID` | UID of the PodGangMap holding that sub-step. |
+| `podCliqueSetGenerationHash` | `string` | Target PCS generation hash copied from the committed batch. |
+| `standalonePods` | Optional `[]CoherentStandalonePodIdentity` | Observed standalone Pod identity for each committed standalone slot. |
+| `pcsgReplicas` | Optional `[]CoherentPCSGReplicaIdentity` | Observed PCSG and expected member PodClique identities for each committed PCSG slot. |
+| `minReadyDuration` | `metav1.Duration` | Maximum effective duration across the components in this batch. |
+| `readySince` | Optional `*metav1.Time` | One shared timestamp, set when the PCS controller first observes every replacement in this batch meeting its criteria for the current interval. |
+
+A `CoherentStandalonePodIdentity` has `slot CoherentStandalonePodSlot` and `podUID types.UID`. A `CoherentPCSGReplicaIdentity` has `slot CoherentPCSGReplicaSlot`, `pcsgUID types.UID`, and `memberPodCliqueUIDs map[string]types.UID` keyed by expected member PodClique name. An omitted slot list represents an empty set. Compare membership by slot key, independent of list order.
 
 ### Scope
 
-The window applies to ordinary pod-template rolling updates under RollingRecreate and Coherent. It does not apply to the PCS replica recreation introduced by [#1017](https://github.com/ai-dynamo/grove/pull/1017) for scheduling-configuration changes, including that recreation under OnDelete. A PCSG replica used as a replacement unit here is distinct from recreation of an entire PCS replica.
+The interval applies only to Pod-template rolling updates under RollingRecreate and Coherent. It does not apply to PCS replica recreation for scheduling-configuration changes ([#1017](https://github.com/ai-dynamo/grove/pull/1017)).
 
 ### Readiness and timing
 
-Use Grove's existing readiness criteria for each replacement unit. A standalone replacement Pod must be Ready. A PCSG replica is ready when every expected member PodClique has at least its own `MinAvailable` Pods Ready. Pods above that threshold may be unready while the replica continues to stabilize.
+A standalone replacement Pod must be at the target revision, non-terminating, and `Ready=True`. A PCSG replica is ready when every expected member PodClique has at least its own `MinAvailable` qualifying Pods. Pods in a Coherent batch must also belong to the committed slot's PodGang. A change to a surplus Pod leaves the interval intact if the remaining Pods still establish continuous readiness for the threshold.
 
-For RollingRecreate, start the interval when a replacement unit meets those criteria. Before the unit passes its window, reset the interval if it is recreated or loses readiness. For Coherent, start one interval when every replacement unit in the current batch meets those criteria. Reset the entire batch's interval if any unit is recreated or loses readiness. A required member PodClique disappearing or falling below its threshold makes a PCSG replica unready. A change to surplus Pods that leaves the criteria satisfied does not reset the interval.
+For RollingRecreate, a standalone Pod uses its current `Ready=True` condition's `LastTransitionTime` for that Pod UID. A recreated Pod uses its own condition. A PCSG replica starts at the first controller observation that all expected members meet their thresholds. Coherent starts at the first PCS controller observation that all committed replacement units meet their criteria. It applies this one start time to the entire batch.
 
 ### Stabilization tracking and recovery
 
-Add stabilization records to the existing rollout progress status, with one writer for each record:
+**Commit the Coherent batch.** Write `spec.coherentReplacementBatch` together with the corresponding PodGangMap entries in one write. On reconcile, match the marker to the active PCS replica and target generation before using it. A status entry from a prior sub-step cannot authorize advancement of a newly committed one. Keep the last marker until the rollout records the PCS replica as updated, so retries must still check the last batch.
 
-| Strategy and unit | Status location | Owner |
-| --- | --- | --- |
-| RollingRecreate standalone Pod | PodClique `status.updateProgress` | PodClique controller |
-| RollingRecreate PCSG replica | PodCliqueScalingGroup `status.updateProgress` | PCSG controller |
-| Coherent sub-step batch | PCS `status.updateProgress.currentlyUpdating[]`, on the active replica entry | PCS controller |
+**Reset or remove the state.** If the same replacements lose readiness, clear only `readySince`. If readiness later returns, start a new interval. Replace an entry with an unset `readySince` when its effective duration or tracked identity changes. For RollingRecreate PCSGs, this means a changed member PodClique UID at the same replica index. Recreating the PCSG itself creates a new status object. For Coherent, a changed active batch ID, PodGangMap UID, slot set, standalone Pod UID, PCSG UID, or expected member PodClique UID invalidates the entire batch interval. Pods inside a PCSG supply threshold evidence and are not themselves batch slots. Remove the stored state when the corresponding replica leaves the active rollout, the strategy no longer uses the interval, the resource enters deletion, or a newer target generation replaces that update. A duration of zero removes the wait state for that unit or, in Coherent, for an all-zero batch.
 
-Status writes must succeed before a record can authorize the next disruptive operation.
+**Check continuity on every reconcile, including restart.** The writing controller must verify the target hashes, the active identities, and current Pod conditions before reusing a stored `readySince`. For a standalone Pod in a Coherent batch, require the recorded UID and an uninterrupted `Ready=True` transition at or before that timestamp. For each expected member PodClique of a PCSG replica, require at least its current `MinAvailable` live, target-revision Pods that are Ready and whose current Ready transitions occurred at or before the saved timestamp. This proves that the threshold held throughout the interval even if surplus Pods changed. If the threshold is currently satisfied but the current Pods cannot establish continuity, start again at the fresh observation. Leave the timestamp unset while the criteria are unsatisfied. A Coherent batch reuses its shared timestamp only if every unit supports that same timestamp.
 
-Each record contains the target revision, replacement identities, configured duration, and an optional `readySince` timestamp. A standalone identity includes its Pod UID. A PCSG replica identity includes the PCSG UID, replica index, and expected member PodClique UIDs. A Coherent record also identifies the PCS UID, PCS replica index, and current sub-step through its PodGangMap UID and epoch. A same-name recreation must not inherit a prior identity's elapsed wait. Discard a record when its revision, replacement identities, batch membership, or duration changes, or when the associated update is canceled or superseded.
-
-For a standalone Pod, the current `Ready=True` condition's `LastTransitionTime` provides the start of continuous readiness for that Pod UID. The historical first Ready time is not needed. For a PCSG replica, its owning rollout controller records `readySince` from its clock when it observes all expected members meeting their thresholds. A Coherent batch uses the PCS controller's observation that all units meet their criteria. A later observation starts the wait conservatively; a component's aggregate Ready count alone is not evidence of earlier continuous readiness.
-
-On every reconcile, including after an operator restart, validate the record against the current objects and readiness evidence. Reuse a timestamp only when continuity can be established. For example, each PCSG member having at least `MinAvailable` currently Ready Pods whose Ready transitions predate the stored timestamp establishes continuous readiness from that timestamp. A stored timestamp alone does not establish continuity during operator downtime. If the evidence is missing or does not establish continuity, clear the timestamp and start again from the current all-ready observation. If the criteria are not met, leave the timestamp unset.
-
-For a Coherent batch, every unit must support the shared timestamp before it can be reused. Requeue at expiry and recheck identities, readiness, and the existing rollout checks before advancing. A lost readiness interval must not be hidden by an operator restart or missed intermediate reconciles.
+Persist a new aggregate `readySince` before it can authorize a disruptive operation or update completion. Requeue for expiry and recheck the committed batch, replacement identities, readiness, and the existing progression checks before proceeding.
 
 ### Rollout progression
 
@@ -126,13 +163,13 @@ Once a batch has passed the check and Grove has advanced, a later readiness loss
 
 ### Interaction with progressDeadline
 
-Stabilization waits count toward the existing component `rollingUpdate.progressDeadline`. Waiting does not refresh `LastProgressedAt`; the existing observable-progress rules continue to apply. A deadline breach reports `UpdateInProgress=Unknown` with reason `ProgressDeadlineExceeded`. It does not cancel the rollout or bypass stabilization.
+Stabilization waits count toward the existing component `rollingUpdate.progressDeadline`. Waiting does not refresh `LastProgressedAt`. The existing observable-progress rules continue to apply. A deadline breach reports `UpdateInProgress=Unknown` with reason `ProgressDeadlineExceeded`. It does not cancel the rollout or bypass stabilization.
 
 For example, a `10s` progress deadline can be exceeded during an intentional `30s` stabilization wait if no other observable progress occurs. Users should allow for startup, readiness, and stabilization when choosing a deadline. Monitoring must show when stabilization is holding progress so that the deadline condition can be interpreted alongside the active wait. An unset progress deadline continues to disable deadline-breach reporting.
 
 ### Monitoring
 
-Expose the active replacement or Coherent batch, its `readySince`, configured wait, and blocking units in rollout status. Report the remaining wait and readiness resets through status or events. Distinguish stabilization from scheduling failures and exhausted availability budgets, including when a progress deadline is exceeded during the wait.
+Use the PCSG and PCS status fields above to expose each tracked interval. Use rollout events to report the blocking units, remaining wait, and readiness resets, including for standalone RollingRecreate. Distinguish stabilization from scheduling failures and exhausted availability budgets, including when a progress deadline is exceeded during the wait.
 
 ### Test Plan
 
@@ -142,7 +179,7 @@ For RollingRecreate, verify that a ready replacement replenishes only its own co
 
 Cover an earlier batch losing and regaining readiness while the current batch stabilizes. The earlier batch must not acquire a new window, while its health still affects the existing availability checks. Verify that scheduling-configuration changes use PCS replica recreation without applying stabilization, including under OnDelete.
 
-For both strategies, cover replacement identity changes, supersession, cancellation, and controller restart with and without valid timing evidence. Include readiness loss and recovery during operator downtime so that a persisted timestamp cannot hide an interrupted interval. For PCSG replicas, cover member recreation, a member with more desired Pods than `MinAvailable`, threshold loss, and surplus-Pod changes that leave the threshold satisfied.
+For both strategies, cover replacement identity changes, supersession, leaving the active update, and controller restart with and without valid timing evidence. For Coherent, also cover successive sub-steps sharing an anchor epoch and a restart after committing the new PodGangMap marker but before updating PCS status. Include readiness loss and recovery during operator downtime so that a persisted timestamp cannot hide an interrupted interval. For PCSG replicas, cover member recreation, a member with more desired Pods than `MinAvailable`, threshold loss, and surplus-Pod changes that leave the threshold satisfied.
 
 Cover deadlines shorter and longer than the window, an unset deadline, and persistent readiness flapping. Verify that waiting alone does not refresh progress, that the deadline condition remains informational, and that stabilization is never bypassed on a deadline breach.
 
