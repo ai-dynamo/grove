@@ -377,6 +377,8 @@ _Appears in:_
 | `lastErrors` _[LastError](#lasterror) array_ | LastErrors captures the last errors observed by the controller when reconciling the PodClique. |  |  |
 | `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#condition-v1-meta) array_ | Conditions represents the latest available observations of the PodCliqueScalingGroup by its controller. |  |  |
 | `currentPodCliqueSetGenerationHash` _string_ | CurrentPodCliqueSetGenerationHash establishes a correlation to PodCliqueSet generation hash indicating<br />that the spec of the PodCliqueSet at this generation is fully realized in the PodCliqueScalingGroup. |  |  |
+| `currentRevision` _string_ | CurrentRevision is the metadata.name of the owning PodCliqueSet's ControllerRevision whose configuration the group and its member PodCliques have reached.<br />Empty until convergence. |  |  |
+| `updateRevision` _string_ | UpdateRevision is the metadata.name of the owning PodCliqueSet's ControllerRevision targeted by the PodCliqueScalingGroup controller.<br />Equals CurrentRevision once converged. |  |  |
 | `updateProgress` _[PodCliqueScalingGroupUpdateProgress](#podcliquescalinggroupupdateprogress)_ | UpdateProgress provides details about the ongoing update of the PodCliqueScalingGroup. |  |  |
 
 
@@ -646,6 +648,8 @@ _Appears in:_
 | `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#condition-v1-meta) array_ | Conditions represents the latest available observations of the clique by its controller. |  |  |
 | `currentPodCliqueSetGenerationHash` _string_ | CurrentPodCliqueSetGenerationHash establishes a correlation to PodCliqueSet generation hash indicating<br />that the spec of the PodCliqueSet at this generation is fully realized in the PodClique. |  |  |
 | `currentPodTemplateHash` _string_ | CurrentPodTemplateHash establishes a correlation to PodClique template hash indicating<br />that the spec of the PodClique at this template hash is fully realized in the PodClique. |  |  |
+| `currentRevision` _string_ | CurrentRevision is the metadata.name of the owning PodCliqueSet's ControllerRevision whose configuration all Pods have reached.<br />Empty until convergence. |  |  |
+| `updateRevision` _string_ | UpdateRevision is the metadata.name of the owning PodCliqueSet's ControllerRevision targeted by the PodClique controller.<br />Equals CurrentRevision once converged. |  |  |
 | `updateProgress` _[PodCliqueUpdateProgress](#podcliqueupdateprogress)_ | UpdateProgress provides details about the ongoing update of the PodClique. |  |  |
 
 
@@ -1372,6 +1376,8 @@ _Appears in:_
 | `lastErrors` _[LastError](#lasterror) array_ | LastErrors captures the last errors observed by the controller when reconciling the PodClique. |  |  |
 | `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#condition-v1-meta) array_ | Conditions represents the latest available observations of the PodCliqueScalingGroup by its controller. |  |  |
 | `currentPodCliqueSetGenerationHash` _string_ | CurrentPodCliqueSetGenerationHash establishes a correlation to PodCliqueSet generation hash indicating<br />that the spec of the PodCliqueSet at this generation is fully realized in the PodCliqueScalingGroup. |  |  |
+| `currentRevision` _string_ | CurrentRevision is the metadata.name of the owning PodCliqueSet's ControllerRevision whose configuration the group and its member PodCliques have reached.<br />Empty until convergence. |  |  |
+| `updateRevision` _string_ | UpdateRevision is the metadata.name of the owning PodCliqueSet's ControllerRevision targeted by the PodCliqueScalingGroup controller.<br />Equals CurrentRevision once converged. |  |  |
 | `updateProgress` _[PodCliqueScalingGroupUpdateProgress](#podcliquescalinggroupupdateprogress)_ | UpdateProgress provides details about the ongoing update of the PodCliqueScalingGroup. |  |  |
 
 
@@ -1640,6 +1646,8 @@ _Appears in:_
 | `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#condition-v1-meta) array_ | Conditions represents the latest available observations of the clique by its controller. |  |  |
 | `currentPodCliqueSetGenerationHash` _string_ | CurrentPodCliqueSetGenerationHash establishes a correlation to PodCliqueSet generation hash indicating<br />that the spec of the PodCliqueSet at this generation is fully realized in the PodClique. |  |  |
 | `currentPodTemplateHash` _string_ | CurrentPodTemplateHash establishes a correlation to PodClique template hash indicating<br />that the spec of the PodClique at this template hash is fully realized in the PodClique. |  |  |
+| `currentRevision` _string_ | CurrentRevision is the metadata.name of the owning PodCliqueSet's ControllerRevision whose configuration all Pods have reached.<br />Empty until convergence. |  |  |
+| `updateRevision` _string_ | UpdateRevision is the metadata.name of the owning PodCliqueSet's ControllerRevision targeted by the PodClique controller.<br />Equals CurrentRevision once converged. |  |  |
 | `updateProgress` _[PodCliqueUpdateProgress](#podcliqueupdateprogress)_ | UpdateProgress provides details about the ongoing update of the PodClique. |  |  |
 
 

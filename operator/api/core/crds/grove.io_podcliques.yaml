@@ -9099,6 +9099,11 @@ spec:
                   CurrentPodTemplateHash establishes a correlation to PodClique template hash indicating
                   that the spec of the PodClique at this template hash is fully realized in the PodClique.
                 type: string
+              currentRevision:
+                description: |-
+                  CurrentRevision is the metadata.name of the owning PodCliqueSet's ControllerRevision whose configuration all Pods have reached.
+                  Empty until convergence.
+                type: string
               hpaPodSelector:
                 description: |-
                   Selector is the label selector that determines which pods are part of the PodClique.
@@ -9219,6 +9224,11 @@ spec:
                 - podTemplateHash
                 - updatedScheduledReplicas
                 type: object
+              updateRevision:
+                description: |-
+                  UpdateRevision is the metadata.name of the owning PodCliqueSet's ControllerRevision targeted by the PodClique controller.
+                  Equals CurrentRevision once converged.
+                type: string
               updatedReplicas:
                 default: 0
                 description: UpdatedReplicas is the number of Pods that have been
@@ -18323,6 +18333,11 @@ spec:
                   CurrentPodTemplateHash establishes a correlation to PodClique template hash indicating
                   that the spec of the PodClique at this template hash is fully realized in the PodClique.
                 type: string
+              currentRevision:
+                description: |-
+                  CurrentRevision is the metadata.name of the owning PodCliqueSet's ControllerRevision whose configuration all Pods have reached.
+                  Empty until convergence.
+                type: string
               hpaPodSelector:
                 description: |-
                   Selector is the label selector that determines which pods are part of the PodClique.
@@ -18443,6 +18458,11 @@ spec:
                 - podTemplateHash
                 - updatedScheduledReplicas
                 type: object
+              updateRevision:
+                description: |-
+                  UpdateRevision is the metadata.name of the owning PodCliqueSet's ControllerRevision targeted by the PodClique controller.
+                  Equals CurrentRevision once converged.
+                type: string
               updatedReplicas:
                 default: 0
                 description: UpdatedReplicas is the number of Pods that have been

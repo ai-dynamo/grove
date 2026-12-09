@@ -957,6 +957,8 @@ func autoConvert_v1alpha1_PodCliqueScalingGroupStatus_To_v1beta1_PodCliqueScalin
 	out.LastErrors = *(*[]v1beta1.LastError)(unsafe.Pointer(&in.LastErrors))
 	out.Conditions = *(*[]v1.Condition)(unsafe.Pointer(&in.Conditions))
 	out.CurrentPodCliqueSetGenerationHash = (*string)(unsafe.Pointer(in.CurrentPodCliqueSetGenerationHash))
+	out.CurrentRevision = in.CurrentRevision
+	out.UpdateRevision = in.UpdateRevision
 	out.UpdateProgress = (*v1beta1.PodCliqueScalingGroupUpdateProgress)(unsafe.Pointer(in.UpdateProgress))
 	return nil
 }
@@ -976,6 +978,8 @@ func autoConvert_v1beta1_PodCliqueScalingGroupStatus_To_v1alpha1_PodCliqueScalin
 	out.LastErrors = *(*[]LastError)(unsafe.Pointer(&in.LastErrors))
 	out.Conditions = *(*[]v1.Condition)(unsafe.Pointer(&in.Conditions))
 	out.CurrentPodCliqueSetGenerationHash = (*string)(unsafe.Pointer(in.CurrentPodCliqueSetGenerationHash))
+	out.CurrentRevision = in.CurrentRevision
+	out.UpdateRevision = in.UpdateRevision
 	out.UpdateProgress = (*PodCliqueScalingGroupUpdateProgress)(unsafe.Pointer(in.UpdateProgress))
 	return nil
 }
@@ -1436,6 +1440,8 @@ func autoConvert_v1alpha1_PodCliqueStatus_To_v1beta1_PodCliqueStatus(in *PodCliq
 	out.Conditions = *(*[]v1.Condition)(unsafe.Pointer(&in.Conditions))
 	out.CurrentPodCliqueSetGenerationHash = (*string)(unsafe.Pointer(in.CurrentPodCliqueSetGenerationHash))
 	out.CurrentPodTemplateHash = (*string)(unsafe.Pointer(in.CurrentPodTemplateHash))
+	out.CurrentRevision = in.CurrentRevision
+	out.UpdateRevision = in.UpdateRevision
 	out.UpdateProgress = (*v1beta1.PodCliqueUpdateProgress)(unsafe.Pointer(in.UpdateProgress))
 	return nil
 }
@@ -1458,6 +1464,8 @@ func autoConvert_v1beta1_PodCliqueStatus_To_v1alpha1_PodCliqueStatus(in *v1beta1
 	out.Conditions = *(*[]v1.Condition)(unsafe.Pointer(&in.Conditions))
 	out.CurrentPodCliqueSetGenerationHash = (*string)(unsafe.Pointer(in.CurrentPodCliqueSetGenerationHash))
 	out.CurrentPodTemplateHash = (*string)(unsafe.Pointer(in.CurrentPodTemplateHash))
+	out.CurrentRevision = in.CurrentRevision
+	out.UpdateRevision = in.UpdateRevision
 	out.UpdateProgress = (*PodCliqueUpdateProgress)(unsafe.Pointer(in.UpdateProgress))
 	return nil
 }

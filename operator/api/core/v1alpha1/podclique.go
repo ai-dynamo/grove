@@ -151,6 +151,14 @@ type PodCliqueStatus struct {
 	// CurrentPodTemplateHash establishes a correlation to PodClique template hash indicating
 	// that the spec of the PodClique at this template hash is fully realized in the PodClique.
 	CurrentPodTemplateHash *string `json:"currentPodTemplateHash,omitempty"`
+	// CurrentRevision is the metadata.name of the owning PodCliqueSet's ControllerRevision whose configuration all Pods have reached.
+	// Empty until convergence.
+	// +optional
+	CurrentRevision string `json:"currentRevision,omitempty"`
+	// UpdateRevision is the metadata.name of the owning PodCliqueSet's ControllerRevision targeted by the PodClique controller.
+	// Equals CurrentRevision once converged.
+	// +optional
+	UpdateRevision string `json:"updateRevision,omitempty"`
 	// UpdateProgress provides details about the ongoing update of the PodClique.
 	UpdateProgress *PodCliqueUpdateProgress `json:"updateProgress,omitempty"`
 }
