@@ -74,24 +74,11 @@ func (r *Reconciler) reconcileStatus(ctx context.Context, logger logr.Logger, pc
 	// mutateReplicas already ignores them via its [0, Spec.Replicas) loop bounds.
 	pclqsPerPCSGReplica = pruneStrayPCSGPCLQs(pcsg, pclqsPerPCSGReplica)
 	existingPCLQs := lo.Flatten(lo.Values(pclqsPerPCSGReplica))
-	controllerRevisions, err := controllerrevision.ListOwned(ctx, r.client, pcs)
-	if err != nil {
-		logger.Error(err, "failed to list ControllerRevisions for PodCliqueSet")
-		return ctrlcommon.ReconcileWithErrors(fmt.Sprintf("failed to list ControllerRevisions for PodCliqueSet: %q", client.ObjectKeyFromObject(pcs)), err)
-	}
-	hashResolution, err := componentutils.ResolvePCSGPodTemplateHashes(controllerRevisions, &pcs.Spec.Template, pcsg, existingPCLQs)
-	if err != nil {
-		logger.Error(err, "failed to resolve the pod template hashes of PodCliqueScalingGroup members")
-		return ctrlcommon.ReconcileWithErrors(fmt.Sprintf("failed to resolve the pod template hashes of members of PodCliqueScalingGroup: %q", client.ObjectKeyFromObject(pcsg)), err)
-	}
-	hashByClique := hashResolution.HashByClique
-	mutateReplicas(logger, pcs, pcsg, hashByClique, pclqsPerPCSGReplica)
+	// Mutate status fields that depend only on the already-read PCLQ states before resolving historical
+	// revisions, so a revision list or decode error cannot stall availability reporting, MinAvailableBreached,
+	// or selector updates.
+	mutateAvailabilityReplicas(logger, pcsg, pclqsPerPCSGReplica)
 	mutateMinAvailableBreachedCondition(logger, pcsg, pclqsPerPCSGReplica)
-	progressDeadline, err := progressDeadlineForPCSG(pcs, pcsg)
-	if err != nil {
-		logger.Error(err, "could not resolve ProgressDeadline for PodCliqueScalingGroup, proceeding without a deadline")
-	}
-	mutateUpdateInProgressCondition(pcsg, originalStatus, progressDeadline)
 	r.emitAllScheduledReplicasLostIfNeeded(pcsg, originalStatus.ScheduledReplicas)
 
 	if err = mutateSelector(pcs, pcsg); err != nil {
@@ -99,7 +86,29 @@ func (r *Reconciler) reconcileStatus(ctx context.Context, logger logr.Logger, pc
 		return ctrlcommon.ReconcileWithErrors("failed to update selector for PodCliqueScalingGroup", err)
 	}
 
-	mutateCurrentPodCliqueSetGenerationHash(logger, pcs, pcsg, hashByClique, existingPCLQs)
+	var hashErr error
+	var hashErrMsg string
+	controllerRevisions, err := controllerrevision.ListOwned(ctx, r.client, pcs)
+	if err != nil {
+		logger.Error(err, "failed to list ControllerRevisions for PodCliqueSet")
+		hashErr = err
+		hashErrMsg = fmt.Sprintf("failed to list ControllerRevisions for PodCliqueSet: %q", client.ObjectKeyFromObject(pcs))
+	} else {
+		hashResolution, err := componentutils.ResolvePCSGPodTemplateHashes(controllerRevisions, &pcs.Spec.Template, pcsg, existingPCLQs)
+		if err != nil {
+			logger.Error(err, "failed to resolve the pod template hashes of PodCliqueScalingGroup members")
+			hashErr = err
+			hashErrMsg = fmt.Sprintf("failed to resolve the pod template hashes of members of PodCliqueScalingGroup: %q", client.ObjectKeyFromObject(pcsg))
+		} else {
+			mutateUpdatedReplicas(logger, pcs, pcsg, hashResolution.HashByClique, pclqsPerPCSGReplica)
+			progressDeadline, err := progressDeadlineForPCSG(pcs, pcsg)
+			if err != nil {
+				logger.Error(err, "could not resolve ProgressDeadline for PodCliqueScalingGroup, proceeding without a deadline")
+			}
+			mutateUpdateInProgressCondition(pcsg, originalStatus, progressDeadline)
+			mutateCurrentPodCliqueSetGenerationHash(logger, pcs, pcsg, hashResolution.HashByClique, existingPCLQs)
+		}
+	}
 
 	// Patch only when the mutators changed the status. The API server no-ops an identical write, but
 	// it still receives, decodes and validates the request. Skipping avoids that cost. equality.Semantic
@@ -113,6 +122,9 @@ func (r *Reconciler) reconcileStatus(ctx context.Context, logger logr.Logger, pc
 			return ctrlcommon.ReconcileWithErrors("failed to update the status with label selector and replicas", err)
 		}
 	}
+	if hashErr != nil {
+		return ctrlcommon.ReconcileWithErrors(hashErrMsg, hashErr)
+	}
 
 	return ctrlcommon.ContinueReconcile()
 }
@@ -123,37 +135,76 @@ func (r *Reconciler) reconcileStatus(ctx context.Context, logger logr.Logger, pc
 // consistent with the spec-derived totals during scale-down. hashByClique holds the expected pod template hash of
 // each member clique.
 func mutateReplicas(logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, pcsg *grovecorev1beta1.PodCliqueScalingGroup, hashByClique map[string]string, pclqsPerPCSGReplica map[int][]grovecorev1beta1.PodClique) {
+	mutateAvailabilityReplicas(logger, pcsg, pclqsPerPCSGReplica)
+	mutateUpdatedReplicas(logger, pcs, pcsg, hashByClique, pclqsPerPCSGReplica)
+}
+
+// mutateAvailabilityReplicas computes Replicas, ScheduledReplicas, and AvailableReplicas solely from constituent
+// PodClique states without requiring ControllerRevision lookup or template-hash resolution.
+func mutateAvailabilityReplicas(logger logr.Logger, pcsg *grovecorev1beta1.PodCliqueScalingGroup, pclqsPerPCSGReplica map[int][]grovecorev1beta1.PodClique) {
 	pcsg.Status.Replicas = pcsg.Spec.Replicas
-	var scheduledReplicas, availableReplicas, updatedReplicas, updatedPCLQs, totalPCLQs int32
-	cliqueNamesPerReplica := int32(len(pcsg.Spec.CliqueNames))
-	currentPCSGenerationHash := pcs.Status.CurrentGenerationHash
-	expectedPCLQPodTemplateHashes := componentutils.GetPCLQTemplateHashes(pcsg, hashByClique)
+	var scheduledReplicas, availableReplicas int32
 	for replicaIndex := 0; replicaIndex < int(pcsg.Spec.Replicas); replicaIndex++ {
 		pclqs := pclqsPerPCSGReplica[replicaIndex]
-		isScheduled, isAvailable, isUpdated := computeReplicaStatus(logger, currentPCSGenerationHash, expectedPCLQPodTemplateHashes, replicaIndex, len(pcsg.Spec.CliqueNames), pclqs)
+		isScheduled, isAvailable := computeReplicaAvailability(logger, replicaIndex, len(pcsg.Spec.CliqueNames), pclqs)
 		if isScheduled {
 			scheduledReplicas++
 		}
 		if isAvailable {
 			availableReplicas++
 		}
+	}
+	pcsg.Status.ScheduledReplicas = scheduledReplicas
+	pcsg.Status.AvailableReplicas = availableReplicas
+}
+
+// mutateUpdatedReplicas computes UpdatedReplicas and child-PCLQ update progress counts using resolved member hashes.
+func mutateUpdatedReplicas(logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, pcsg *grovecorev1beta1.PodCliqueScalingGroup, hashByClique map[string]string, pclqsPerPCSGReplica map[int][]grovecorev1beta1.PodClique) {
+	var updatedReplicas, updatedPCLQs int32
+	cliqueNamesPerReplica := int32(len(pcsg.Spec.CliqueNames))
+	currentPCSGenerationHash := pcs.Status.CurrentGenerationHash
+	expectedPCLQPodTemplateHashes := componentutils.GetPCLQTemplateHashes(pcsg, hashByClique)
+	for replicaIndex := 0; replicaIndex < int(pcsg.Spec.Replicas); replicaIndex++ {
+		pclqs := pclqsPerPCSGReplica[replicaIndex]
+		_, _, isUpdated := computeReplicaStatus(logger, currentPCSGenerationHash, expectedPCLQPodTemplateHashes, replicaIndex, len(pcsg.Spec.CliqueNames), pclqs)
 		if isUpdated {
 			updatedReplicas++
 		}
 		updatedPCLQs += countPCSGReplicaUpdatedPCLQs(currentPCSGenerationHash, expectedPCLQPodTemplateHashes, pclqs)
 	}
-	totalPCLQs = pcsg.Spec.Replicas * cliqueNamesPerReplica
+	totalPCLQs := pcsg.Spec.Replicas * cliqueNamesPerReplica
 	logger.V(1).Info("Mutating PodCliqueScalingGroup replicas",
 		"pcsg", client.ObjectKeyFromObject(pcsg),
-		"scheduledReplicas", scheduledReplicas, "availableReplicas", availableReplicas, "updatedReplicas", updatedReplicas,
+		"scheduledReplicas", pcsg.Status.ScheduledReplicas, "availableReplicas", pcsg.Status.AvailableReplicas, "updatedReplicas", updatedReplicas,
 		"updatedPCLQs", updatedPCLQs, "totalPCLQs", totalPCLQs)
-	pcsg.Status.ScheduledReplicas = scheduledReplicas
-	pcsg.Status.AvailableReplicas = availableReplicas
 	pcsg.Status.UpdatedReplicas = updatedReplicas
 	if pcsg.Status.UpdateProgress != nil {
 		pcsg.Status.UpdateProgress.UpdatedPodCliquesCount = updatedPCLQs
 		pcsg.Status.UpdateProgress.TotalPodCliquesCount = totalPCLQs
 	}
+}
+
+// computeReplicaAvailability processes a single PodCliqueScalingGroup replica and returns whether it is scheduled and available.
+func computeReplicaAvailability(logger logr.Logger, pcsgReplicaIndex int, numPCSGCliqueNames int, pclqs []grovecorev1beta1.PodClique) (isScheduled, isAvailable bool) {
+	nonTerminatedPCSGPodCliques := lo.Filter(pclqs, func(pclq grovecorev1beta1.PodClique, _ int) bool {
+		return !k8sutils.IsResourceTerminating(pclq.ObjectMeta)
+	})
+	if len(nonTerminatedPCSGPodCliques) != numPCSGCliqueNames {
+		logger.V(1).Info("PCSG replica does not have the expected number of PodCliques",
+			"pcsgReplicaIndex", pcsgReplicaIndex,
+			"expectedPCSGReplicaPCLQSize", numPCSGCliqueNames,
+			"actualPCSGReplicaPCLQSize", len(nonTerminatedPCSGPodCliques))
+		return false, false
+	}
+	isScheduled = lo.EveryBy(nonTerminatedPCSGPodCliques, func(pclq grovecorev1beta1.PodClique) bool {
+		return k8sutils.IsConditionTrue(pclq.Status.Conditions, constants.ConditionTypePodCliqueScheduled)
+	})
+	if isScheduled {
+		isAvailable = lo.EveryBy(nonTerminatedPCSGPodCliques, func(pclq grovecorev1beta1.PodClique) bool {
+			return pclq.Status.ReadyReplicas >= *pclq.Spec.MinAvailable
+		})
+	}
+	return isScheduled, isAvailable
 }
 
 // countPCSGReplicaUpdatedPCLQs counts non-terminating PCLQs in a PCSG replica whose generation
@@ -402,13 +453,26 @@ func mutateSelector(pcs *grovecorev1beta1.PodCliqueSet, pcsg *grovecorev1beta1.P
 	return nil
 }
 
-// mutateCurrentPodCliqueSetGenerationHash updates the current generation hash when all PodCliques are updated and no rolling update is in progress
+// mutateCurrentPodCliqueSetGenerationHash updates the current generation hash and revision fields when all
+// PodCliques are updated and no rolling update is in progress.
 func mutateCurrentPodCliqueSetGenerationHash(logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, pcsg *grovecorev1beta1.PodCliqueScalingGroup, hashByClique map[string]string, existingPCLQs []grovecorev1beta1.PodClique) {
-	// Member convergence cannot advance a group whose own scheduling template is still frozen.
-	if componentutils.IsPCSReplicaRecreationInProgress(pcs) {
+	// Member convergence cannot advance a group whose own template is still frozen (during replica recreation
+	// or while unselected in a coherent update, including when scaled to 0 replicas).
+	if pcsReplicaIndex, err := k8sutils.GetPodCliqueSetReplicaIndex(pcsg.ObjectMeta); err == nil &&
+		componentutils.ShouldPreservePCSReplicaRevision(pcs, pcsReplicaIndex) {
 		if pcs.Status.CurrentGenerationHash == nil ||
 			pcsg.Labels[apicommon.LabelPodCliqueSetGenerationHash] != *pcs.Status.CurrentGenerationHash {
 			return
+		}
+	}
+	// Record the accepted UpdateRevision on bootstrap or legacy adoption from the PCSG's revision label, without
+	// adopting a new target revision prematurely on an unselected legacy replica during a rolling update.
+	if pcsg.Status.UpdateRevision == "" {
+		if labelRevision := pcsg.Labels[apicommon.LabelPodCliqueSetRevision]; labelRevision != "" {
+			if pcsg.Status.CurrentPodCliqueSetGenerationHash == nil ||
+				(pcs.Status.CurrentGenerationHash != nil && *pcsg.Status.CurrentPodCliqueSetGenerationHash == *pcs.Status.CurrentGenerationHash) {
+				pcsg.Status.UpdateRevision = labelRevision
+			}
 		}
 	}
 	pclqFQNsPendingUpdate := componentutils.GetPCLQsInPCSGPendingUpdate(pcsg, hashByClique, existingPCLQs)
@@ -427,6 +491,33 @@ func mutateCurrentPodCliqueSetGenerationHash(logger logr.Logger, pcs *grovecorev
 		return
 	}
 	pcsg.Status.CurrentPodCliqueSetGenerationHash = pcs.Status.CurrentGenerationHash
+	if targetRevision := pcs.Status.UpdateRevision; targetRevision != "" &&
+		(pcsg.Labels[apicommon.LabelPodCliqueSetRevision] == targetRevision || pcsg.Status.UpdateRevision == targetRevision) &&
+		havePCSGPodCliquesReachedRevision(pcsg, existingPCLQs, targetRevision) {
+		pcsg.Status.UpdateRevision = targetRevision
+		pcsg.Status.CurrentRevision = targetRevision
+	}
+}
+
+// havePCSGPodCliquesReachedRevision reports whether every expected member PodClique has converged to targetRevision.
+func havePCSGPodCliquesReachedRevision(pcsg *grovecorev1beta1.PodCliqueScalingGroup, existingPCLQs []grovecorev1beta1.PodClique, targetRevision string) bool {
+	if pcsg.Spec.Replicas == 0 || len(pcsg.Spec.CliqueNames) == 0 {
+		return true
+	}
+	existingPCLQsByName := lo.SliceToMap(existingPCLQs, func(pclq grovecorev1beta1.PodClique) (string, grovecorev1beta1.PodClique) {
+		return pclq.Name, pclq
+	})
+	for replicaIndex := range int(pcsg.Spec.Replicas) {
+		rnr := apicommon.ResourceNameReplica{Name: pcsg.Name, Replica: replicaIndex}
+		for _, cliqueName := range pcsg.Spec.CliqueNames {
+			pclqName := apicommon.GeneratePodCliqueName(rnr, cliqueName)
+			pclq, ok := existingPCLQsByName[pclqName]
+			if !ok || k8sutils.IsResourceTerminating(pclq.ObjectMeta) || pclq.Status.CurrentRevision != targetRevision {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // havePCSGPodCliquesConverged reports whether every expected PodClique in the
