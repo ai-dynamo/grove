@@ -19,6 +19,7 @@ import (
 	"github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/internal/controller/common/component"
 	"github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/components/computedomain"
+	pcsrevision "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/components/controllerrevision"
 	"github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/components/hpa"
 	"github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/components/podclique"
 	"github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/components/podcliquescalinggroup"
@@ -50,9 +51,11 @@ func CreateOperatorRegistry(mgr manager.Manager,
 	schedRegistry scheduler.Registry,
 	scalingProgressExpectations *pcsexpectations.ScalingProgress,
 	currentlyUpdatingExpectations *pcsexpectations.CurrentlyUpdating,
-	generationHashExpectations *pcsexpectations.GenerationHashes) component.OperatorRegistry[v1beta1.PodCliqueSet, pcssync.State, pcssync.Result] {
+	generationHashExpectations *pcsexpectations.GenerationHashes,
+	controllerRevisionExpectations *pcsexpectations.ControllerRevisions) component.OperatorRegistry[v1beta1.PodCliqueSet, pcssync.State, pcssync.Result] {
 	cl := mgr.GetClient()
 	reg := component.NewOperatorRegistry[v1beta1.PodCliqueSet, pcssync.State, pcssync.Result]()
+	reg.Register(component.KindControllerRevision, pcsrevision.New(cl, controllerRevisionExpectations))
 	reg.Register(component.KindPodClique, podclique.New(cl, mgr.GetScheme(), eventRecorder), component.AsReplicaScoped())
 	reg.Register(component.KindHeadlessService, service.New(cl, mgr.GetScheme()), component.AsReplicaScoped())
 	reg.Register(component.KindRole, role.New(cl, mgr.GetScheme()))

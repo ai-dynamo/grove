@@ -32,6 +32,7 @@ import (
 	pcsexpectations "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/expectations"
 	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/sync"
 	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
+	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
 	testutils "github.com/ai-dynamo/grove/operator/test/utils"
 
 	"github.com/go-logr/logr"
@@ -114,8 +115,8 @@ func TestSyncPersistsScaleOutFromZeroAndPopulatesState(t *testing.T) {
 			ObservedGeneration: &observedGeneration,
 		},
 	}
-	_, schedulingHash, generationHash := computePCSHashes(pcs)
-	initializePCSGenerationBaseline(pcs, schedulingHash, generationHash)
+	_, schedulingHash, generationHash := componentutils.ComputePCSHashes(pcs)
+	initializePCSGenerationBaseline(pcs, schedulingHash, generationHash, "")
 	scheme := runtime.NewScheme()
 	require.NoError(t, grovecorev1beta1.AddToScheme(scheme))
 	require.NoError(t, appsv1.AddToScheme(scheme))
@@ -146,6 +147,7 @@ func TestSyncPersistsScaleOutFromZeroAndPopulatesState(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, pcssync.Result{}, result)
 	assert.Equal(t, pcssync.State{
+		ReplicasPlanned:        true,
 		ExpectedReplicaIndices: []int{0, 1},
 		ScaleOutReplicaIndices: []int{0, 1},
 	}, *state)
@@ -160,7 +162,7 @@ func TestSyncGathersEachReplicaResourceTypeOnceForCoherentUpdate(t *testing.T) {
 	pcs := coherentTestPCS([]string{"frontend"}, nil)
 	pcs.Spec.Replicas = 0
 	pcs.Spec.Template.TerminationDelay = &metav1.Duration{}
-	_, schedulingHash, generationHash := computePCSHashes(pcs)
+	_, schedulingHash, generationHash := componentutils.ComputePCSHashes(pcs)
 	pcs.Status.CurrentGenerationHash = new(generationHash)
 	pcs.Status.AppliedSchedulingConfigurationHash = new(schedulingHash)
 	pcs.Status.UpdateProgress.TargetSchedulingConfigurationHash = new(schedulingHash)
@@ -191,8 +193,6 @@ func TestSyncGathersEachReplicaResourceTypeOnceForCoherentUpdate(t *testing.T) {
 
 	assert.Equal(t, pcssync.Result{RequeueAfter: new(constants.InformerCacheSyncRetryInterval), StopAndRequeue: true}, result)
 	assert.Equal(t, map[string]int{
-		// Adopting the PodCliqueSet records its first ControllerRevision.
-		"ControllerRevisionList":    1,
 		"PodCliqueList":             1,
 		"PodCliqueScalingGroupList": 1,
 		"ServiceList":               1,
@@ -374,7 +374,7 @@ func TestSyncGenerationFailureIsolationAndRetry(t *testing.T) {
 			}
 			errorRecorder := ctrlcommon.NewReconcileErrorRecorder(fakeClient)
 			before := pcs.DeepCopy()
-			_, targetSchedulingHash, targetGenerationHash := computePCSHashes(pcs)
+			_, targetSchedulingHash, targetGenerationHash := componentutils.ComputePCSHashes(pcs)
 
 			_, failedErr := reconciler.Sync(t.Context(), logr.Discard(), pcs, &pcssync.State{})
 			require.Error(t, failedErr)
@@ -437,7 +437,7 @@ func TestSyncCombinesGenerationScalingAndUpdateSelection(t *testing.T) {
 					t.Parallel()
 					pcs := lifecycleTestPCS()
 					pcs.Spec.UpdateStrategy = &grovecorev1beta1.PodCliqueSetUpdateStrategy{Type: strategy}
-					_, oldScheduling, oldGeneration := computePCSHashes(pcs)
+					_, oldScheduling, oldGeneration := componentutils.ComputePCSHashes(pcs)
 					pcs.Status.CurrentGenerationHash = new(oldGeneration)
 					pcs.Status.AppliedSchedulingConfigurationHash = new(oldScheduling)
 					children := []client.Object{pcs}
@@ -447,7 +447,7 @@ func TestSyncCombinesGenerationScalingAndUpdateSelection(t *testing.T) {
 					}
 					pcs.Spec.Replicas = replicas
 					pcs.Spec.Template.Cliques[0].Spec.MinAvailable = new(int32(2))
-					_, schedulingHash, generationHash := computePCSHashes(pcs)
+					_, schedulingHash, generationHash := componentutils.ComputePCSHashes(pcs)
 					pcs.Status.UpdateProgress = &grovecorev1beta1.PodCliqueSetUpdateProgress{
 						UpdateStartedAt:                   metav1.NewTime(time.Unix(100, 0).UTC()),
 						TargetSchedulingConfigurationHash: new(oldScheduling),
@@ -853,8 +853,8 @@ func lifecycleTestPCS() *grovecorev1beta1.PodCliqueSet {
 	pcs := testutils.NewPodCliqueSetBuilder("test-pcs", "default", "uid").
 		WithReplicas(2).WithObservedGeneration(new(int64(1))).WithTerminationDelay(time.Minute).
 		WithPodCliqueTemplateSpec(testutils.NewPodCliqueTemplateSpecBuilder("worker").WithReplicas(3).WithMinAvailable(1).Build()).Build()
-	_, schedulingHash, generationHash := computePCSHashes(pcs)
-	initializePCSGenerationBaseline(pcs, schedulingHash, generationHash)
+	_, schedulingHash, generationHash := componentutils.ComputePCSHashes(pcs)
+	initializePCSGenerationBaseline(pcs, schedulingHash, generationHash, "")
 	return pcs
 }
 

@@ -32,25 +32,13 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-func newTestPCS() *grovecorev1beta1.PodCliqueSet {
-	return testutils.NewPodCliqueSetBuilder("test", "default", uuid.NewUUID()).
-		WithPodCliqueParameters("worker", 1, nil).
-		Build()
-}
-
-func listOwned(t *testing.T, cl client.Client, pcs *grovecorev1beta1.PodCliqueSet) []appsv1.ControllerRevision {
-	t.Helper()
-	revisions, err := ListOwned(t.Context(), cl, pcs)
-	require.NoError(t, err)
-	return revisions
-}
-
 func TestEnsureForTemplateCreatesMissingRevision(t *testing.T) {
 	pcs := newTestPCS()
 	cl := testutils.SetupFakeClient(pcs)
 
-	revision, err := EnsureForTemplate(t.Context(), cl, pcs, nil, "generation")
+	revision, changed, err := EnsureForTemplate(t.Context(), cl, pcs, nil, "generation")
 	require.NoError(t, err)
+	assert.True(t, changed)
 
 	owned := listOwned(t, cl, pcs)
 	require.Len(t, owned, 1)
@@ -70,10 +58,12 @@ func TestEnsureForTemplateIsIdempotent(t *testing.T) {
 	pcs := newTestPCS()
 	cl := testutils.SetupFakeClient(pcs)
 
-	first, err := EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), "generation")
+	first, changed, err := EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), "generation")
 	require.NoError(t, err)
-	second, err := EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), "generation")
+	assert.True(t, changed)
+	second, changed, err := EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), "generation")
 	require.NoError(t, err)
+	assert.False(t, changed)
 
 	assert.Equal(t, first.Name, second.Name)
 	assert.Len(t, listOwned(t, cl, pcs), 1)
@@ -82,12 +72,14 @@ func TestEnsureForTemplateIsIdempotent(t *testing.T) {
 func TestEnsureForTemplateCreatesRevisionPerTemplate(t *testing.T) {
 	pcs := newTestPCS()
 	cl := testutils.SetupFakeClient(pcs)
-	first, err := EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), "")
+	first, changed, err := EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), "")
 	require.NoError(t, err)
+	assert.True(t, changed)
 
 	pcs.Spec.Template.PriorityClassName = "high-priority"
-	second, err := EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), "")
+	second, changed, err := EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), "")
 	require.NoError(t, err)
+	assert.True(t, changed)
 
 	assert.NotEqual(t, first.Name, second.Name)
 	assert.Equal(t, int64(2), second.Revision)
@@ -99,12 +91,14 @@ func TestEnsureForTemplateReusesSemanticallyEqualRevision(t *testing.T) {
 	pcs := newTestPCS()
 	pcs.Spec.Template.Cliques[0].Spec.PodSpec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
 	cl := testutils.SetupFakeClient(pcs)
-	first, err := EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), "")
+	first, changed, err := EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), "")
 	require.NoError(t, err)
+	assert.True(t, changed)
 
 	pcs.Spec.Template.Cliques[0].Spec.PodSpec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1000m")}
-	second, err := EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), "")
+	second, changed, err := EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), "")
 	require.NoError(t, err)
+	assert.False(t, changed)
 
 	assert.Equal(t, first.Name, second.Name)
 	assert.Len(t, listOwned(t, cl, pcs), 1)
@@ -114,15 +108,18 @@ func TestEnsureForTemplateReusesSemanticallyEqualRevision(t *testing.T) {
 func TestEnsureForTemplateReusesOlderRevision(t *testing.T) {
 	pcs := newTestPCS()
 	cl := testutils.SetupFakeClient(pcs)
-	original, err := EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), "original-generation")
+	original, changed, err := EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), "original-generation")
 	require.NoError(t, err)
+	assert.True(t, changed)
 	pcs.Spec.Template.PriorityClassName = "high-priority"
-	_, err = EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), "new-generation")
+	_, changed, err = EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), "new-generation")
 	require.NoError(t, err)
+	assert.True(t, changed)
 
 	pcs.Spec.Template.PriorityClassName = ""
-	reused, err := EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), "other-generation")
+	reused, changed, err := EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), "other-generation")
 	require.NoError(t, err)
+	assert.True(t, changed)
 
 	assert.Equal(t, original.Name, reused.Name)
 	assert.Equal(t, int64(3), reused.Revision)
@@ -142,8 +139,9 @@ func TestEnsureForTemplateRecoversFromNameCollision(t *testing.T) {
 	colliding.OwnerReferences[0].UID = uuid.NewUUID()
 	cl := testutils.SetupFakeClient(pcs, colliding)
 
-	revision, err := EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), "")
+	revision, changed, err := EnsureForTemplate(t.Context(), cl, pcs, listOwned(t, cl, pcs), "")
 	require.NoError(t, err)
+	assert.True(t, changed)
 
 	assert.NotEqual(t, colliding.Name, revision.Name)
 	owned := listOwned(t, cl, pcs)
@@ -167,4 +165,17 @@ func TestNameIsLabelSafe(t *testing.T) {
 	name := Name(strings.Repeat("a", 63), strings.Repeat("b", 20))
 	assert.LessOrEqual(t, len(name), maxNameLength)
 	assert.True(t, strings.HasSuffix(name, "-"+strings.Repeat("b", 20)))
+}
+
+func newTestPCS() *grovecorev1beta1.PodCliqueSet {
+	return testutils.NewPodCliqueSetBuilder("test", "default", uuid.NewUUID()).
+		WithPodCliqueParameters("worker", 1, nil).
+		Build()
+}
+
+func listOwned(t *testing.T, cl client.Client, pcs *grovecorev1beta1.PodCliqueSet) []appsv1.ControllerRevision {
+	t.Helper()
+	revisions, err := ListOwned(t.Context(), cl, pcs)
+	require.NoError(t, err)
+	return revisions
 }

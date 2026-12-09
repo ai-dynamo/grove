@@ -23,6 +23,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/uuid"
@@ -392,4 +393,34 @@ func TestDeleteOnlyPredicate(t *testing.T) {
 	assert.False(t, pred.CreateFunc(event.CreateEvent{}), "create event must not enqueue")
 	assert.False(t, pred.UpdateFunc(event.UpdateEvent{}), "update event must not enqueue")
 	assert.False(t, pred.GenericFunc(event.GenericEvent{}), "generic event must not enqueue")
+}
+
+func TestControllerRevisionPredicate(t *testing.T) {
+	r := &Reconciler{}
+	pred, ok := r.controllerRevisionPredicate().(predicate.Funcs)
+	require.True(t, ok, "predicate must be predicate.Funcs")
+
+	pcsMeta := metav1.ObjectMeta{Namespace: "default", Name: "pcs", UID: types.UID("pcs-uid")}
+	rev := &appsv1.ControllerRevision{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default",
+			Name:      "pcs-abc",
+			UID:       types.UID("rev-uid"),
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: grovecorev1beta1.SchemeGroupVersion.String(),
+				Kind:       constants.KindPodCliqueSet,
+				Name:       pcsMeta.Name,
+				UID:        pcsMeta.UID,
+				Controller: ptr.To(true),
+			}},
+		},
+	}
+	r.controllerRevisionExpectations.Record(pcsMeta, rev.Name, rev.UID, 1)
+	assert.False(t, r.controllerRevisionExpectations.ClearIfSatisfied(pcsMeta, nil))
+
+	assert.False(t, pred.CreateFunc(event.CreateEvent{Object: rev}))
+	assert.False(t, pred.UpdateFunc(event.UpdateEvent{ObjectOld: rev, ObjectNew: rev}))
+	assert.False(t, pred.GenericFunc(event.GenericEvent{Object: rev}))
+	assert.True(t, pred.DeleteFunc(event.DeleteEvent{Object: rev}))
+	assert.True(t, r.controllerRevisionExpectations.ClearIfSatisfied(pcsMeta, nil), "delete event clears pending expectation for deleted revision")
 }

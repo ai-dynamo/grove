@@ -47,6 +47,7 @@ type Reconciler struct {
 	reconcileStatusRecorder         ctrlcommon.ReconcileErrorRecorder
 	operatorRegistry                component.OperatorRegistry[grovecorev1beta1.PodCliqueSet, pcssync.State, pcssync.Result]
 	pcsGenerationStatusExpectations pcsexpectations.GenerationHashes
+	controllerRevisionExpectations  pcsexpectations.ControllerRevisions
 	scalingProgressExpectations     *pcsexpectations.ScalingProgress
 	currentlyUpdatingExpectations   *pcsexpectations.CurrentlyUpdating
 	// pcsgResourceObserver observes resources managed by the PCSG component registry.
@@ -81,7 +82,7 @@ func NewReconciler(
 		pcsgResourceObserver:          pcsgResourceObserver,
 		pclqResourceObserver:          pclqResourceObserver,
 	}
-	reconciler.operatorRegistry = pcscomponent.CreateOperatorRegistry(mgr, eventRecorder, topologyAwareSchedulingConfig, networkConfig, schedRegistry, scalingProgressExpectations, currentlyUpdatingExpectations, &reconciler.pcsGenerationStatusExpectations)
+	reconciler.operatorRegistry = pcscomponent.CreateOperatorRegistry(mgr, eventRecorder, topologyAwareSchedulingConfig, networkConfig, schedRegistry, scalingProgressExpectations, currentlyUpdatingExpectations, &reconciler.pcsGenerationStatusExpectations, &reconciler.controllerRevisionExpectations)
 	return reconciler
 }
 
@@ -109,8 +110,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	state := &pcssync.State{}
 	reconcileSpecFlowResult := r.reconcileSpec(ctx, logger, pcs, state)
-	hasAllDesiredReplicaIndices := len(state.ExpectedReplicaIndices) == int(pcs.Spec.Replicas)
-	hasReplicaCleanupWork := len(state.ScaleInReplicaIndices) > 0
+	hasAllDesiredReplicaIndices := state.ReplicasPlanned && len(state.ExpectedReplicaIndices) == int(pcs.Spec.Replicas)
+	hasReplicaCleanupWork := state.ReplicasPlanned && len(state.ScaleInReplicaIndices) > 0
 
 	// Cleanup can temporarily exclude replacement targets from the expected set.
 	// Keep status current while those replicas are unavailable.

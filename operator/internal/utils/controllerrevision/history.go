@@ -42,9 +42,9 @@ const maxNameLength = 63
 
 // ListOwned returns the ControllerRevisions controlled by the PodCliqueSet.
 // A revision left behind by a deleted PodCliqueSet of the same name is skipped.
-func ListOwned(ctx context.Context, reader client.Reader, pcs *grovecorev1beta1.PodCliqueSet) ([]appsv1.ControllerRevision, error) {
+func ListOwned(ctx context.Context, reader client.Reader, pcs metav1.Object) ([]appsv1.ControllerRevision, error) {
 	list := &appsv1.ControllerRevisionList{}
-	if err := reader.List(ctx, list, client.InNamespace(pcs.Namespace), client.MatchingLabels(apicommon.GetDefaultLabelsForPodCliqueSetManagedResources(pcs.Name))); err != nil {
+	if err := reader.List(ctx, list, client.InNamespace(pcs.GetNamespace()), client.MatchingLabels(apicommon.GetDefaultLabelsForPodCliqueSetManagedResources(pcs.GetName()))); err != nil {
 		return nil, err
 	}
 	owned := make([]appsv1.ControllerRevision, 0, len(list.Items))
@@ -54,6 +54,16 @@ func ListOwned(ctx context.Context, reader client.Reader, pcs *grovecorev1beta1.
 		}
 	}
 	return owned, nil
+}
+
+// FindByName returns the revision with the given name, or nil.
+func FindByName(revisions []appsv1.ControllerRevision, name string) *appsv1.ControllerRevision {
+	for i := range revisions {
+		if revisions[i].Name == name {
+			return &revisions[i]
+		}
+	}
+	return nil
 }
 
 // FindForTemplate returns the revision whose stored template is semantically equal to template, or nil.
@@ -104,27 +114,35 @@ func GenerationHash(revision *appsv1.ControllerRevision) string {
 	return revision.Annotations[apicommon.LabelPodCliqueSetGenerationHash]
 }
 
-// EnsureForTemplate returns the revision that stores the PodCliqueSet template and is the newest in history.
+// EnsureForTemplate returns the revision that stores the PodCliqueSet template and is the newest in history,
+// along with whether a ControllerRevision was created or renumbered.
 //   - An equivalent revision is reused. It gets the next revision number if it is not the newest.
 //   - Otherwise a revision is created.
 //
 // generationHash is recorded on a created revision. It is the generation hash of the children built from the
 // template. A reused revision keeps the one recorded when it was created.
-func EnsureForTemplate(ctx context.Context, cl client.Client, pcs *grovecorev1beta1.PodCliqueSet, revisions []appsv1.ControllerRevision, generationHash string) (*appsv1.ControllerRevision, error) {
+func EnsureForTemplate(ctx context.Context, cl client.Client, pcs *grovecorev1beta1.PodCliqueSet, revisions []appsv1.ControllerRevision, generationHash string) (*appsv1.ControllerRevision, bool, error) {
 	nextRevision := NextRevisionNumber(revisions)
 	if existing := FindForTemplate(revisions, &pcs.Spec.Template); existing != nil {
 		revision := existing.DeepCopy()
 		if revision.Revision == nextRevision-1 {
-			return revision, nil
+			return revision, false, nil
 		}
 		revision.Revision = nextRevision
-		return revision, cl.Update(ctx, revision)
+		if err := cl.Update(ctx, revision); err != nil {
+			return nil, false, err
+		}
+		return revision, true, nil
 	}
 	data, err := EncodeTemplate(&pcs.Spec.Template)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return create(ctx, cl, pcs, data, nextRevision, generationHash)
+	created, err := create(ctx, cl, pcs, data, nextRevision, generationHash)
+	if err != nil {
+		return nil, false, err
+	}
+	return created, true, nil
 }
 
 // create creates the revision for data. The name is a content hash plus a collision count.

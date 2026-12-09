@@ -53,7 +53,6 @@ func (r *Reconciler) reconcileSpec(ctx context.Context, logger logr.Logger, pcs 
 	reconcileStepFns := []ctrlcommon.ReconcileStepFn[grovecorev1beta1.PodCliqueSet]{
 		r.ensureFinalizer,
 		syncResources,
-		r.cleanupControllerRevisions,
 		r.updateObservedGeneration,
 	}
 
@@ -446,8 +445,14 @@ func (r *Reconciler) recordIncompleteReconcile(ctx context.Context, logger logr.
 // are processed in order to respect cross-group dependencies.
 func getKindSyncGroups() [][]component.Kind {
 	return [][]component.Kind{
-		// G1: PodCliqueSetReplica runs alone and first. It is the only component that writes the
-		// PodCliqueSet status back into the shared object mid-reconcile. Status().Patch decodes the
+		// G0: ControllerRevision runs first so the revision storing spec.template exists in the informer cache
+		// and its history is populated in sync.State before PodCliqueSetReplica plans updates or downstream
+		// components resolve pod template hashes.
+		{
+			component.KindControllerRevision,
+		},
+		// G1: PodCliqueSetReplica runs alone and before replica-scoped resources. It is the only component that
+		// writes the PodCliqueSet status back into the shared object mid-reconcile. Status().Patch decodes the
 		// server response into the same PodCliqueSet the other components read, so running it alongside
 		// any component that reads the PodCliqueSet races that decode. It also produces the update
 		// progress that PodGangMap reads, so it must complete before PodGangMap.

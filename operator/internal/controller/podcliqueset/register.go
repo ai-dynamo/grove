@@ -59,7 +59,7 @@ func (r *Reconciler) RegisterWithManager(mgr manager.Manager) error {
 		// template that spec.template no longer holds, so a deleted one is lost. The children of a preserved replica
 		// that were built from a lost revision are then left unchanged until an update moves the replica to
 		// UpdateRevision.
-		Owns(&appsv1.ControllerRevision{}, builder.WithPredicates(deleteOnlyPredicate())).
+		Owns(&appsv1.ControllerRevision{}, builder.WithPredicates(r.controllerRevisionPredicate())).
 		Watches(
 			&grovecorev1beta1.ClusterTopologyBinding{},
 			handler.EnqueueRequestsFromMapFunc(mapClusterTopologyToPodCliqueSets(r.client)),
@@ -97,10 +97,27 @@ func podCliqueSetPredicate() predicate.Predicate {
 	}
 }
 
+// controllerRevisionPredicate triggers a reconcile only on delete events and clears any pending expectation
+// for the deleted ControllerRevision so an external deletion cannot block recreation.
+func (r *Reconciler) controllerRevisionPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(_ event.CreateEvent) bool { return false },
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			if e.Object != nil {
+				if ownerRef := metav1.GetControllerOf(e.Object); ownerRef != nil && ownerRef.Kind == constants.KindPodCliqueSet {
+					r.controllerRevisionExpectations.ObserveDeletion(e.Object.GetNamespace(), ownerRef.Name, ownerRef.UID, e.Object.GetName(), e.Object.GetUID())
+				}
+			}
+			return true
+		},
+		UpdateFunc:  func(_ event.UpdateEvent) bool { return false },
+		GenericFunc: func(_ event.GenericEvent) bool { return false },
+	}
+}
+
 // deleteOnlyPredicate returns a predicate that triggers a reconcile only on a delete event, so an
-// externally deleted owned resource is reconstructed when it can be. A ControllerRevision other than
-// UpdateRevision cannot be, see RegisterWithManager. Create and update events are the reconciler's own
-// writes and are ignored.
+// externally deleted owned resource is reconstructed when it can be. Create and update events are the
+// reconciler's own writes and are ignored.
 func deleteOnlyPredicate() predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc:  func(_ event.CreateEvent) bool { return false },
@@ -233,7 +250,9 @@ func hasAnyStatusReplicasChanged(oldPCLQStatus, newPCLQStatus grovecorev1beta1.P
 
 func hasPodCliqueHashStatusChanged(oldPCLQStatus, newPCLQStatus grovecorev1beta1.PodCliqueStatus) bool {
 	return !stringPointersEqual(oldPCLQStatus.CurrentPodTemplateHash, newPCLQStatus.CurrentPodTemplateHash) ||
-		!stringPointersEqual(oldPCLQStatus.CurrentPodCliqueSetGenerationHash, newPCLQStatus.CurrentPodCliqueSetGenerationHash)
+		!stringPointersEqual(oldPCLQStatus.CurrentPodCliqueSetGenerationHash, newPCLQStatus.CurrentPodCliqueSetGenerationHash) ||
+		oldPCLQStatus.CurrentRevision != newPCLQStatus.CurrentRevision ||
+		oldPCLQStatus.UpdateRevision != newPCLQStatus.UpdateRevision
 }
 
 // hasMinAvailableBreachedConditionChanged checks if the MinAvailableBreached condition has changed.
@@ -254,6 +273,8 @@ func hasPodCliqueScalingGroupStatusChanged(oldPCSGStatus, newPCSGStatus *groveco
 	return oldPCSGStatus.AvailableReplicas != newPCSGStatus.AvailableReplicas ||
 		oldPCSGStatus.UpdatedReplicas != newPCSGStatus.UpdatedReplicas ||
 		!stringPointersEqual(oldPCSGStatus.CurrentPodCliqueSetGenerationHash, newPCSGStatus.CurrentPodCliqueSetGenerationHash) ||
+		oldPCSGStatus.CurrentRevision != newPCSGStatus.CurrentRevision ||
+		oldPCSGStatus.UpdateRevision != newPCSGStatus.UpdateRevision ||
 		hasUpdateStatusChanged(oldPCSGStatus.UpdateProgress, newPCSGStatus.UpdateProgress) ||
 		hasMinAvailableBreachedConditionChanged(oldPCSGStatus.Conditions, newPCSGStatus.Conditions)
 }

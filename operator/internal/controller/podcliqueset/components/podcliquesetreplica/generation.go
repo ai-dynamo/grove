@@ -20,13 +20,13 @@ import (
 
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/internal/controller/common/component"
+	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/sync"
 	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
 	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
 	"github.com/ai-dynamo/grove/operator/internal/utils/controllerrevision"
 
 	appsv1 "k8s.io/api/apps/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -34,86 +34,81 @@ import (
 
 const errCodeSyncControllerRevision grovecorev1beta1.ErrorCode = "ERR_SYNC_CONTROLLER_REVISION"
 
-// generationChange describes how spec.template relates to the current update target.
-type generationChange struct {
-	// revisionChanged reports that UpdateRevision must be recorded again.
-	revisionChanged bool
-	// startUpdate reports that the change replaces Pods or replicas. It implies revisionChanged.
-	startUpdate bool
-	// previousTemplate is the template of the previous UpdateRevision. It is nil when that revision is unknown.
-	previousTemplate *grovecorev1beta1.PodCliqueSetTemplateSpec
-}
-
 // preparePCSGenerationChange prepares generation metadata, the update revision and update progress on the owned
-// working copy. A true result means baseline metadata was initialized and must be persisted before further planning.
-// A false result can still include a newly prepared update. Only the ControllerRevision is written here. The status
-// is not persisted.
-func (r *_resource) preparePCSGenerationChange(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, reconcileTime metav1.Time) (bool, error) {
-	legacyGenerationHash, schedulingConfigurationHash, combinedGenerationHash := computePCSHashes(pcs)
-	isNewPCS := pcs.Status.CurrentGenerationHash == nil
-	if initializePCSGenerationBaseline(pcs, schedulingConfigurationHash, combinedGenerationHash) {
-		// A new PodCliqueSet has no replicas yet, so each one is built from its first revision. An existing one is
-		// compared with its hashes first.
-		if isNewPCS {
-			if err := r.recordUpdateRevision(ctx, pcs, nil); err != nil {
-				return false, err
-			}
-			pcs.Status.CurrentRevision = pcs.Status.UpdateRevision
-		}
+// working copy using the target revision and history populated in state by the ControllerRevision component.
+// A true result means baseline metadata was initialized and must be persisted before further planning.
+// A false result can still include a newly prepared update. The status is not persisted here.
+func (r *_resource) preparePCSGenerationChange(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, state *pcssync.State, reconcileTime metav1.Time) (bool, error) {
+	legacyGenerationHash, schedulingConfigurationHash, combinedGenerationHash := componentutils.ComputePCSHashes(pcs)
+	var targetRevision *appsv1.ControllerRevision
+	var controllerRevisions []appsv1.ControllerRevision
+	var targetRevisionName string
+	if state != nil && state.TargetRevision != nil {
+		targetRevision = state.TargetRevision
+		controllerRevisions = state.ControllerRevisions
+		targetRevisionName = targetRevision.Name
+	}
+
+	if initializePCSGenerationBaseline(pcs, schedulingConfigurationHash, combinedGenerationHash, targetRevisionName) {
 		return true, nil
 	}
 
-	change, err := r.detectGenerationChange(ctx, pcs, legacyGenerationHash, schedulingConfigurationHash, combinedGenerationHash)
-	if err != nil {
-		return false, groveerr.WrapError(err, errCodeSyncControllerRevision, component.OperationSync,
-			fmt.Sprintf("could not compare spec.template with the update revision of PodCliqueSet: %v", client.ObjectKeyFromObject(pcs)))
-	}
-	if !change.startUpdate {
-		if !change.revisionChanged {
-			return false, nil
-		}
-		return false, r.recordUpdateRevision(ctx, pcs, nil)
+	// Steady state: spec.template already matches the recorded UpdateRevision.
+	if targetRevision != nil && pcs.Status.UpdateRevision == targetRevision.Name {
+		return false, nil
 	}
 
-	revisions, err := controllerrevision.ListOwned(ctx, r.client, pcs)
-	if err != nil {
-		return false, groveerr.WrapError(err, errCodeSyncControllerRevision, component.OperationSync,
-			fmt.Sprintf("could not list ControllerRevisions of PodCliqueSet: %v", client.ObjectKeyFromObject(pcs)))
+	// Determine whether spec.template starts an update, and decode the previous template for Coherent scope.
+	startUpdate := false
+	var previousTemplate *grovecorev1beta1.PodCliqueSetTemplateSpec
+	if pcs.Status.UpdateRevision != "" {
+		previousRevision := controllerrevision.FindByName(controllerRevisions, pcs.Status.UpdateRevision)
+		if previousRevision != nil {
+			var err error
+			previousTemplate, err = controllerrevision.Template(previousRevision)
+			if err != nil {
+				return false, groveerr.WrapError(err, errCodeSyncControllerRevision, component.OperationSync,
+					fmt.Sprintf("could not decode ControllerRevision %s of PodCliqueSet: %v", pcs.Status.UpdateRevision, client.ObjectKeyFromObject(pcs)))
+			}
+			if !apiequality.Semantic.DeepEqual(previousTemplate, controllerrevision.NormalizeTemplate(&pcs.Spec.Template)) {
+				startUpdate = true
+			}
+		} else {
+			// Previous UpdateRevision no longer exists; fall back to generation hashes.
+			startUpdate = generationHashesDiffer(pcs, legacyGenerationHash, schedulingConfigurationHash, combinedGenerationHash)
+		}
+	} else {
+		// Legacy PodCliqueSet adopted from an operator without revisions; compare generation hashes.
+		startUpdate = generationHashesDiffer(pcs, legacyGenerationHash, schedulingConfigurationHash, combinedGenerationHash)
 	}
+
+	if !startUpdate {
+		if targetRevisionName != "" {
+			pcs.Status.UpdateRevision = targetRevisionName
+		}
+		return false, nil
+	}
+
 	var scope updateScope
 	if !requiresPCSReplicaRecreation(pcs, schedulingConfigurationHash) && componentutils.IsCoherentStrategy(pcs) {
-		scope, err = r.computeCoherentUpdateScope(ctx, pcs, change.previousTemplate)
+		var err error
+		scope, err = r.computeCoherentUpdateScope(ctx, pcs, previousTemplate)
 		if err != nil {
 			return false, groveerr.WrapError(err, errCodeComputeCoherentUpdateScope, component.OperationSync,
 				fmt.Sprintf("could not compute coherent update scope for PodCliqueSet: %v", client.ObjectKeyFromObject(pcs)))
 		}
 	}
 	pcs.Status.UpdateProgress = preparePCSUpdateProgress(pcs, schedulingConfigurationHash, scope, reconcileTime)
-	pcs.Status.CurrentGenerationHash = new(targetGenerationHash(revisions, &pcs.Spec.Template, combinedGenerationHash))
+	pcs.Status.CurrentGenerationHash = new(targetGenerationHash(targetRevision, combinedGenerationHash))
 	pcs.Status.UpdatedReplicas = 0
-	return false, r.recordUpdateRevision(ctx, pcs, revisions)
+	if targetRevisionName != "" {
+		pcs.Status.UpdateRevision = targetRevisionName
+	}
+	return false, nil
 }
 
-// detectGenerationChange decides whether spec.template starts an update.
-//   - With a known UpdateRevision, the normalized spec.template is compared semantically with it. A revision keeps
-//     only pod templates and the scheduling configuration, so a difference starts an update. Other edits, such as
-//     replicas, change nothing.
-//   - Without one, the PodCliqueSet was last reconciled by an operator without revisions, or the revision is gone.
-//     The generation hashes decide. Without an update, only UpdateRevision is recorded.
-func (r *_resource) detectGenerationChange(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, legacyGenerationHash, schedulingConfigurationHash, combinedGenerationHash string) (generationChange, error) {
-	if pcs.Status.UpdateRevision != "" {
-		previous, err := controllerrevision.GetTemplate(ctx, r.client, pcs, pcs.Status.UpdateRevision)
-		switch {
-		case err == nil:
-			if apiequality.Semantic.DeepEqual(previous, controllerrevision.NormalizeTemplate(&pcs.Spec.Template)) {
-				return generationChange{}, nil
-			}
-			return generationChange{revisionChanged: true, startUpdate: true, previousTemplate: previous}, nil
-		case !apierrors.IsNotFound(err):
-			return generationChange{}, err
-		}
-	}
-
+// generationHashesDiffer reports whether the desired specification differs from the recorded generation hashes.
+func generationHashesDiffer(pcs *grovecorev1beta1.PodCliqueSet, legacyGenerationHash, schedulingConfigurationHash, combinedGenerationHash string) bool {
 	recordedSchedulingConfigurationHash := *pcs.Status.AppliedSchedulingConfigurationHash
 	if componentutils.IsRollingUpdateInProgress(pcs) || componentutils.IsPCSReplicaRecreationInProgress(pcs) {
 		recordedSchedulingConfigurationHash = ptr.Deref(pcs.Status.UpdateProgress.TargetSchedulingConfigurationHash, "")
@@ -121,55 +116,34 @@ func (r *_resource) detectGenerationChange(ctx context.Context, pcs *grovecorev1
 	matchesCombinedGeneration := *pcs.Status.CurrentGenerationHash == combinedGenerationHash
 	isUnchangedLegacyGeneration := *pcs.Status.CurrentGenerationHash == legacyGenerationHash &&
 		schedulingConfigurationHash == recordedSchedulingConfigurationHash
-	return generationChange{
-		revisionChanged: true,
-		startUpdate:     !matchesCombinedGeneration && !isUnchangedLegacyGeneration,
-	}, nil
+	return !matchesCombinedGeneration && !isUnchangedLegacyGeneration
 }
 
-// targetGenerationHash returns the generation hash of an update to template. A revision that already stores the
-// template keeps the generation hash recorded on it, so a rollback matches the replicas still running it even when
-// hashing changed since. Otherwise it is the freshly computed hash.
-func targetGenerationHash(revisions []appsv1.ControllerRevision, template *grovecorev1beta1.PodCliqueSetTemplateSpec, combinedGenerationHash string) string {
-	if existing := controllerrevision.FindForTemplate(revisions, template); existing != nil {
-		if generationHash := controllerrevision.GenerationHash(existing); generationHash != "" {
+// targetGenerationHash returns the generation hash of an update to targetRevision. A reused revision keeps the
+// generation hash recorded on it, so a rollback matches replicas still running it even when hashing changed since.
+// Otherwise it is the freshly computed hash.
+func targetGenerationHash(targetRevision *appsv1.ControllerRevision, combinedGenerationHash string) string {
+	if targetRevision != nil {
+		if generationHash := controllerrevision.GenerationHash(targetRevision); generationHash != "" {
 			return generationHash
 		}
 	}
 	return combinedGenerationHash
 }
 
-// recordUpdateRevision ensures the ControllerRevision of spec.template and records it as UpdateRevision. The
-// revision records CurrentGenerationHash, the generation of the children built from it. revisions is listed when
-// nil.
-//
-// CurrentRevision is left as is. A PodCliqueSet adopted from an operator without revisions can have replicas that do
-// not run spec.template, for example under OnDelete before Pods are deleted, so its CurrentRevision is set only once
-// the status confirms that every replica is updated.
-func (r *_resource) recordUpdateRevision(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, revisions []appsv1.ControllerRevision) error {
-	if revisions == nil {
-		var err error
-		if revisions, err = controllerrevision.ListOwned(ctx, r.client, pcs); err != nil {
-			return groveerr.WrapError(err, errCodeSyncControllerRevision, component.OperationSync,
-				fmt.Sprintf("could not list ControllerRevisions of PodCliqueSet: %v", client.ObjectKeyFromObject(pcs)))
-		}
-	}
-	revision, err := controllerrevision.EnsureForTemplate(ctx, r.client, pcs, revisions, ptr.Deref(pcs.Status.CurrentGenerationHash, ""))
-	if err != nil {
-		return groveerr.WrapError(err, errCodeSyncControllerRevision, component.OperationSync,
-			fmt.Sprintf("could not ensure the ControllerRevision of PodCliqueSet: %v", client.ObjectKeyFromObject(pcs)))
-	}
-	pcs.Status.UpdateRevision = revision.Name
-	return nil
-}
-
 // initializePCSGenerationBaseline fills missing metadata without rewriting an existing identity or target.
-// Admission rejects scheduling changes until the applied baseline exists, so desired scheduling is a valid
-// fallback for legacy objects without any recorded scheduling metadata.
-func initializePCSGenerationBaseline(pcs *grovecorev1beta1.PodCliqueSet, schedulingConfigurationHash, combinedGenerationHash string) bool {
+// A new PodCliqueSet has no replicas yet, so UpdateRevision and CurrentRevision are initialized together from
+// targetRevisionName. An existing legacy PodCliqueSet leaves CurrentRevision empty until replica convergence is
+// confirmed. Admission rejects scheduling changes until the applied baseline exists, so desired scheduling is a
+// valid fallback for legacy objects without any recorded scheduling metadata.
+func initializePCSGenerationBaseline(pcs *grovecorev1beta1.PodCliqueSet, schedulingConfigurationHash, combinedGenerationHash, targetRevisionName string) bool {
 	initialized := false
 	if pcs.Status.CurrentGenerationHash == nil {
 		pcs.Status.CurrentGenerationHash = new(combinedGenerationHash)
+		if targetRevisionName != "" {
+			pcs.Status.UpdateRevision = targetRevisionName
+			pcs.Status.CurrentRevision = targetRevisionName
+		}
 		initialized = true
 	}
 	if pcs.Status.AppliedSchedulingConfigurationHash == nil {

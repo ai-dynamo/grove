@@ -84,7 +84,7 @@ func (r *_resource) GetExistingResourceNames(_ context.Context, _ logr.Logger, _
 func (r *_resource) Sync(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, state *pcssync.State) (pcssync.Result, error) {
 	workingPCS := pcs.DeepCopy()
 	reconcileTime := metav1.NewTime(r.clk.Now())
-	baselineInitialized, err := r.preparePCSGenerationChange(ctx, workingPCS, reconcileTime)
+	baselineInitialized, err := r.preparePCSGenerationChange(ctx, workingPCS, state, reconcileTime)
 	if err != nil {
 		return pcssync.Result{}, err
 	}
@@ -131,12 +131,11 @@ func (r *_resource) Sync(ctx context.Context, logger logr.Logger, pcs *grovecore
 	}
 
 	previousScalingIndices := replicaScalingIndicesFromProgress(pcs.Status.ScalingProgress)
-	statusBeforePatch := pcs.Status.DeepCopy()
 	changed, err := r.patchPCSScalingAndUpdateProgress(ctx, pcs, workingPCS)
 	if err != nil {
 		return pcssync.Result{}, err
 	}
-	if changed && !isRevisionOnlyStatusChange(statusBeforePatch, &pcs.Status) {
+	if changed {
 		r.recordNewScalingSelectionEvents(logger, pcs, previousScalingIndices, replicaScalingIndicesFromProgress(pcs.Status.ScalingProgress))
 		if pcsUpdateCompleted {
 			logger.Info("Rolling update has completed")
@@ -152,7 +151,11 @@ func (r *_resource) Sync(ctx context.Context, logger logr.Logger, pcs *grovecore
 	if err := r.executePCSReplicaGangTermination(ctx, logger, pcs, delWork.pcsIndicesToTerminate); err != nil {
 		return pcssync.Result{}, err
 	}
-	*state = computePCSReplicaState(pcs, scalingIndices, pcsReplicaIndicesAfterScaling, replacementGroups)
+	replicaState := computePCSReplicaState(pcs, scalingIndices, pcsReplicaIndicesAfterScaling, replacementGroups)
+	state.ReplicasPlanned = true
+	state.ExpectedReplicaIndices = replicaState.ExpectedReplicaIndices
+	state.ScaleOutReplicaIndices = replicaState.ScaleOutReplicaIndices
+	state.ScaleInReplicaIndices = replicaState.ScaleInReplicaIndices
 
 	if delWork.shouldRequeue() {
 		logger.V(1).Info("Waiting for breached PCS replicas to cross TerminationDelay")

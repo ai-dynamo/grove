@@ -43,14 +43,6 @@ func (r *_resource) patchPCSScalingAndUpdateProgress(ctx context.Context, pcs, w
 	return true, nil
 }
 
-// isRevisionOnlyStatusChange reports whether the statuses differ only in the revision names. Recording a revision
-// changes no plan, so the sync can continue with the persisted status.
-func isRevisionOnlyStatusChange(before, after *grovecorev1beta1.PodCliqueSetStatus) bool {
-	normalized := after.DeepCopy()
-	normalized.UpdateRevision, normalized.CurrentRevision = before.UpdateRevision, before.CurrentRevision
-	return apiequality.Semantic.DeepEqual(before, normalized)
-}
-
 // recordPCSProgressExpectations records only changed expectation purposes from a successful API response.
 // Comparing UpdateProgress decides whether to record the existing selection digest, not to broaden it.
 func (r *_resource) recordPCSProgressExpectations(pcs, updatedPCS *grovecorev1beta1.PodCliqueSet) {
