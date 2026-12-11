@@ -36,12 +36,12 @@ const (
 )
 
 // GroveError is a custom error type that should be used throughout grove which encapsulates
-// the underline error (cause), uniquely identifiable error code, contextual information captured
+// the underlying error (cause), uniquely identifiable error code, contextual information captured
 // as operation during which an error occurred and any custom message.
 type GroveError struct {
 	// Code indicates the category of error.
 	Code grovecorev1beta1.ErrorCode
-	// Cause is the underline error.
+	// Cause is the underlying error.
 	Cause error
 	// Operation is the semantic operation during which this error is created/wrapped.
 	Operation string
