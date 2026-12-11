@@ -44,9 +44,9 @@ func TestTriggerDeletionFlowClearsGenerationStatusExpectation(t *testing.T) {
 		scalingProgressExpectations:   &pcsexpectations.ScalingProgress{},
 		currentlyUpdatingExpectations: &pcsexpectations.CurrentlyUpdating{},
 	}
-	r.pcsGenerationStatusExpectations.Record(pcs.ObjectMeta, "some-hash", nil)
+	r.pcsGenerationStatusExpectations.Record(pcs.ObjectMeta, "some-hash", nil, "")
 
 	r.triggerDeletionFlow(context.Background(), logr.Discard(), pcs)
 
-	assert.True(t, r.pcsGenerationStatusExpectations.ClearIfSatisfied(pcs.ObjectMeta, nil, nil), "generation-hash expectation should be cleared when the PCS is deleted")
+	assert.True(t, r.pcsGenerationStatusExpectations.ClearIfSatisfied(pcs.ObjectMeta, nil, nil, ""), "generation-hash expectation should be cleared when the PCS is deleted")
 }

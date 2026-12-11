@@ -37,7 +37,7 @@ func TestPatchPCSScalingAndUpdateProgressNoOp(t *testing.T) {
 	pcs.Status.CurrentGenerationHash = new("current")
 	pcs.Status.AppliedSchedulingConfigurationHash = new("scheduling")
 	generationExpectations := &pcsexpectations.GenerationHashes{}
-	generationExpectations.Record(pcs.ObjectMeta, "pending", new("pending-scheduling"))
+	generationExpectations.Record(pcs.ObjectMeta, "pending", new("pending-scheduling"), "")
 	r := &_resource{generationHashExpectations: generationExpectations}
 	before := pcs.DeepCopy()
 
@@ -46,8 +46,8 @@ func TestPatchPCSScalingAndUpdateProgressNoOp(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, changed, "equal status must not need a client or record expectations")
 	assert.Equal(t, before, pcs)
-	assert.False(t, generationExpectations.ClearIfSatisfied(pcs.ObjectMeta, pcs.Status.CurrentGenerationHash, pcs.Status.AppliedSchedulingConfigurationHash))
-	assert.True(t, generationExpectations.ClearIfSatisfied(pcs.ObjectMeta, new("pending"), new("pending-scheduling")))
+	assert.False(t, generationExpectations.ClearIfSatisfied(pcs.ObjectMeta, pcs.Status.CurrentGenerationHash, pcs.Status.AppliedSchedulingConfigurationHash, pcs.Status.UpdateRevision))
+	assert.True(t, generationExpectations.ClearIfSatisfied(pcs.ObjectMeta, new("pending"), new("pending-scheduling"), ""))
 }
 
 func TestPatchPCSScalingAndUpdateProgressConflictPreservesExpectations(t *testing.T) {
@@ -68,7 +68,7 @@ func TestPatchPCSScalingAndUpdateProgressConflictPreservesExpectations(t *testin
 		scalingProgressExpectations: &pcsexpectations.ScalingProgress{}, currentlyUpdatingExpectations: &pcsexpectations.CurrentlyUpdating{}}
 	previousScaling := &grovecorev1beta1.PodCliqueSetScalingProgress{ScaleOutReplicaIndices: []int32{9}}
 	previousSelections := []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{ReplicaIndex: 9}}
-	r.generationHashExpectations.Record(pcs.ObjectMeta, "pending", new("pending-scheduling"))
+	r.generationHashExpectations.Record(pcs.ObjectMeta, "pending", new("pending-scheduling"), "")
 	r.scalingProgressExpectations.Record(pcs.ObjectMeta, previousScaling)
 	r.currentlyUpdatingExpectations.Record(pcs.ObjectMeta, previousSelections)
 
@@ -79,8 +79,8 @@ func TestPatchPCSScalingAndUpdateProgressConflictPreservesExpectations(t *testin
 	assert.True(t, apierrors.IsConflict(groveError.Cause))
 	assert.False(t, changed)
 	assert.Equal(t, before, pcs, "a conflict must not publish the rejected working copy")
-	assert.False(t, r.generationHashExpectations.ClearIfSatisfied(pcs.ObjectMeta, nil, nil))
-	assert.True(t, r.generationHashExpectations.ClearIfSatisfied(pcs.ObjectMeta, new("pending"), new("pending-scheduling")))
+	assert.False(t, r.generationHashExpectations.ClearIfSatisfied(pcs.ObjectMeta, nil, nil, ""))
+	assert.True(t, r.generationHashExpectations.ClearIfSatisfied(pcs.ObjectMeta, new("pending"), new("pending-scheduling"), ""))
 	assert.False(t, r.scalingProgressExpectations.ClearIfSatisfied(pcs.ObjectMeta, nil))
 	assert.True(t, r.scalingProgressExpectations.ClearIfSatisfied(pcs.ObjectMeta, previousScaling))
 	assert.False(t, r.currentlyUpdatingExpectations.ClearIfSatisfied(pcs.ObjectMeta, nil))
@@ -117,8 +117,8 @@ func TestPatchPCSScalingAndUpdateProgressPublishesPersistedStatus(t *testing.T) 
 	working.Status.ScalingProgress.ScaleOutReplicaIndices[0] = 7
 	working.Status.UpdateProgress.CurrentlyUpdating[0].ReplicaIndex = 7
 	assert.Equal(t, stored.Status, pcs.Status, "published status must not alias the working copy")
-	assert.False(t, r.generationHashExpectations.ClearIfSatisfied(pcs.ObjectMeta, new("current"), new("scheduling")))
-	assert.True(t, r.generationHashExpectations.ClearIfSatisfied(pcs.ObjectMeta, stored.Status.CurrentGenerationHash, stored.Status.AppliedSchedulingConfigurationHash))
+	assert.False(t, r.generationHashExpectations.ClearIfSatisfied(pcs.ObjectMeta, new("current"), new("scheduling"), ""))
+	assert.True(t, r.generationHashExpectations.ClearIfSatisfied(pcs.ObjectMeta, stored.Status.CurrentGenerationHash, stored.Status.AppliedSchedulingConfigurationHash, stored.Status.UpdateRevision))
 	assert.False(t, r.scalingProgressExpectations.ClearIfSatisfied(pcs.ObjectMeta, nil))
 	assert.True(t, r.scalingProgressExpectations.ClearIfSatisfied(pcs.ObjectMeta, stored.Status.ScalingProgress))
 	assert.False(t, r.currentlyUpdatingExpectations.ClearIfSatisfied(pcs.ObjectMeta, nil))

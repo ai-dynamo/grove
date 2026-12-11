@@ -26,11 +26,13 @@ import (
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	internalconstants "github.com/ai-dynamo/grove/operator/internal/constants"
 	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
+	"github.com/ai-dynamo/grove/operator/internal/utils/controllerrevision"
 	testutils "github.com/ai-dynamo/grove/operator/test/utils"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -83,7 +85,7 @@ func TestMutateCurrentGenerationRequiresGroupMaterialization(t *testing.T) {
 				pcs.Status.CurrentGenerationHash = nil
 			}
 			before := pcsg.DeepCopy()
-			mutateCurrentPodCliqueSetGenerationHash(logr.Discard(), pcs, pcsg, members)
+			mutateCurrentPodCliqueSetGenerationHash(logr.Discard(), pcs, pcsg, specHashByClique(pcs, pcsg), members)
 			if tc.wantAdvance {
 				assert.Equal(t, new("S1"), pcsg.Status.CurrentPodCliqueSetGenerationHash)
 			} else {
@@ -674,10 +676,10 @@ func TestReconcileStatus_EdgeCases(t *testing.T) {
 	}
 }
 
-// TestPCSGMutateReplicasWritesUpdateProgressCounts asserts that mutateReplicas only writes the
+// TestPCSGMutateUpdatedReplicasWritesUpdateProgressCounts asserts that mutateUpdatedReplicas only writes the
 // new bounded count fields when UpdateProgress is non-nil. The counts are derived from the
 // child PCLQs already loaded into pclqsPerPCSGReplica (no extra API calls).
-func TestPCSGMutateReplicasWritesUpdateProgressCounts(t *testing.T) {
+func TestPCSGMutateUpdatedReplicasWritesUpdateProgressCounts(t *testing.T) {
 	pcsHash := "gen-hash-current"
 	otherHash := "gen-hash-old"
 	pcs := testutils.NewPodCliqueSetBuilder("test-pcs", "test-ns", uuid.NewUUID()).
@@ -784,7 +786,7 @@ func TestPCSGMutateReplicasWritesUpdateProgressCounts(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			mutateReplicas(logr.Discard(), pcs, tt.pcsg, tt.pclqsPerReplica(t, tt.pcsg))
+			mutateUpdatedReplicas(logr.Discard(), pcs, tt.pcsg, specHashByClique(pcs, tt.pcsg), tt.pclqsPerReplica(t, tt.pcsg))
 
 			if !tt.wantWritten {
 				require.Nil(t, tt.pcsg.Status.UpdateProgress, "UpdateProgress must remain nil")
@@ -807,7 +809,7 @@ func TestCountPCSGReplicaUpdatedPCLQs(t *testing.T) {
 	pcsg := testutils.NewPodCliqueScalingGroupBuilder("test-pcsg", "test-ns", "test-pcs", 0).
 		WithReplicas(1).
 		WithCliqueNames([]string{"frontend"}).Build()
-	expectedHashes := componentutils.GetPCLQTemplateHashes(pcs, pcsg)
+	expectedHashes := componentutils.GetPCLQTemplateHashes(pcsg, specHashByClique(pcs, pcsg))
 	mk := func(currHash *string, terminating bool) grovecorev1beta1.PodClique {
 		p := testutils.NewPCSGPodCliqueBuilder("test-pcsg-0-frontend", "test-ns", "test-pcs", "test-pcsg", 0, 0).Build()
 		if currHash != nil {
@@ -911,7 +913,7 @@ func TestHavePCSGPodCliquesConverged(t *testing.T) {
 			if tt.mutate != nil && len(pclqs) > 0 {
 				tt.mutate(&pclqs[0])
 			}
-			assert.Equal(t, tt.want, havePCSGPodCliquesConverged(pcs, pcsg, pclqs))
+			assert.Equal(t, tt.want, havePCSGPodCliquesConverged(pcs, pcsg, specHashByClique(pcs, pcsg), pclqs))
 		})
 	}
 }
@@ -1262,6 +1264,172 @@ func TestMutateUpdateInProgressCondition(t *testing.T) {
 	}
 }
 
+// TestMutateCurrentPodCliqueSetGenerationHashRevisions verifies UpdateRevision and CurrentRevision transitions on PCSG.
+func TestMutateCurrentPodCliqueSetGenerationHashRevisions(t *testing.T) {
+	pcsUID := uuid.NewUUID()
+	pcs := testutils.NewPodCliqueSetBuilder("test-pcs", "test-ns", pcsUID).
+		WithReplicas(1).
+		WithScalingGroup("sg", []string{"worker"}).
+		WithPodCliqueParameters("worker", 1, nil).
+		WithPodCliqueSetGenerationHash(ptr.To("gen-b")).
+		Build()
+	pcs.Status.UpdateRevision = "pcs-rev-b"
+
+	pcsg := testutils.NewPodCliqueScalingGroupBuilder("test-pcs-0-sg", "test-ns", "test-pcs", 0).
+		WithReplicas(1).
+		WithCliqueNames([]string{"worker"}).
+		WithLabels(map[string]string{
+			apicommon.LabelPodCliqueSetGenerationHash: "gen-b",
+			apicommon.LabelPodCliqueSetRevision:       "pcs-rev-b",
+		}).
+		Build()
+	member := testutils.NewPCSGPodCliqueBuilder(pcsgChildName(pcsg.Name, 0, "worker"), "test-ns", "test-pcs", pcsg.Name, 0, 0).Build()
+	markPCSGPCLQConverged(t, pcs, pcsg, member, "gen-b")
+	hashByClique := specHashByClique(pcs, pcsg)
+
+	// Member PCLQ has not reached CurrentRevision yet: PCSG records UpdateRevision but waits for CurrentRevision.
+	member.Status.CurrentRevision = "pcs-rev-a"
+	mutateCurrentPodCliqueSetGenerationHash(logr.Discard(), pcs, pcsg, hashByClique, []grovecorev1beta1.PodClique{*member})
+	assert.Equal(t, "pcs-rev-b", pcsg.Status.UpdateRevision)
+	assert.Empty(t, pcsg.Status.CurrentRevision)
+
+	// Once member PCLQ converges to pcs-rev-b, PCSG advances CurrentRevision.
+	member.Status.CurrentRevision = "pcs-rev-b"
+	mutateCurrentPodCliqueSetGenerationHash(logr.Discard(), pcs, pcsg, hashByClique, []grovecorev1beta1.PodClique{*member})
+	assert.Equal(t, "pcs-rev-b", pcsg.Status.UpdateRevision)
+	assert.Equal(t, "pcs-rev-b", pcsg.Status.CurrentRevision)
+
+	// A preserved PCSG at pcs-rev-a with 0 replicas must not advance to pcs-rev-b.
+	preservedPCSG := testutils.NewPodCliqueScalingGroupBuilder("test-pcs-0-sg", "test-ns", "test-pcs", 0).
+		WithReplicas(0).
+		WithCliqueNames([]string{"worker"}).
+		WithLabels(map[string]string{
+			apicommon.LabelPodCliqueSetGenerationHash: "gen-a",
+			apicommon.LabelPodCliqueSetRevision:       "pcs-rev-a",
+		}).
+		Build()
+	preservedPCSG.Status.CurrentRevision = "pcs-rev-a"
+	preservedPCSG.Status.UpdateRevision = "pcs-rev-a"
+	mutateCurrentPodCliqueSetGenerationHash(logr.Discard(), pcs, preservedPCSG, hashByClique, nil)
+	assert.Equal(t, "pcs-rev-a", preservedPCSG.Status.CurrentRevision)
+	assert.Equal(t, "pcs-rev-a", preservedPCSG.Status.UpdateRevision)
+}
+
+// TestReconcileStatusRetainedPodTemplateHash verifies that reconcileStatus recognizes a valid retained pod
+// template hash from an earlier hash implementation when an equivalent ControllerRevision exists, counting
+// converged replicas as updated and advancing the PCSG generation hash and revisions.
+func TestReconcileStatusRetainedPodTemplateHash(t *testing.T) {
+	pcsUID := uuid.NewUUID()
+	pcs := testutils.NewPodCliqueSetBuilder("test-pcs", "test-ns", pcsUID).
+		WithReplicas(1).
+		WithScalingGroup("sg", []string{"worker"}).
+		WithPodCliqueParameters("worker", 1, nil).
+		WithPodCliqueSetGenerationHash(ptr.To("gen-v1")).
+		Build()
+	data, err := controllerrevision.EncodeTemplate(&pcs.Spec.Template)
+	require.NoError(t, err)
+	rev := testutils.NewControllerRevision("pcs-rev-1", pcs, data, 1)
+	pcs.Status.UpdateRevision = rev.Name
+
+	pcsg := testutils.NewPodCliqueScalingGroupBuilder("test-pcs-0-sg", "test-ns", "test-pcs", 0).
+		WithReplicas(1).
+		WithCliqueNames([]string{"worker"}).
+		WithOwnerReference(constants.KindPodCliqueSet, pcs.Name, pcsUID).
+		WithLabels(map[string]string{
+			apicommon.LabelPodCliqueSetGenerationHash: "gen-v1",
+			apicommon.LabelPodCliqueSetRevision:       rev.Name,
+		}).
+		Build()
+	pcsg.UID = uuid.NewUUID()
+
+	retainedHash := "retained-hash-from-earlier-build"
+	freshlyComputedHash := specHashByClique(pcs, pcsg)["worker"]
+	require.NotEqual(t, freshlyComputedHash, retainedHash)
+
+	member := testutils.NewPCSGPodCliqueBuilder(pcsgChildName(pcsg.Name, 0, "worker"), "test-ns", pcs.Name, pcsg.Name, 0, 0).
+		WithOwnerReference(constants.KindPodCliqueScalingGroup, pcsg.Name, pcsg.UID).
+		WithLabels(map[string]string{
+			apicommon.LabelComponentKey:               apicommon.LabelComponentNamePodCliqueScalingGroupPodClique,
+			apicommon.LabelPodTemplateHash:            retainedHash,
+			apicommon.LabelPodCliqueSetRevision:       rev.Name,
+			apicommon.LabelPodCliqueSetGenerationHash: "gen-v1",
+		}).
+		WithOptions(testutils.WithPCLQScheduledAndAvailable()).
+		Build()
+	member.Status.CurrentPodTemplateHash = ptr.To(retainedHash)
+	member.Status.CurrentPodCliqueSetGenerationHash = ptr.To("gen-v1")
+	member.Status.CurrentRevision = rev.Name
+	member.Status.UpdateRevision = rev.Name
+	member.Status.ReadyReplicas = 1
+	member.Status.UpdatedReplicas = 1
+
+	cl := testutils.SetupFakeClient(pcs, rev, pcsg, member)
+	reconciler := &Reconciler{client: cl, eventRecorder: record.NewFakeRecorder(10)}
+
+	res := reconciler.reconcileStatus(t.Context(), logr.Discard(), client.ObjectKeyFromObject(pcsg))
+	require.False(t, res.HasErrors())
+
+	updatedPCSG := &grovecorev1beta1.PodCliqueScalingGroup{}
+	require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(pcsg), updatedPCSG))
+	assert.Equal(t, int32(1), updatedPCSG.Status.ScheduledReplicas)
+	assert.Equal(t, int32(1), updatedPCSG.Status.AvailableReplicas)
+	assert.Equal(t, int32(1), updatedPCSG.Status.UpdatedReplicas)
+	assert.Equal(t, ptr.To("gen-v1"), updatedPCSG.Status.CurrentPodCliqueSetGenerationHash)
+	assert.Equal(t, rev.Name, updatedPCSG.Status.CurrentRevision)
+	assert.Equal(t, rev.Name, updatedPCSG.Status.UpdateRevision)
+}
+
+// TestReconcileStatusUpdatesAvailabilityWhenRevisionListFails verifies that independent PCSG status fields
+// (ScheduledReplicas, AvailableReplicas, MinAvailableBreached, Selector) are still computed and persisted
+// even when listing ControllerRevisions fails.
+func TestReconcileStatusUpdatesAvailabilityWhenRevisionListFails(t *testing.T) {
+	pcsUID := uuid.NewUUID()
+	pcs := testutils.NewPodCliqueSetBuilder("test-pcs", "test-ns", pcsUID).
+		WithReplicas(1).
+		WithScalingGroup("sg", []string{"worker"}).
+		WithPodCliqueParameters("worker", 1, nil).
+		WithPodCliqueSetGenerationHash(ptr.To("gen-v1")).
+		Build()
+	pcsg := testutils.NewPodCliqueScalingGroupBuilder("test-pcs-0-sg", "test-ns", "test-pcs", 0).
+		WithReplicas(1).
+		WithCliqueNames([]string{"worker"}).
+		WithOwnerReference(constants.KindPodCliqueSet, pcs.Name, pcsUID).
+		Build()
+	pcsg.UID = uuid.NewUUID()
+	member := testutils.NewPCSGPodCliqueBuilder(pcsgChildName(pcsg.Name, 0, "worker"), "test-ns", pcs.Name, pcsg.Name, 0, 0).
+		WithOwnerReference(constants.KindPodCliqueScalingGroup, pcsg.Name, pcsg.UID).
+		WithLabels(map[string]string{
+			apicommon.LabelComponentKey: apicommon.LabelComponentNamePodCliqueScalingGroupPodClique,
+		}).
+		WithOptions(testutils.WithPCLQScheduledAndAvailable()).
+		Build()
+	member.Status.ReadyReplicas = 1
+
+	listErr := apierrors.NewInternalError(errors.New("revision list failed"))
+	cl := testutils.NewTestClientBuilder().
+		WithObjects(pcs, pcsg, member).
+		WithStatusSubresource(pcsg).
+		RecordErrorForObjectsMatchingLabels(
+			testutils.ClientMethodList,
+			client.ObjectKey{Namespace: pcs.Namespace},
+			appsv1.SchemeGroupVersion.WithKind("ControllerRevisionList"),
+			apicommon.GetDefaultLabelsForPodCliqueSetManagedResources(pcs.Name),
+			listErr,
+		).
+		Build()
+	reconciler := &Reconciler{client: cl, eventRecorder: record.NewFakeRecorder(10)}
+
+	res := reconciler.reconcileStatus(t.Context(), logr.Discard(), client.ObjectKeyFromObject(pcsg))
+	assert.True(t, res.HasErrors())
+
+	updatedPCSG := &grovecorev1beta1.PodCliqueScalingGroup{}
+	require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(pcsg), updatedPCSG))
+	assert.Equal(t, int32(1), updatedPCSG.Status.ScheduledReplicas)
+	assert.Equal(t, int32(1), updatedPCSG.Status.AvailableReplicas)
+	assert.NotNil(t, updatedPCSG.Status.Selector)
+	assertCondition(t, updatedPCSG, false)
+}
+
 // healthyPCSGReplica returns a complete PCSG replica entry (one non-terminating, non-breached
 // PCLQ). The tests using this set Spec.CliqueNames to a single name so the replica counts as
 // complete; computeNotInBreachReplicas only counts a replica as not-in-breach when all expected
@@ -1316,7 +1484,7 @@ func pcsgChildName(pcsgName string, replicaIndex int, cliqueName string) string 
 
 func markPCSGPCLQConverged(t testing.TB, pcs *grovecorev1beta1.PodCliqueSet, pcsg *grovecorev1beta1.PodCliqueScalingGroup, pclq *grovecorev1beta1.PodClique, generationHash string) *grovecorev1beta1.PodClique {
 	t.Helper()
-	expectedHashes := componentutils.GetPCLQTemplateHashes(pcs, pcsg)
+	expectedHashes := componentutils.GetPCLQTemplateHashes(pcsg, specHashByClique(pcs, pcsg))
 	expectedTemplateHash, ok := expectedHashes[pclq.Name]
 	require.True(t, ok, "expected template hash for %s", pclq.Name)
 	if pclq.Labels == nil {
@@ -1342,4 +1510,15 @@ func assertCondition(t *testing.T, pcsg *grovecorev1beta1.PodCliqueScalingGroup,
 	require.NotNil(t, condition, "MinAvailableBreached condition should exist")
 	isBreached := condition.Status == metav1.ConditionTrue
 	assert.Equal(t, expectBreached, isBreached, "condition breach status mismatch")
+}
+
+// specHashByClique returns the pod template hash of each member clique of the PCSG, computed from spec.template.
+func specHashByClique(pcs *grovecorev1beta1.PodCliqueSet, pcsg *grovecorev1beta1.PodCliqueScalingGroup) map[string]string {
+	hashes := make(map[string]string, len(pcsg.Spec.CliqueNames))
+	for _, cliqueName := range pcsg.Spec.CliqueNames {
+		if cliqueTemplate := componentutils.FindPodCliqueTemplateSpecByName(&pcs.Spec.Template, cliqueName); cliqueTemplate != nil {
+			hashes[cliqueName] = componentutils.ComputePCLQPodTemplateHash(cliqueTemplate, pcs.Spec.Template.PriorityClassName)
+		}
+	}
+	return hashes
 }

@@ -16,12 +16,26 @@
 // and its component operators during one reconciliation.
 package sync
 
-import "time"
+import (
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+)
 
 // State contains PodCliqueSet component input derived once for the current reconciliation.
-// Replica index slices are sorted, contain no duplicates, and must not be modified by
-// component operators.
+// Replica index slices are sorted and contain no duplicates. Replica index slices and ControllerRevisions must not
+// be modified by component operators.
 type State struct {
+	// TargetRevision is the ControllerRevision storing the PodCliqueSet's current spec.template.
+	// It is populated by the ControllerRevision component before replica planning runs.
+	TargetRevision *appsv1.ControllerRevision
+	// ControllerRevisions holds all ControllerRevisions controlled by this PodCliqueSet, loaded once by
+	// the ControllerRevision component so downstream components avoid repeated List calls.
+	ControllerRevisions []appsv1.ControllerRevision
+	// ReplicasPlanned reports whether PodCliqueSetReplica completed replica planning in this reconciliation.
+	// When false (for example, after an early StopAndRequeue or error), replica index slices are not populated
+	// even when spec.replicas is zero.
+	ReplicasPlanned bool
 	// ExpectedReplicaIndices identifies the exact PCS replica indices whose managed resources should exist
 	// in this reconciliation. It is not the committed replica count. A same-index replacement target is
 	// temporarily excluded while its source cleanup is pending.

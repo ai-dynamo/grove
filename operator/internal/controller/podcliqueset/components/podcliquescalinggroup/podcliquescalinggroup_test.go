@@ -148,8 +148,10 @@ func TestBuildResourceGenerationAndRevision(t *testing.T) {
 				WithUpdateStrategy(&grovecorev1beta1.PodCliqueSetUpdateStrategy{Type: strategy}).
 				WithPodCliqueTemplateSpec(template).Build()
 
-			cfg := grovecorev1beta1.PodCliqueScalingGroupConfig{Name: "sg", Replicas: new(int32(4)), MinAvailable: new(int32(2)), CliqueNames: []string{"worker"}}
-			child := &grovecorev1beta1.PodCliqueScalingGroup{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("pcs-%d-sg", tc.index), Namespace: "default", Labels: map[string]string{apicommon.LabelPodCliqueSetGenerationHash: tc.marker}},
+			cfg := grovecorev1beta1.PodCliqueScalingGroupConfig{Name: "sg", Replicas: new(int32(4)), MinAvailable: new(int32(2)), CliqueNames: []string{"worker"},
+				Annotations: map[string]string{"version": "new"}}
+			child := &grovecorev1beta1.PodCliqueScalingGroup{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("pcs-%d-sg", tc.index), Namespace: "default", Labels: map[string]string{apicommon.LabelPodCliqueSetGenerationHash: tc.marker},
+				Annotations: map[string]string{"version": "old"}},
 				Spec:   grovecorev1beta1.PodCliqueScalingGroupSpec{Replicas: 7, MinAvailable: new(int32(1)), CliqueNames: []string{"old-worker"}},
 				Status: grovecorev1beta1.PodCliqueScalingGroupStatus{CurrentPodCliqueSetGenerationHash: tc.statusHash}}
 			before := child.DeepCopy()
@@ -166,9 +168,11 @@ func TestBuildResourceGenerationAndRevision(t *testing.T) {
 			assert.NotEmpty(t, child.Finalizers)
 			if tc.wantPreserved {
 				assert.Equal(t, before.Spec, child.Spec)
+				assert.Equal(t, "old", child.Annotations["version"], "a preserved PCSG keeps its annotations")
 			} else {
 				assert.Equal(t, int32(2), *child.Spec.MinAvailable)
 				assert.Equal(t, []string{"worker"}, child.Spec.CliqueNames)
+				assert.Equal(t, "new", child.Annotations["version"])
 				if tc.exists {
 					assert.Equal(t, int32(7), child.Spec.Replicas)
 				} else {
@@ -1395,6 +1399,44 @@ func TestGetAnnotations(t *testing.T) {
 			assert.NotContains(t, annotations, "example.com/source-only")
 		})
 	}
+}
+
+// TestBuildResourcePreservedPCSGMissingRevisionLabel verifies how a preserved PCSG handles a missing revision label:
+// it falls back to Status.CurrentRevision when present, and remains unlabeled for a legacy PCSG without claiming UpdateRevision.
+func TestBuildResourcePreservedPCSGMissingRevisionLabel(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, grovecorev1beta1.AddToScheme(scheme))
+	pcs := testutils.NewPodCliqueSetBuilder("test-pcs", "default", "pcs-uid").
+		WithReplicas(2).
+		WithUpdateStrategy(&grovecorev1beta1.PodCliqueSetUpdateStrategy{Type: grovecorev1beta1.CoherentStrategy}).
+		WithPodCliqueSetGenerationHash(new("gen-new")).
+		WithUpdateProgress(&grovecorev1beta1.PodCliqueSetUpdateProgress{
+			UpdateStartedAt:   metav1.Now(),
+			CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{ReplicaIndex: 1}},
+		}).
+		Build()
+	pcs.Status.UpdateRevision = "pcs-rev-new"
+	pcsgConfig := grovecorev1beta1.PodCliqueScalingGroupConfig{
+		Name:         "sga",
+		Replicas:     new(int32(1)),
+		MinAvailable: new(int32(1)),
+		CliqueNames:  []string{"worker"},
+	}
+	r := &_resource{scheme: scheme}
+
+	t.Run("falls back to Status.CurrentRevision when label is missing", func(t *testing.T) {
+		pcsg := pcsgForPCSReplica(pcs, 0, "sga")
+		pcsg.Status.CurrentRevision = "pcs-rev-old"
+		require.NoError(t, r.buildResource(pcsg, pcs, 0, pcsgConfig, true))
+		assert.Equal(t, "pcs-rev-old", pcsg.Labels[apicommon.LabelPodCliqueSetRevision])
+	})
+
+	t.Run("legacy PCSG without label or status revision stays unlabeled", func(t *testing.T) {
+		pcsg := pcsgForPCSReplica(pcs, 0, "sga")
+		require.NoError(t, r.buildResource(pcsg, pcs, 0, pcsgConfig, true))
+		_, hasRevisionLabel := pcsg.Labels[apicommon.LabelPodCliqueSetRevision]
+		assert.False(t, hasRevisionLabel, "preserved legacy PCSG must not claim UpdateRevision")
+	})
 }
 
 func pcsgForPCSReplica(

@@ -28,6 +28,7 @@ import (
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -142,6 +143,7 @@ func TestGetMinAvailableBreachedPCSGInfoGangTerminationGate(t *testing.T) {
 func TestGetPCSReplicaDeletionWork(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, grovecorev1beta1.AddToScheme(scheme))
+	require.NoError(t, appsv1.AddToScheme(scheme))
 	pcs := &grovecorev1beta1.PodCliqueSet{
 		ObjectMeta: metav1.ObjectMeta{Name: "pcs", Namespace: "default"},
 		Spec: grovecorev1beta1.PodCliqueSetSpec{
@@ -168,6 +170,7 @@ func TestGetPCSReplicaDeletionWork(t *testing.T) {
 func TestCreatePCSReplicaDeleteTaskIgnoresStaleSiblingFlag(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, grovecorev1beta1.AddToScheme(scheme))
+	require.NoError(t, appsv1.AddToScheme(scheme))
 
 	pcs := &grovecorev1beta1.PodCliqueSet{
 		ObjectMeta: metav1.ObjectMeta{Name: "pcs", Namespace: "default"},
@@ -224,6 +227,7 @@ func TestCreatePCSReplicaDeleteTaskIgnoresStaleSiblingFlag(t *testing.T) {
 func TestCreatePCSReplicaDeleteTaskDeletesPodGangMap(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, grovecorev1beta1.AddToScheme(scheme))
+	require.NoError(t, appsv1.AddToScheme(scheme))
 
 	pcs := &grovecorev1beta1.PodCliqueSet{ObjectMeta: metav1.ObjectMeta{Name: "pcs", Namespace: "default"}}
 	replicaLabels := lo.Assign(

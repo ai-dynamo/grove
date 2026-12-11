@@ -328,7 +328,7 @@ func injectAllResourceClaimRefs(pcs *grovecorev1beta1.PodCliqueSet, pclq *grovec
 	if err != nil {
 		return fmt.Errorf("failed to get PodClique name: %w", err)
 	}
-	pclqTemplateSpec := componentutils.FindPodCliqueTemplateSpecByName(pcs, cliqueName)
+	pclqTemplateSpec := componentutils.FindPodCliqueTemplateSpecByName(&pcs.Spec.Template, cliqueName)
 	if pclqTemplateSpec == nil {
 		return fmt.Errorf("PodClique template %q not found in PCS spec", cliqueName)
 	}
@@ -438,11 +438,14 @@ func getLabels(pclqObjectMeta metav1.ObjectMeta, pcsName, podGangName string, pc
 	if pcsgPodIndex != nil {
 		labels[apicommon.LabelPodCliqueScalingGroupPodIndex] = strconv.Itoa(*pcsgPodIndex)
 	}
-	return lo.Assign(
+	podLabels := lo.Assign(
 		apicommon.GetDefaultLabelsForPodCliqueSetManagedResources(pcsName),
 		pclqObjectMeta.Labels,
 		labels,
 	)
+	// The revision label can move without replacing Pods, so a Pod would carry a stale value.
+	delete(podLabels, apicommon.LabelPodCliqueSetRevision)
+	return podLabels
 }
 
 // addEnvironmentVariables adds Grove-specific environment variables to all containers and init-containers.

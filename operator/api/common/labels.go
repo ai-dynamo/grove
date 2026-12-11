@@ -57,6 +57,11 @@ const (
 	LabelPodCliquePodIndex = "grove.io/podclique-pod-index"
 	// LabelPodTemplateHash is a key for a label that sets the hash of the PodSpec. This label will be set on a PodClique and will be shared by all pods in the PodClique.
 	LabelPodTemplateHash = "grove.io/pod-template-hash"
+	// LabelPodCliqueSetRevision records the PodCliqueSet ControllerRevision whose template a PodClique or
+	// PodCliqueScalingGroup was built from. The label can reference a new revision without replacing Pods when the
+	// resource's pod template is unchanged. It is not propagated to Pods because existing Pod labels are not
+	// synchronized when only the parent resource's revision changes.
+	LabelPodCliqueSetRevision = "grove.io/podcliqueset-revision"
 	// LabelSchedulerName is a label on PodGang that indicates which scheduler backend should sync this PodGang.
 	LabelSchedulerName = "grove.io/scheduler-name"
 )
@@ -104,6 +109,8 @@ const (
 	// LabelComponentNameResourceClaim is the label key representing the component name
 	// for a DRA ResourceClaim managed by the resource sharing subsystem.
 	LabelComponentNameResourceClaim = "resource-claim"
+	// LabelComponentNameControllerRevision identifies ControllerRevision resources managed for a PodCliqueSet.
+	LabelComponentNameControllerRevision = "pcs-controller-revision"
 )
 
 // GetDefaultLabelsForPodCliqueSetManagedResources gets the default labels for resources managed by PodCliqueSet.

@@ -34,6 +34,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -963,6 +964,7 @@ func headlessServiceForPCSReplica(t *testing.T, pcs *grovecorev1beta1.PodCliqueS
 	}
 	scheme := runtime.NewScheme()
 	require.NoError(t, grovecorev1beta1.AddToScheme(scheme))
+	require.NoError(t, appsv1.AddToScheme(scheme))
 	require.NoError(t, corev1.AddToScheme(scheme))
 	require.NoError(t, controllerutil.SetControllerReference(pcs, service, scheme))
 	return service
@@ -1017,6 +1019,7 @@ func newScalingTestClient(t *testing.T, objects ...client.Object) client.Client 
 	t.Helper()
 	scheme := runtime.NewScheme()
 	require.NoError(t, grovecorev1beta1.AddToScheme(scheme))
+	require.NoError(t, appsv1.AddToScheme(scheme))
 	require.NoError(t, corev1.AddToScheme(scheme))
 	return fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
 }

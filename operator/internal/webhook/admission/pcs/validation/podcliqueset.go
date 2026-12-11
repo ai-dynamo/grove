@@ -98,6 +98,9 @@ func (v *pcsValidator) validatePodCliqueSetSpec(fldPath *field.Path) ([]string, 
 	allErrs := field.ErrorList{}
 
 	allErrs = append(allErrs, apivalidation.ValidateNonnegativeField(int64(v.pcs.Spec.Replicas), fldPath.Child("replicas"))...)
+	if v.pcs.Spec.RevisionHistoryLimit != nil {
+		allErrs = append(allErrs, apivalidation.ValidateNonnegativeField(int64(*v.pcs.Spec.RevisionHistoryLimit), fldPath.Child("revisionHistoryLimit"))...)
+	}
 	warnings, errs := v.validatePodCliqueSetTemplateSpec(fldPath.Child("template"))
 	if len(errs) != 0 {
 		allErrs = append(allErrs, errs...)
@@ -748,7 +751,7 @@ func (v *pcsValidator) validatePodTemplateUpdatesDuringReplicaRecreation(oldPCS 
 		allErrs = append(allErrs, field.Forbidden(fldPath.Child("priorityClassName"), message))
 	}
 	for i, clique := range v.pcs.Spec.Template.Cliques {
-		oldClique := componentutils.FindPodCliqueTemplateSpecByName(oldPCS, clique.Name)
+		oldClique := componentutils.FindPodCliqueTemplateSpecByName(&oldPCS.Spec.Template, clique.Name)
 		if oldClique == nil {
 			// Clique composition changes are rejected by validatePodCliqueUpdate.
 			continue

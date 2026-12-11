@@ -147,7 +147,7 @@ func scalingGroupTopologyGroups(pcs *grovecorev1beta1.PodCliqueSet) []topologyGr
 			preferred: ptr.Deref(config.TopologyConstraint.PackConstraint.Preferred, ""),
 		}
 		for _, cliqueName := range config.PodGroupNames {
-			clique := componentutils.FindPodCliqueTemplateSpecByName(pcs, cliqueName)
+			clique := componentutils.FindPodCliqueTemplateSpecByName(&pcs.Spec.Template, cliqueName)
 			if clique == nil {
 				continue
 			}

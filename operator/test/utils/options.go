@@ -17,6 +17,7 @@ package utils
 import (
 	"time"
 
+	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	"github.com/ai-dynamo/grove/operator/api/common/constants"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 
@@ -183,6 +184,26 @@ func WithPCLQReplicaReadyStatus(ready int32) PCLQOption {
 func WithPCLQCurrentPCSGenerationHash(pcsGenerationHash string) PCLQOption {
 	return func(pclq *grovecorev1beta1.PodClique) {
 		pclq.Status.CurrentPodCliqueSetGenerationHash = &pcsGenerationHash
+	}
+}
+
+// WithPCLQPCSRevision sets the PodCliqueSet revision label on the PodClique.
+func WithPCLQPCSRevision(revision string) PCLQOption {
+	return func(pclq *grovecorev1beta1.PodClique) {
+		if pclq.Labels == nil {
+			pclq.Labels = map[string]string{}
+		}
+		pclq.Labels[apicommon.LabelPodCliqueSetRevision] = revision
+	}
+}
+
+// WithPCSGPCSRevision sets the PodCliqueSet revision label on the PodCliqueScalingGroup.
+func WithPCSGPCSRevision(revision string) PCSGOption {
+	return func(pcsg *grovecorev1beta1.PodCliqueScalingGroup) {
+		if pcsg.Labels == nil {
+			pcsg.Labels = map[string]string{}
+		}
+		pcsg.Labels[apicommon.LabelPodCliqueSetRevision] = revision
 	}
 }
 

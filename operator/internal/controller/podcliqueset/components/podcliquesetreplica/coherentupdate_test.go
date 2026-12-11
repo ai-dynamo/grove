@@ -299,7 +299,7 @@ func coherentTestPCS(standaloneCliques, pcsgConfigs []string) *grovecorev1beta1.
 //
 //nolint:unparam // cliqueName is a genuine PCLQ dimension. Current tests only exercise "frontend".
 func coherentHashOf(pcs *grovecorev1beta1.PodCliqueSet, cliqueName string) string {
-	return componentutils.ComputePCLQPodTemplateHash(componentutils.FindPodCliqueTemplateSpecByName(pcs, cliqueName), pcs.Spec.Template.PriorityClassName)
+	return componentutils.ComputePCLQPodTemplateHash(componentutils.FindPodCliqueTemplateSpecByName(&pcs.Spec.Template, cliqueName), pcs.Spec.Template.PriorityClassName)
 }
 
 // standalonePCLQAtHash builds a standalone PodClique for replica 0 whose deployed hash and status hashes

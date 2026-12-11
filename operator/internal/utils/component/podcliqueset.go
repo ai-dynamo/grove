@@ -16,6 +16,7 @@ package component
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -191,6 +192,11 @@ func ComputePCSReplicaCleanupIndices(
 
 	return cleanupIndices
 }
+
+// ErrPreservedRevisionNotFound reports that an existing child of a PodCliqueSet replica that must retain its running
+// revision, see ShouldPreservePCSReplicaRevision, was built from a ControllerRevision that no longer exists. Building
+// the child from spec.template instead would mix revisions within the replica, so the child is left unchanged.
+var ErrPreservedRevisionNotFound = errors.New("the ControllerRevision that a preserved PodCliqueSet replica runs no longer exists")
 
 // ShouldPreservePCSReplicaRevision reports whether an existing resource must retain its running
 // template during the active PCS update. Callers handle fresh creation independently.

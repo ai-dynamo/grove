@@ -192,8 +192,28 @@ func TestMapPodCliqueSetToPCLQs(t *testing.T) {
 	}, requests)
 }
 
-// TestPodCliqueSetPredicateSelectedReplicaChanges verifies that the PodCliqueSet watch predicate
-// enqueues PodClique reconciles only when a new PCS replica is selected for update.
+func TestPodCliqueSetGenerationOrRevisionLabelChangedPredicate(t *testing.T) {
+	pred := podCliqueSetGenerationOrRevisionLabelChangedPredicate()
+	oldPCLQ := &grovecorev1beta1.PodClique{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+		apicommon.LabelPodCliqueSetGenerationHash: "old-generation",
+		apicommon.LabelPodTemplateHash:            "old-hash",
+	}}}
+	newGeneration := oldPCLQ.DeepCopy()
+	newGeneration.Labels[apicommon.LabelPodCliqueSetGenerationHash] = "new-generation"
+	newRevision := oldPCLQ.DeepCopy()
+	newRevision.Labels[apicommon.LabelPodCliqueSetRevision] = "pcs-rev1"
+	newHashOnly := oldPCLQ.DeepCopy()
+	newHashOnly.Labels[apicommon.LabelPodTemplateHash] = "new-hash"
+
+	assert.True(t, pred.Update(event.UpdateEvent{ObjectOld: oldPCLQ, ObjectNew: newGeneration}))
+	assert.True(t, pred.Update(event.UpdateEvent{ObjectOld: oldPCLQ, ObjectNew: newRevision}))
+	assert.False(t, pred.Update(event.UpdateEvent{ObjectOld: oldPCLQ, ObjectNew: newHashOnly}), "a hash label change alone is not admitted")
+	assert.False(t, pred.Update(event.UpdateEvent{ObjectOld: oldPCLQ, ObjectNew: oldPCLQ.DeepCopy()}))
+}
+
+// TestPodCliqueSetPredicateCurrentlyUpdatingReplicaChanges verifies that the PodCliqueSet
+// watch predicate enqueues PodClique reconciles when the replica currently being rolled out
+// changes.
 func TestPodCliqueSetPredicateSelectedReplicaChanges(t *testing.T) {
 	pred, ok := podCliqueSetPredicate().(predicate.Funcs)
 	require.True(t, ok, "predicate must be predicate.Funcs")

@@ -110,8 +110,25 @@ func (r *Reconciler) reconcileStatus(ctx context.Context, logger logr.Logger, pc
 	return ctrlcommon.ContinueReconcile()
 }
 
-// mutateCurrentHashes updates the PodClique's current template and generation hashes when updates are complete
+// mutateCurrentHashes updates the PodClique's current template hash, generation hash, and revision fields when
+// updates are accepted or complete.
 func mutateCurrentHashes(logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, pclq *grovecorev1beta1.PodClique) error {
+	// Record the accepted UpdateRevision on bootstrap or legacy adoption once the owner has materialized the
+	// current generation, without adopting a new target revision prematurely on an unselected legacy replica
+	// during a rolling update.
+	if pclq.Status.UpdateRevision == "" && componentutils.HasPCLQMaterializedCurrentGeneration(pcs, pclq) {
+		if labelRevision := pclq.Labels[apicommon.LabelPodCliqueSetRevision]; labelRevision != "" {
+			isBootstrapOrConvergedLegacy := pclq.Status.UpdateProgress == nil &&
+				(pclq.Status.CurrentPodCliqueSetGenerationHash == nil ||
+					(pcs.Status.CurrentGenerationHash != nil && *pclq.Status.CurrentPodCliqueSetGenerationHash == *pcs.Status.CurrentGenerationHash))
+			isMatchingLegacyUpdate := pclq.Status.UpdateProgress != nil &&
+				pcs.Status.CurrentGenerationHash != nil &&
+				pclq.Status.UpdateProgress.PodCliqueSetGenerationHash == *pcs.Status.CurrentGenerationHash
+			if isBootstrapOrConvergedLegacy || isMatchingLegacyUpdate {
+				pclq.Status.UpdateRevision = labelRevision
+			}
+		}
+	}
 	if componentutils.IsPCLQRollingUpdateInProgress(pclq) || pclq.Status.UpdatedReplicas != pclq.Status.Replicas {
 		logger.V(1).Info("PodClique is currently updating, cannot set PodCliqueSet CurrentGenerationHash yet")
 		return nil
@@ -126,18 +143,30 @@ func mutateCurrentHashes(logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet,
 		}
 	}
 	if pclq.Status.UpdateProgress == nil {
-		expectedPodTemplateHash, err := componentutils.GetExpectedPCLQPodTemplateHash(pcs, pclq.ObjectMeta)
+		// A PodClique that keeps an older generation, such as one of a preserved replica, has not converged to the
+		// current one, even when its pod template is unchanged.
+		if !componentutils.HasPCLQMaterializedCurrentGeneration(pcs, pclq) {
+			return nil
+		}
+		expectedPodTemplateHash, err := componentutils.GetPCLQTargetPodTemplateHash(pcs, pclq)
 		if err != nil {
 			return err
 		}
 		if isPodCliqueTemplateHashCurrent(pclq, expectedPodTemplateHash) {
 			pclq.Status.CurrentPodTemplateHash = new(expectedPodTemplateHash)
 			pclq.Status.CurrentPodCliqueSetGenerationHash = pcs.Status.CurrentGenerationHash
+			if labelRevision := pclq.Labels[apicommon.LabelPodCliqueSetRevision]; labelRevision != "" {
+				pclq.Status.UpdateRevision = labelRevision
+				pclq.Status.CurrentRevision = labelRevision
+			}
 		}
 	} else if componentutils.IsLastPCLQUpdateCompleted(pclq) {
 		logger.Info("PodClique update has completed, setting CurrentPodCliqueSetGenerationHash")
 		pclq.Status.CurrentPodTemplateHash = new(pclq.Status.UpdateProgress.PodTemplateHash)
 		pclq.Status.CurrentPodCliqueSetGenerationHash = new(pclq.Status.UpdateProgress.PodCliqueSetGenerationHash)
+		if pclq.Status.UpdateRevision != "" {
+			pclq.Status.CurrentRevision = pclq.Status.UpdateRevision
+		}
 	}
 	return nil
 }
@@ -374,7 +403,7 @@ func progressDeadlineForPCLQ(pcs *grovecorev1beta1.PodCliqueSet, pclq *grovecore
 	if err != nil {
 		return nil, err
 	}
-	templateSpec := componentutils.FindPodCliqueTemplateSpecByName(pcs, cliqueName)
+	templateSpec := componentutils.FindPodCliqueTemplateSpecByName(&pcs.Spec.Template, cliqueName)
 	if templateSpec == nil || templateSpec.RollingUpdate == nil {
 		return nil, nil
 	}

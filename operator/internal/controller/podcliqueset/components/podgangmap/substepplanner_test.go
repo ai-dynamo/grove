@@ -751,6 +751,16 @@ func TestDependsOnLatestEpoch(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, []string{"200"}, dependsOn)
 	})
+	t.Run("skips an empty current-hash ScaleOut entry left from before a rollback", func(t *testing.T) {
+		planner := newTestPlanner(nil, "v1", []grovecorev1beta1.PodGangEntry{
+			{Epoch: "100", PodCliqueSetGenerationHash: "v1", Role: grovecorev1beta1.PodGangEntryRoleAnchor, PodCliques: map[string]int32{"worker": 1}},
+			{Epoch: "101", PodCliqueSetGenerationHash: "v1", Role: grovecorev1beta1.PodGangEntryRoleScaleOut, DependsOn: []string{"100"}},
+			{Epoch: "200", PodCliqueSetGenerationHash: "v2", Role: grovecorev1beta1.PodGangEntryRoleAnchor, PodCliques: map[string]int32{"worker": 1}},
+		}, nil)
+		dependsOn, err := planner.dependsOnLatestEpoch()
+		require.NoError(t, err)
+		assert.Equal(t, []string{"100"}, dependsOn)
+	})
 	t.Run("returns nil when no current-hash entry exists", func(t *testing.T) {
 		planner := newTestPlanner(nil, "v2", []grovecorev1beta1.PodGangEntry{{Epoch: "300", PodCliqueSetGenerationHash: "v1"}}, nil)
 		dependsOn, err := planner.dependsOnLatestEpoch()

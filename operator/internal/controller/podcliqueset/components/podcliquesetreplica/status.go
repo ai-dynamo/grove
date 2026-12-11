@@ -47,11 +47,12 @@ func (r *_resource) patchPCSScalingAndUpdateProgress(ctx context.Context, pcs, w
 // Comparing UpdateProgress decides whether to record the existing selection digest, not to broaden it.
 func (r *_resource) recordPCSProgressExpectations(pcs, updatedPCS *grovecorev1beta1.PodCliqueSet) {
 	generationHashesChanged := !utils.EqualOptional(pcs.Status.CurrentGenerationHash, updatedPCS.Status.CurrentGenerationHash) ||
-		!utils.EqualOptional(pcs.Status.AppliedSchedulingConfigurationHash, updatedPCS.Status.AppliedSchedulingConfigurationHash)
+		!utils.EqualOptional(pcs.Status.AppliedSchedulingConfigurationHash, updatedPCS.Status.AppliedSchedulingConfigurationHash) ||
+		pcs.Status.UpdateRevision != updatedPCS.Status.UpdateRevision
 	scalingProgressChanged := !apiequality.Semantic.DeepEqual(pcs.Status.ScalingProgress, updatedPCS.Status.ScalingProgress)
 	updateProgressChanged := !apiequality.Semantic.DeepEqual(pcs.Status.UpdateProgress, updatedPCS.Status.UpdateProgress)
 	if generationHashesChanged {
-		r.generationHashExpectations.Record(updatedPCS.ObjectMeta, *updatedPCS.Status.CurrentGenerationHash, updatedPCS.Status.AppliedSchedulingConfigurationHash)
+		r.generationHashExpectations.Record(updatedPCS.ObjectMeta, *updatedPCS.Status.CurrentGenerationHash, updatedPCS.Status.AppliedSchedulingConfigurationHash, updatedPCS.Status.UpdateRevision)
 	}
 	if scalingProgressChanged {
 		r.scalingProgressExpectations.Record(updatedPCS.ObjectMeta, updatedPCS.Status.ScalingProgress)

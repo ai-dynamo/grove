@@ -137,7 +137,7 @@ func selectOldestPods(pods []*corev1.Pod, n int) []*corev1.Pod {
 // rollingUpdateConfigForPCLQ returns the RollingUpdate configuration for the PodClique from its
 // PodCliqueSet template, or nil when the template or the field is absent.
 func rollingUpdateConfigForPCLQ(ss *syncSnapshot) *grovecorev1beta1.RollingUpdateConfiguration {
-	templateSpec := componentutils.FindPodCliqueTemplateSpecByName(ss.pcs, ss.cliqueName)
+	templateSpec := componentutils.FindPodCliqueTemplateSpecByName(&ss.pcs.Spec.Template, ss.cliqueName)
 	if templateSpec == nil {
 		return nil
 	}
@@ -260,6 +260,9 @@ func (r _resource) markRollingUpdateEnd(ctx context.Context, logger logr.Logger,
 	progress.UpdateEndedAt = ptr.To(metav1.Now())
 	pclq.Status.CurrentPodTemplateHash = ptr.To(progress.PodTemplateHash)
 	pclq.Status.CurrentPodCliqueSetGenerationHash = ptr.To(progress.PodCliqueSetGenerationHash)
+	if pclq.Status.UpdateRevision != "" {
+		pclq.Status.CurrentRevision = pclq.Status.UpdateRevision
+	}
 
 	if err := client.IgnoreNotFound(r.client.Status().Patch(ctx, pclq, patch)); err != nil {
 		return groveerr.WrapError(err,

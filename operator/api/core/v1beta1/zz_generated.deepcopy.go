@@ -742,6 +742,11 @@ func (in *PodCliqueSetSpec) DeepCopyInto(out *PodCliqueSetSpec) {
 		*out = new(PodCliqueSetUpdateStrategy)
 		**out = **in
 	}
+	if in.RevisionHistoryLimit != nil {
+		in, out := &in.RevisionHistoryLimit, &out.RevisionHistoryLimit
+		*out = new(int32)
+		**out = **in
+	}
 	in.Template.DeepCopyInto(&out.Template)
 	return
 }
