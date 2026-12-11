@@ -5,7 +5,7 @@
 
 **One workload API. Any AI workload. Pluggable schedulers.**
 
-Grove is a Kubernetes API for running multi-pod AI workloads, such as disaggregated inference, distributed training, and RL pipelines, as one unit. You describe every component of the system in a single custom resource, and Grove schedules, starts, scales, and places those components together.
+Grove is a Kubernetes API for running multi-pod AI workloads, such as disaggregated inference, distributed training, and RL pipelines (training and RL in progress), as one unit. You describe every component of the system in a single custom resource, and Grove schedules, starts, scales, and places those components together.
 
 Any framework can run its workloads on Grove, so platform teams support them all without writing scheduler-specific controllers.
 
@@ -17,7 +17,7 @@ Kubernetes schedules and scales individual pods. AI workloads need more:
 - **Hierarchical gang scheduling** - The pods a workload needs are placed together or not at all, so partial placements don't sit idle or deadlock. This holds from a leader/worker group up to a full inference pipeline or training job.
 - **Startup ordering** - Components start only once the ones they depend on are ready, such as workers before an MPI leader.
 - **Topology-aware placement** - Tightly coupled pods land in the same rack, zone, or interconnect domain. Grove can also set up multi-node NVLink for workloads that opt in.
-- **Your choice of scheduler** - Gangs are scheduler-neutral `PodGang` resources. KAI Scheduler, Volcano, and Kueue backends ship today, with more on the [roadmap](#roadmap).
+- **Your choice of scheduler** - Gangs are scheduler-neutral `PodGang` resources. KAI Scheduler, Volcano, and Kueue backends ship today, with Kubernetes workload-aware scheduling and more on the [roadmap](#roadmap).
 
 ## Install
 
@@ -53,21 +53,21 @@ Grove adds four concepts to Kubernetes:
 | [PodCliqueScalingGroup](operator/api/core/v1beta1/scalinggroup.go) | A set of cliques that scale together as one unit, such as a prefill leader and its workers. |
 | [PodGang](scheduler/api/core/v1alpha1/podgang.go) | The unit Grove hands to the scheduler: pods that must be placed together or not at all. Grove creates PodGangs for you from the other three. |
 
-For example, say you're deploying a multi-node disaggregated inference stack. The model is too large for one node, so each prefill instance runs as one leader and four workers. Those five pods have to be placed together, start in order (workers first), sit on the same rack, and scale as one unit. Here is how the prefill part of that stack looks in a PodCliqueSet:
+For example, say you're deploying a multi-node disaggregated inference stack. The model is too large for one node, so each prefill instance runs as one leader and four workers. Those five pods have to be placed together, start in order (leader first), sit on the same rack, and scale as one unit. Here is how the prefill part of that stack looks in a PodCliqueSet:
 
 ```yaml
 # Excerpt from a PodCliqueSet spec.template
 cliqueStartupType: CliqueStartupTypeExplicit   # start cliques in startsAfter order
 cliques:
+  - name: prefill-leader
+    spec:
+      replicas: 1
+      podSpec: ...                    # a full node each
   - name: prefill-worker
     spec:
       replicas: 4
       minAvailable: 4                 # all four workers, or none of them
-      podSpec: ...                    # a full node each
-  - name: prefill-leader
-    spec:
-      replicas: 1
-      startsAfter: [prefill-worker]   # the leader starts once its workers are Ready
+      startsAfter: [prefill-leader]   # workers start once the leader is Ready
       podSpec: ...
 podCliqueScalingGroups:
   - name: prefill                     # one instance = 1 leader + 4 workers, scaled as a unit
@@ -78,15 +78,15 @@ podCliqueScalingGroups:
       pack: {required: rack}          # each instance's pods share a rack
 ```
 
-You choose the scheduler per PodCliqueSet with `podSpec.schedulerName`. KAI Scheduler and Volcano place each PodGang all-or-nothing. Kueue admits each PodGang all-or-nothing, then the default scheduler places its pods. The default scheduler on its own places pods one at a time. **→ [How Grove schedules a multi-node workload](docs/user-guide/01_core-concepts/how-grove-schedules.md)** builds this spec one requirement at a time and compares the backends.
+You choose the scheduler per PodCliqueSet with `podSpec.schedulerName`. KAI Scheduler and Volcano place each PodGang all-or-nothing. Kueue admits each PodGang all-or-nothing, then the default scheduler places its pods. The default scheduler on its own places pods one at a time, with Kubernetes workload-aware scheduling in progress ([GREP-531](docs/proposals/531-default-scheduler-hierarchical-scheduling/README.md)). **→ [How Grove schedules a multi-node workload](docs/user-guide/01_core-concepts/how-grove-schedules.md)** builds this spec one requirement at a time and compares the backends.
 
 **→ [Core Concepts tutorial](docs/user-guide/01_core-concepts/01_overview.md)** · **→ [API Reference](docs/api-reference/operator-api.md)** · **→ [More samples](operator/samples)**
 
 ## Example Use Cases
 
 - **Multi-node, disaggregated inference for large models** ***(Dynamo, llm-d, SGLang, vLLM, etc.)***: [Visualization](docs/assets/multinode-disaggregated.excalidraw.png)
-- **Distributed training** ***(Kubeflow Trainer, Megatron-LM, PyTorch Distributed, etc.)***
-- **RL and hybrid training/serving pipelines** ***(Ray, verl, etc.)***
+- **Distributed training** *(work in progress)* ***(Kubeflow Trainer, Megatron-LM, PyTorch Distributed, etc.)***
+- **RL and hybrid training/serving pipelines** *(work in progress)* ***(Ray, verl, etc.)***
 - **Single-node, disaggregated inference**: [Visualization](docs/assets/singlenode-disaggregated.excalidraw.png)
 - **Agentic pipelines of models**: [Visualization](docs/assets/agentic-pipeline.excalidraw.png)
 - **Aggregated single-node or single-accelerator inference**: [Visualization](docs/assets/singlenode-aggregated.excalidraw.png)
@@ -102,9 +102,8 @@ Place every part of a workload together, on the right hardware, with the schedul
 - ✅ Hierarchical gang scheduling and startup ordering
 - ✅ Topology-aware scheduling ([GREP-244](docs/proposals/244-topology-aware-scheduling/README.md), [guide](docs/user-guide/topology-aware-scheduling.md)), preferred topology packing ([GREP-0368](docs/proposals/0368-preferred-topology-constraint/README.md)), and multiple cluster topologies ([#369](https://github.com/ai-dynamo/grove/issues/369))
 - ✅ Automatic MNNVL ([GREP-417](docs/proposals/417-auto-mnnvl/README.md), [guide](docs/user-guide/auto-mnnvl.md)) and hierarchical resource sharing ([GREP-390](docs/proposals/390-hierarchical-resource-sharing/README.md))
-- ✅ Scheduler backend framework ([GREP-375](docs/proposals/375-scheduler-backend-framework/README.md)) with KAI ([GREP-525](docs/proposals/525-KAI-Scheduler-Backend/README.md), [guide](docs/user-guide/kai-scheduler.md)), Volcano ([GREP-376](docs/proposals/376-volcano-scheduler-backend/README.md)), and Kueue ([GREP-704](docs/proposals/704-kueue-tas-integration/README.md)) backends
+- ✅ Scheduler backend framework ([GREP-375](docs/proposals/375-scheduler-backend-framework/README.md)) with KAI ([GREP-525](docs/proposals/525-KAI-Scheduler-Backend/README.md), [guide](docs/user-guide/kai-scheduler.md)), Volcano ([GREP-376](docs/proposals/376-volcano-scheduler-backend/README.md)), and Kueue ([GREP-704](docs/proposals/704-kueue-tas-integration/README.md), [guide](docs/user-guide/kueue-integration.md)) backends
 - 🚧 Hierarchical topology constraints ([#756](https://github.com/ai-dynamo/grove/issues/756))
-- 🚧 Kueue integration hardening and user guide ([#911](https://github.com/ai-dynamo/grove/issues/911))
 - 🚧 Gang scheduling with the default Kubernetes scheduler through workload-aware scheduling ([GREP-531](docs/proposals/531-default-scheduler-hierarchical-scheduling/README.md), [#854](https://github.com/ai-dynamo/grove/issues/854))
 - 🔭 Koordinator backend ([GREP-537](https://github.com/ai-dynamo/grove/pull/562)) and external scheduler integration ([GREP-787](https://github.com/ai-dynamo/grove/pull/794))
 
@@ -113,10 +112,10 @@ Place every part of a workload together, on the right hardware, with the schedul
 Change and resize running workloads without breaking the gangs they depend on.
 
 - ✅ Multi-level horizontal autoscaling
-- ✅ Rolling, `OnDelete`, and coherent update strategies ([GREP-291](docs/proposals/291-ondelete-update/README.md), [GREP-393](docs/proposals/393-coherent-rolling-updates/README.md))
+- ✅ `RollingRecreate`, `OnDelete`, and `Coherent` update strategies ([GREP-291](docs/proposals/291-ondelete-update/README.md), [GREP-393](docs/proposals/393-coherent-rolling-updates/README.md)), with `maxUnavailable` at PodCliqueScalingGroup and PodClique scope
 - ✅ Mutable `minAvailable` ([#889](https://github.com/ai-dynamo/grove/issues/889))
 - 🚧 Split `minAvailable` into separate admission, update, and termination minimums ([#836](https://github.com/ai-dynamo/grove/issues/836))
-- 🚧 PodCliqueSet replica `maxSurge` and `maxUnavailable` ([#890](https://github.com/ai-dynamo/grove/issues/890), [#888](https://github.com/ai-dynamo/grove/issues/888)), which build on the `minAvailable` split
+- 🚧 PodCliqueSet-level `maxSurge` and `maxUnavailable` ([#890](https://github.com/ai-dynamo/grove/issues/890), [#888](https://github.com/ai-dynamo/grove/issues/888)), which build on the `minAvailable` split
 - 🚧 Scale-to-zero component hibernation ([GREP-0677](https://github.com/ai-dynamo/grove/pull/686)) and steerable scale-in ([GREP-970](https://github.com/ai-dynamo/grove/pull/971))
 - 🔭 Rollout stabilization window ([#950](https://github.com/ai-dynamo/grove/issues/950))
 
