@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-dynamo/grove/operator/api/common/constants"
 	groveconfigv1beta1 "github.com/ai-dynamo/grove/operator/api/config/v1beta1"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/internal/scheduler"
@@ -490,6 +491,58 @@ func TestValidateDelete(t *testing.T) {
 	warnings, err := handler.ValidateDelete(ctx, pcs)
 	assert.NoError(t, err)
 	assert.Empty(t, warnings)
+}
+
+// TestDeletingPodCliqueSetWithHPANameCollision tests that a PodCliqueSet admitted before the HPA name collision check,
+// which has an autoscaled PodClique and an autoscaled PodCliqueScalingGroup with the same name, can still be deleted:
+// the delete is admitted, and so is the operator's update that removes the finalizer. Rejecting every collision on
+// update instead of only new ones would leave such a PodCliqueSet stuck on its finalizer.
+func TestDeletingPodCliqueSetWithHPANameCollision(t *testing.T) {
+	cl := testutils.NewTestClientBuilder().Build()
+	mgr := &testutils.FakeManager{
+		Client: cl,
+		Scheme: cl.Scheme(),
+		Logger: logr.Discard(),
+	}
+	cfg := groveconfigv1beta1.OperatorConfiguration{
+		TopologyAwareScheduling: getDefaultTASConfig(),
+		Network:                 getDefaultNetworkConfig(),
+		Scheduler:               groveconfigv1beta1.SchedulerConfiguration{Profiles: []groveconfigv1beta1.SchedulerProfile{{Name: groveconfigv1beta1.SchedulerNameKube}}, DefaultProfileName: string(groveconfigv1beta1.SchedulerNameKube)},
+	}
+	handler := NewHandler(mgr, &cfg, testutils.NewDefaultFakeRegistry())
+	ctx := context.Background()
+
+	scaleConfig := func() *grovecorev1beta1.AutoScalingConfig {
+		return &grovecorev1beta1.AutoScalingConfig{MinReplicas: ptr.To(int32(1)), MaxReplicas: 3}
+	}
+	colliding := createTestPodCliqueSet("inference")
+	prefill := createPodCliqueTemplate("prefill")
+	prefill.Spec.ScaleConfig = scaleConfig()
+	colliding.Spec.Template.Cliques = append(colliding.Spec.Template.Cliques, prefill, createPodCliqueTemplate("pworker"))
+	colliding.Spec.Template.PodCliqueScalingGroupConfigs = []grovecorev1beta1.PodCliqueScalingGroupConfig{{
+		Name:         "prefill",
+		CliqueNames:  []string{"pworker"},
+		Replicas:     ptr.To(int32(1)),
+		MinAvailable: ptr.To(int32(1)),
+		ScaleConfig:  scaleConfig(),
+	}}
+	colliding.Finalizers = []string{constants.FinalizerPodCliqueSet}
+
+	// The check itself still rejects creating this PodCliqueSet.
+	_, err := handler.ValidateCreate(ctx, colliding)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "HorizontalPodAutoscaler inference-<replica>-prefill")
+
+	warnings, err := handler.ValidateDelete(ctx, colliding)
+	assert.NoError(t, err)
+	assert.Empty(t, warnings)
+
+	deleting := colliding.DeepCopy()
+	deleting.DeletionTimestamp = ptr.To(metav1.Now())
+	finalizerRemoved := deleting.DeepCopy()
+	finalizerRemoved.Finalizers = nil
+	_, err = handler.ValidateUpdate(ctx, deleting, finalizerRemoved)
+	assert.NoError(t, err)
 }
 
 // TestCastToPodCliqueSet tests casting runtime.Object to PodCliqueSet.
