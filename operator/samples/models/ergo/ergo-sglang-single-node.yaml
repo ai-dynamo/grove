@@ -1,0 +1,125 @@
+# Example: Ergo (1.1T MoE) on one 8-GPU node with SGLang
+# Documentation: operator/samples/models/ergo/README.md
+#
+# One standalone PodClique with one pod: SGLang serves Amazon-FMR/Ergo (MXFP4)
+# with TP8/EP8 and DSpark speculative decoding on 8x B200 or 8x B300.
+#
+# Prerequisites:
+#   - Grove installed (v0.2.0-beta1 or later, grove.io/v1beta1 API).
+#   - The ergo-model-cache PVC filled by model-cache.yaml.
+#   - Nodes with 8 B200 or B300 GPUs.
+---
+apiVersion: grove.io/v1beta1
+kind: PodCliqueSet
+metadata:
+  name: ergo-single-node
+spec:
+  replicas: 1
+  template:
+    cliques:
+    - name: engine
+      labels:
+        role: engine
+      spec:
+        roleName: engine
+        replicas: 1
+        podSpec:
+          terminationGracePeriodSeconds: 60
+          # On clusters with mixed GPU types, pin the engine to supported GPUs:
+          # nodeSelector: {nvidia.com/gpu.product: NVIDIA-B200}
+          containers:
+          - name: sglang
+            image: lmsysorg/sglang:ergo
+            command: ["python3", "-m", "sglang.launch_server"]
+            args:
+            - --model-path=/models/Ergo
+            - --served-model-name=ergo
+            - --tp-size=8
+            - --ep-size=8
+            - --moe-runner-backend=flashinfer_mxfp4
+            - --moe-a2a-backend=none
+            - --enable-shared-experts-attn-tp
+            - --enable-fp32-lm-head
+            # MXFP4 weights use about 74 GB per GPU at TP8. An FP8 KV cache
+            # doubles the room for long contexts.
+            - --mem-fraction-static=0.85
+            - --swa-full-tokens-ratio=0.03
+            - --kv-cache-dtype=fp8_e4m3
+            # DSpark speculative decoding. Keep the draft KV cache in BF16: with
+            # an FP8 draft KV cache, the acceptance length collapses to ~1.1.
+            - --attention-backend=trtllm_mha
+            - --speculative-algorithm=DSPARK
+            - --speculative-draft-model-path=/models/Ergo-dspark
+            - --speculative-draft-kv-cache-dtype=bf16
+            - --enable-metrics
+            - --host=0.0.0.0
+            - --port=30000
+            env:
+            - name: HF_HUB_OFFLINE
+              value: "1"
+            - name: SGLANG_ERGO_FUSE_QK_NORM
+              value: "1"
+            - name: SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV
+              value: "1"
+            - name: SGLANG_ERGO_FUSE_ROUTE_PAD_MASK
+              value: "1"
+            - name: SGLANG_DSPARK_OVERLAP_COMMIT_PROJ
+              value: "1"
+            ports:
+            - name: http
+              containerPort: 30000
+            # Loading 626 GB from shared storage and capturing CUDA graphs can
+            # take tens of minutes. The startup probe allows up to 2 hours.
+            startupProbe:
+              httpGet:
+                path: /health
+                port: http
+              periodSeconds: 10
+              timeoutSeconds: 10
+              failureThreshold: 720
+            readinessProbe:
+              httpGet:
+                path: /health
+                port: http
+              periodSeconds: 10
+              timeoutSeconds: 10
+            resources:
+              requests:
+                cpu: "32"
+                memory: 512Gi
+                nvidia.com/gpu: "8"
+              limits:
+                nvidia.com/gpu: "8"
+            securityContext:
+              capabilities:
+                add: ["IPC_LOCK", "SYS_RESOURCE"]
+            volumeMounts:
+            - name: models
+              mountPath: /models
+              readOnly: true
+            - name: dshm
+              mountPath: /dev/shm
+          volumes:
+          - name: models
+            persistentVolumeClaim:
+              claimName: ergo-model-cache
+              readOnly: true
+          - name: dshm
+            emptyDir:
+              medium: Memory
+              sizeLimit: 64Gi
+---
+# Grove creates a headless Service for pod discovery only. This Service gives
+# clients one OpenAI-compatible endpoint across all ready engine pods.
+apiVersion: v1
+kind: Service
+metadata:
+  name: ergo-single-node
+spec:
+  selector:
+    app.kubernetes.io/part-of: ergo-single-node
+    role: engine
+  ports:
+  - name: http
+    port: 30000
+    targetPort: http
