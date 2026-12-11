@@ -850,6 +850,7 @@ func Convert_v1beta1_PodCliqueScalingGroup_To_v1alpha1_PodCliqueScalingGroup(in 
 }
 
 func autoConvert_v1alpha1_PodCliqueScalingGroupConfig_To_v1beta1_PodCliqueScalingGroupConfig(in *PodCliqueScalingGroupConfig, out *v1beta1.PodCliqueScalingGroupConfig, s conversion.Scope) error {
+	out.Snapshot = (*v1beta1.SnapshotPolicy)(unsafe.Pointer(in.Snapshot))
 	out.Name = in.Name
 	out.CliqueNames = *(*[]string)(unsafe.Pointer(&in.CliqueNames))
 	out.Annotations = *(*map[string]string)(unsafe.Pointer(&in.Annotations))
@@ -876,6 +877,7 @@ func Convert_v1alpha1_PodCliqueScalingGroupConfig_To_v1beta1_PodCliqueScalingGro
 }
 
 func autoConvert_v1beta1_PodCliqueScalingGroupConfig_To_v1alpha1_PodCliqueScalingGroupConfig(in *v1beta1.PodCliqueScalingGroupConfig, out *PodCliqueScalingGroupConfig, s conversion.Scope) error {
+	out.Snapshot = (*v1beta1.SnapshotPolicy)(unsafe.Pointer(in.Snapshot))
 	out.Name = in.Name
 	out.CliqueNames = *(*[]string)(unsafe.Pointer(&in.CliqueNames))
 	out.Annotations = *(*map[string]string)(unsafe.Pointer(&in.Annotations))
@@ -1388,6 +1390,7 @@ func Convert_v1beta1_PodCliqueSetUpdateStrategy_To_v1alpha1_PodCliqueSetUpdateSt
 }
 
 func autoConvert_v1alpha1_PodCliqueSpec_To_v1beta1_PodCliqueSpec(in *PodCliqueSpec, out *v1beta1.PodCliqueSpec, s conversion.Scope) error {
+	out.Snapshot = (*v1beta1.PodCliqueSnapshot)(unsafe.Pointer(in.Snapshot))
 	out.RoleName = in.RoleName
 	out.PodSpec = in.PodSpec
 	out.Replicas = in.Replicas
@@ -1403,6 +1406,7 @@ func Convert_v1alpha1_PodCliqueSpec_To_v1beta1_PodCliqueSpec(in *PodCliqueSpec, 
 }
 
 func autoConvert_v1beta1_PodCliqueSpec_To_v1alpha1_PodCliqueSpec(in *v1beta1.PodCliqueSpec, out *PodCliqueSpec, s conversion.Scope) error {
+	out.Snapshot = (*v1beta1.PodCliqueSnapshot)(unsafe.Pointer(in.Snapshot))
 	out.RoleName = in.RoleName
 	out.PodSpec = in.PodSpec
 	out.Replicas = in.Replicas

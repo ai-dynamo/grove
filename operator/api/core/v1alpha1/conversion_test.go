@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/randfill"
 )
 
@@ -105,7 +106,10 @@ func TestConvertPodCliqueSetNormalizesPackDomainAtEveryLevel(t *testing.T) {
 
 // TestRoundTripFromBeta checks that every v1beta1 object survives a conversion to v1alpha1 and back unchanged.
 func TestRoundTripFromBeta(t *testing.T) {
-	f := randfill.New().NilChance(0.2).NumElements(0, 2).MaxDepth(12)
+	f := randfill.New().NilChance(0.2).NumElements(0, 2).MaxDepth(12).
+		Funcs(func(settings *runtime.RawExtension, _ randfill.Continue) {
+			settings.Raw = []byte(`{"checkpointReadinessProbe":{"file":{"path":"/tmp/ready-for-snapshot"}}}`)
+		})
 	for i := 0; i < roundTripIterations; i++ {
 		t.Run(fmt.Sprintf("iteration-%d", i), func(t *testing.T) {
 			t.Run("PodCliqueSet", func(t *testing.T) {
