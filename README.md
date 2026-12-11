@@ -140,7 +140,7 @@ Make Grove easy to upgrade, inspect, and run at scale.
 
 - ✅ Beta API: `grove.io/v1beta1` in v0.2.0-beta1 ([release notes](docs/release-notes/v0.2.0-beta1.md), [upgrade guide](docs/user-guide/upgrading-to-v1beta1-v0.2.0-beta1.md))
 - ✅ Automated CRD upgrades ([GREP-436](docs/proposals/436-crd-upgrader/README.md))
-- 🚧 `kubectl-grove` CLI and agent skills ([GREP-373](https://github.com/ai-dynamo/grove/issues/373))
+- 🚧 `kubectl-grove` CLI and agent skills ([GREP-373](https://github.com/ai-dynamo/grove/pull/1002))
 - 🚧 Observability: gated-pod reasons, workload metrics, dashboards ([#904](https://github.com/ai-dynamo/grove/issues/904))
 - 🚧 Larger-scale deployment testing ([#940](https://github.com/ai-dynamo/grove/issues/940))
 - 🔭 Snapshot capture and restore ([GREP-1020](https://github.com/ai-dynamo/grove/issues/1020))
