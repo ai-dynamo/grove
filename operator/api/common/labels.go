@@ -62,8 +62,6 @@ const (
 	// resource's pod template is unchanged. It is not propagated to Pods because existing Pod labels are not
 	// synchronized when only the parent resource's revision changes.
 	LabelPodCliqueSetRevision = "grove.io/podcliqueset-revision"
-	// LabelControllerRevisionDataHash records the hash used to name a ControllerRevision.
-	LabelControllerRevisionDataHash = "controller.kubernetes.io/hash"
 	// LabelSchedulerName is a label on PodGang that indicates which scheduler backend should sync this PodGang.
 	LabelSchedulerName = "grove.io/scheduler-name"
 )
@@ -111,6 +109,8 @@ const (
 	// LabelComponentNameResourceClaim is the label key representing the component name
 	// for a DRA ResourceClaim managed by the resource sharing subsystem.
 	LabelComponentNameResourceClaim = "resource-claim"
+	// LabelComponentNameControllerRevision identifies ControllerRevision resources managed for a PodCliqueSet.
+	LabelComponentNameControllerRevision = "pcs-controller-revision"
 )
 
 // GetDefaultLabelsForPodCliqueSetManagedResources gets the default labels for resources managed by PodCliqueSet.

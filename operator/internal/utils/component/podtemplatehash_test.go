@@ -15,6 +15,7 @@
 package component
 
 import (
+	"fmt"
 	"testing"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
@@ -406,7 +407,5 @@ func storeRevision(t *testing.T, pcs *grovecorev1beta1.PodCliqueSet, number int6
 	t.Helper()
 	data, err := controllerrevision.EncodeTemplate(&pcs.Spec.Template)
 	require.NoError(t, err)
-	revision := controllerrevision.Build(pcs, data, number, 0)
-	revision.UID = uuid.NewUUID()
-	return revision
+	return testutils.NewControllerRevision(fmt.Sprintf("%s-rev-%d", pcs.Name, number), pcs, data, number)
 }

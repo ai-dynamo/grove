@@ -49,7 +49,7 @@ const (
 	// metadata, but the referenced ControllerRevision could not be resolved from controllerRevisions (for
 	// example, deleted or missing its generation-hash annotation on a legacy PodClique without
 	// Status.CurrentRevision). Grove falls back to best-effort recomputation instead of returning an error so
-	// updates are not deadlocked; if hash computation changed since the Pods were created, this fallback can
+	// updates are not deadlocked. If hash computation changed since the Pods were created, this fallback can
 	// replace Pods that already run the target template.
 	PodTemplateHashReasonHistoryUnavailableFallback PodTemplateHashResolutionReason = "HistoryUnavailableFallback"
 )

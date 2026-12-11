@@ -22,6 +22,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	testingclock "k8s.io/utils/clock/testing"
 )
 
 func TestControllerRevisionsExpectations(t *testing.T) {
@@ -70,14 +71,14 @@ func TestControllerRevisionsExpectations(t *testing.T) {
 	})
 
 	t.Run("expires after TTL to prevent livelock when delete event is missed", func(t *testing.T) {
-		now := time.Unix(1000, 0).UTC()
-		exp := ControllerRevisions{now: func() time.Time { return now }}
+		fakeClock := testingclock.NewFakeClock(time.Unix(1000, 0).UTC())
+		exp := ControllerRevisions{clock: fakeClock}
 		exp.Record(pcsMeta, "pcs-abc", types.UID("rev-uid"), 1)
 
-		now = now.Add(defaultControllerRevisionExpectationTTL)
+		fakeClock.Step(defaultControllerRevisionExpectationTTL)
 		assert.False(t, exp.ClearIfSatisfied(pcsMeta, nil))
 
-		now = now.Add(time.Second)
+		fakeClock.Step(time.Second)
 		assert.True(t, exp.ClearIfSatisfied(pcsMeta, nil))
 		assert.True(t, exp.ClearIfSatisfied(pcsMeta, nil), "expired expectation is removed")
 	})

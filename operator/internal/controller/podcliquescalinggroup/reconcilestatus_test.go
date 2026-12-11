@@ -1328,8 +1328,7 @@ func TestReconcileStatusRetainedPodTemplateHash(t *testing.T) {
 		Build()
 	data, err := controllerrevision.EncodeTemplate(&pcs.Spec.Template)
 	require.NoError(t, err)
-	rev := controllerrevision.Build(pcs, data, 1, 0)
-	rev.UID = uuid.NewUUID()
+	rev := testutils.NewControllerRevision("pcs-rev-1", pcs, data, 1)
 	pcs.Status.UpdateRevision = rev.Name
 
 	pcsg := testutils.NewPodCliqueScalingGroupBuilder("test-pcs-0-sg", "test-ns", "test-pcs", 0).

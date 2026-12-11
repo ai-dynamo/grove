@@ -55,6 +55,8 @@ const (
 	// AnnotationPodCliqueScalingGroupPodIndexOffset stores the first group-wide pod index assigned to a PodClique.
 	// It is internal coordination state between Grove reconcilers and is not propagated to Pods.
 	AnnotationPodCliqueScalingGroupPodIndexOffset = "grove.io/podcliquescalinggroup-pod-index-offset"
+	// AnnotationPodCliqueSetGenerationHash records the PCS generation hash associated with a ControllerRevision.
+	AnnotationPodCliqueSetGenerationHash = "grove.io/podcliqueset-generation-hash"
 )
 
 // Constants for Grove environment variables

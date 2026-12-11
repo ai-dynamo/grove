@@ -16,10 +16,12 @@ package podcliquesetreplica
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
+	apiconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/sync"
 	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
@@ -30,6 +32,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -365,10 +368,16 @@ func TestPreparePCSGenerationChangeWithRevisions(t *testing.T) {
 func TestPreparePCSGenerationChangeRollbackReusesGeneration(t *testing.T) {
 	r, pcs := newRevisionedPCS(t)
 	originalRevision := pcs.Status.UpdateRevision
-	originalGeneration := *pcs.Status.CurrentGenerationHash
+	originalGeneration := "previous-build-generation-hash"
+	pcs.Status.CurrentGenerationHash = new(originalGeneration)
+	revisions, err := controllerrevision.ListOwned(t.Context(), r.client, pcs)
+	require.NoError(t, err)
+	require.Len(t, revisions, 1)
+	revisions[0].Annotations[apiconstants.AnnotationPodCliqueSetGenerationHash] = originalGeneration
+	require.NoError(t, r.client.Update(t.Context(), &revisions[0]))
 
 	pcs.Spec.Template.Cliques[0].Spec.PodSpec.Containers[0].Image = "main:v2"
-	_, err := r.preparePCSGenerationChange(t.Context(), pcs, ensureRevisionState(t, r.client, pcs), metav1.NewTime(time.Unix(100, 0).UTC()))
+	_, err = r.preparePCSGenerationChange(t.Context(), pcs, ensureRevisionState(t, r.client, pcs), metav1.NewTime(time.Unix(100, 0).UTC()))
 	require.NoError(t, err)
 	require.NotEqual(t, originalGeneration, *pcs.Status.CurrentGenerationHash)
 
@@ -441,17 +450,33 @@ func ensureRevisionState(t *testing.T, cl client.Client, pcs *grovecorev1beta1.P
 	return ensureRevisionStateWithHash(t, cl, pcs, combinedHash)
 }
 
+// ensureRevisionStateWithHash supplies prepared history fixtures; revision creation
+// and rollback renumbering are tested in the ControllerRevision component.
 func ensureRevisionStateWithHash(t *testing.T, cl client.Client, pcs *grovecorev1beta1.PodCliqueSet, generationHash string) *pcssync.State {
 	t.Helper()
 	controllerRevisions, err := controllerrevision.ListOwned(t.Context(), cl, pcs)
 	require.NoError(t, err)
-	target, _, err := controllerrevision.EnsureForTemplate(t.Context(), cl, pcs, controllerRevisions, func(string) string { return generationHash })
+	normalizedTemplate := controllerrevision.NormalizeTemplate(&pcs.Spec.Template)
+	for i := range controllerRevisions {
+		storedTemplate, err := controllerrevision.Template(&controllerRevisions[i])
+		require.NoError(t, err)
+		if apiequality.Semantic.DeepEqual(storedTemplate, normalizedTemplate) {
+			return &pcssync.State{
+				TargetRevision:      &controllerRevisions[i],
+				ControllerRevisions: controllerRevisions,
+			}
+		}
+	}
+
+	data, err := controllerrevision.EncodeTemplate(&pcs.Spec.Template)
 	require.NoError(t, err)
-	controllerRevisions, err = controllerrevision.ListOwned(t.Context(), cl, pcs)
-	require.NoError(t, err)
+	number := int64(len(controllerRevisions) + 1)
+	target := testutils.NewControllerRevision(fmt.Sprintf("%s-rev-%d", pcs.Name, number), pcs, data, number)
+	target.Annotations = map[string]string{apiconstants.AnnotationPodCliqueSetGenerationHash: generationHash}
+	require.NoError(t, cl.Create(t.Context(), target))
 	return &pcssync.State{
 		TargetRevision:      target,
-		ControllerRevisions: controllerRevisions,
+		ControllerRevisions: append(controllerRevisions, *target),
 	}
 }
 

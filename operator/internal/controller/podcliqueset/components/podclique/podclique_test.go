@@ -1511,9 +1511,7 @@ func newCoherentUpdateFixture(t *testing.T) coherentUpdateFixture {
 	storeRevision := func(number int64) *appsv1.ControllerRevision {
 		data, err := controllerrevision.EncodeTemplate(&pcs.Spec.Template)
 		require.NoError(t, err)
-		revision := controllerrevision.Build(pcs, data, number, 0)
-		revision.UID = uuid.NewUUID()
-		return revision
+		return testutils.NewControllerRevision(fmt.Sprintf("%s-rev-%d", pcs.Name, number), pcs, data, number)
 	}
 	oldRevision := storeRevision(1)
 	for _, clique := range pcs.Spec.Template.Cliques {

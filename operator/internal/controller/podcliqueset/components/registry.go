@@ -55,7 +55,7 @@ func CreateOperatorRegistry(mgr manager.Manager,
 	controllerRevisionExpectations *pcsexpectations.ControllerRevisions) component.OperatorRegistry[v1beta1.PodCliqueSet, pcssync.State, pcssync.Result] {
 	cl := mgr.GetClient()
 	reg := component.NewOperatorRegistry[v1beta1.PodCliqueSet, pcssync.State, pcssync.Result]()
-	reg.Register(component.KindControllerRevision, pcsrevision.New(cl, controllerRevisionExpectations))
+	reg.Register(component.KindControllerRevision, pcsrevision.New(cl, mgr.GetAPIReader(), controllerRevisionExpectations))
 	reg.Register(component.KindPodClique, podclique.New(cl, mgr.GetScheme(), eventRecorder), component.AsReplicaScoped())
 	reg.Register(component.KindHeadlessService, service.New(cl, mgr.GetScheme()), component.AsReplicaScoped())
 	reg.Register(component.KindRole, role.New(cl, mgr.GetScheme()))

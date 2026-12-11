@@ -22,6 +22,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/clock"
 )
 
 // defaultControllerRevisionExpectationTTL bounds how long a pending ControllerRevision expectation can wait
@@ -34,7 +35,7 @@ const defaultControllerRevisionExpectationTTL = 5 * time.Minute
 // It is safe for concurrent use and must not be copied after first use.
 type ControllerRevisions struct {
 	expectations sync.Map
-	now          func() time.Time
+	clock        clock.Clock
 }
 
 // Record stores the ControllerRevision name, UID, and revision number that must be observed through the
@@ -90,10 +91,10 @@ func (e *ControllerRevisions) Forget(pcsObjectMeta metav1.ObjectMeta) {
 }
 
 func (e *ControllerRevisions) currentTime() time.Time {
-	if e.now != nil {
-		return e.now()
+	if e.clock != nil {
+		return e.clock.Now()
 	}
-	return time.Now()
+	return clock.RealClock{}.Now()
 }
 
 // controllerRevisionExpectation is an immutable snapshot. Pointer identity prevents acknowledging an older
