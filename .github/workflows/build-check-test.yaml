@@ -57,7 +57,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v4
         with:
-          go-version: "1.26.10"
+          go-version: "1.26.11"
           cache: true
           cache-dependency-path: |
             operator/go.sum
@@ -75,7 +75,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v4
         with:
-          go-version: "1.26.10"
+          go-version: "1.26.11"
           cache: true
           cache-dependency-path: operator/go.sum
       - name: build-operator
@@ -89,7 +89,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v4
         with:
-          go-version: "1.26.10"
+          go-version: "1.26.11"
           cache: true
           cache-dependency-path: operator/go.sum
       - name: check
@@ -123,6 +123,8 @@ jobs:
             test_pattern: "^Test_PCSS"
           - test_name: rolling_updates
             test_pattern: "^Test_RU"
+          - test_name: replica_recreation
+            test_pattern: "^Test_RR"
           - test_name: ondelete_updates
             test_pattern: "^Test_OD"
           - test_name: coherent_updates
@@ -159,6 +161,8 @@ jobs:
           - test_name: kueue_update
             test_pattern: "^Test_KueueUpdate"
             make_target: "run-e2e-kueue-full"
+          - test_name: kai_backend_upgrade
+            make_target: "run-kai-backend-upgrade-e2e"
     name: E2E - ${{ matrix.test_name }}
     steps:
       # print runner specs so we have a record in case of failures
@@ -222,6 +226,7 @@ jobs:
           - test_name: gang_termination
           - test_name: pcs_scaling
           - test_name: rolling_updates
+          - test_name: replica_recreation
           - test_name: coherent_updates
           - test_name: ondelete_updates
           - test_name: startup_ordering
@@ -237,6 +242,7 @@ jobs:
           - test_name: version_downgrade
           - test_name: kueue
           - test_name: kueue_update
+          - test_name: kai_backend_upgrade
     name: E2E - ${{ matrix.test_name }}
     steps:
       - name: Skip E2E (no relevant changes)

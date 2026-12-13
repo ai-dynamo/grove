@@ -73,6 +73,7 @@ func ResourceSharersFromPCLQ(specs []grovecorev1beta1.ResourceSharingSpec) []Res
 
 // EnsureResourceClaim ensures a ResourceClaim exists with the given spec, labels, and owner.
 // ResourceClaim.spec is immutable in Kubernetes, so existing claims only get metadata updates.
+// Existing claims are updated only if they are non-terminating and controlled by the supplied owner's UID.
 func EnsureResourceClaim(
 	ctx context.Context,
 	cl client.Client,
@@ -111,6 +112,24 @@ func EnsureResourceClaim(
 	} else if err != nil {
 		return err
 	}
+
+	// SetControllerReference can replace the UID of a same-name controller.
+	// Check ownership before changing any metadata.
+	if !metav1.IsControlledBy(rc, owner) {
+		return fmt.Errorf(
+			"existing ResourceClaim %v is not controlled by owner %v with UID %q",
+			client.ObjectKeyFromObject(rc),
+			client.ObjectKey{Namespace: owner.GetNamespace(), Name: owner.GetName()},
+			owner.GetUID(),
+		)
+	}
+	if rc.DeletionTimestamp != nil {
+		return fmt.Errorf(
+			"existing ResourceClaim %v is terminating",
+			client.ObjectKeyFromObject(rc),
+		)
+	}
+
 	// RC already exists — only update metadata (labels, owner reference).
 	// ResourceClaim.spec is immutable in Kubernetes; never attempt to patch it.
 	rc.Labels = lo.Assign(rc.Labels, labels)

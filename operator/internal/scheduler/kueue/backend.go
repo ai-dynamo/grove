@@ -54,6 +54,7 @@ const (
 	podFinalizer                      = "kueue.x-k8s.io/managed"
 	podSetRequiredTopologyAnnotation  = "kueue.x-k8s.io/podset-required-topology"
 	podSetPreferredTopologyAnnotation = "kueue.x-k8s.io/podset-preferred-topology"
+	podSetUnconstrainedAnnotation     = "kueue.x-k8s.io/podset-unconstrained-topology"
 	roleHashAnnotation                = "kueue.x-k8s.io/role-hash"
 	isGroupWorkloadAnnotation         = "kueue.x-k8s.io/is-group-workload"
 	// priorityClassLabel on a PodCliqueSet names the Kueue WorkloadPriorityClass of its Workloads. Grove mirrors
@@ -142,6 +143,8 @@ func (b *schedulerBackend) SyncPodGang(ctx context.Context, podGang *groveschedu
 // PodGangs that podGang depends on are scheduled. An existing Workload that is no longer usable (Finished, or
 // deactivated by Kueue) is deleted and rebuilt from scratch instead of repaired in place, since Kueue Workload
 // podSets are immutable once admitted. A usable Workload only has its priority class kept in step with the PodGang.
+// A Workload of the same name that podGang does not own belongs to an earlier PodGang of that name and is left to
+// garbage collection (see workloadOwnedByPodGang).
 // Grove has no watch on Workloads, so PreparePod also calls this for every Pod it prepares. It returns an
 // error, so the caller requeues, while the old Workload is still being deleted.
 //
@@ -153,11 +156,15 @@ func (b *schedulerBackend) ensureWorkload(ctx context.Context, podGang *grovesch
 	err := reader.Get(ctx, client.ObjectKey{Namespace: podGang.Namespace, Name: podGang.Name}, existing)
 	switch {
 	case err == nil:
+		usable, err := workloadUsableBy(existing, podGang)
+		if err != nil {
+			return err
+		}
+		if usable {
+			return b.syncWorkloadPriorityClass(ctx, existing, podGang)
+		}
 		if existing.DeletionTimestamp != nil {
 			return fmt.Errorf("prebuilt kueue Workload %s/%s is still being deleted", podGang.Namespace, podGang.Name)
-		}
-		if !workloadNeedsReplacement(existing) {
-			return b.syncWorkloadPriorityClass(ctx, existing, podGang)
 		}
 		// The preconditions keep a stale read from deleting a replacement that another caller already created.
 		preconditions := client.Preconditions{UID: &existing.UID, ResourceVersion: &existing.ResourceVersion}
@@ -197,7 +204,11 @@ func (b *schedulerBackend) ensureWorkload(ctx context.Context, podGang *grovesch
 		if err := b.directReader.Get(ctx, client.ObjectKeyFromObject(workload), current); err != nil {
 			return fmt.Errorf("failed to get prebuilt kueue Workload %s/%s: %w", podGang.Namespace, podGang.Name, err)
 		}
-		if current.DeletionTimestamp != nil || workloadNeedsReplacement(current) {
+		usable, err := workloadUsableBy(current, podGang)
+		if err != nil {
+			return err
+		}
+		if !usable {
 			return fmt.Errorf("prebuilt kueue Workload %s/%s is still being replaced", podGang.Namespace, podGang.Name)
 		}
 		log.FromContext(ctx).V(4).Info("Prebuilt Kueue Workload already recreated by a concurrent caller", "workload", client.ObjectKeyFromObject(workload))
@@ -205,6 +216,26 @@ func (b *schedulerBackend) ensureWorkload(ctx context.Context, podGang *grovesch
 	}
 	log.FromContext(ctx).Info("Created prebuilt Kueue Workload", "workload", client.ObjectKeyFromObject(workload))
 	return nil
+}
+
+// workloadOwnedByPodGang reports whether wl was created for this incarnation of podGang. A scaled-in PodGang can be
+// recreated under the same name while its Workload is still alive: Kueue adds the admitted Pods as owners, so
+// garbage collection removes only the deleted PodGang's owner reference and keeps the Workload until those Pods are
+// gone. Matching on the UID keeps the recreated PodGang from adopting that Workload and its admission.
+func workloadOwnedByPodGang(wl *kueuev1beta2.Workload, podGang *groveschedulerv1alpha1.PodGang) bool {
+	return slices.ContainsFunc(wl.OwnerReferences, func(ref metav1.OwnerReference) bool { return ref.UID == podGang.UID })
+}
+
+// workloadUsableBy reports whether wl, the Workload found under podGang's name, can serve podGang as it is. It is false
+// while wl is being deleted or needs replacement (see workloadNeedsReplacement). It returns an error, so the caller
+// requeues, while wl belongs to an earlier PodGang of the same name: Grove neither uses nor deletes that Workload, and
+// leaves it to garbage collection, which removes it once the Pods it admitted are gone. Ownership is checked first so
+// that such a Workload is never deleted as stale.
+func workloadUsableBy(wl *kueuev1beta2.Workload, podGang *groveschedulerv1alpha1.PodGang) (bool, error) {
+	if !workloadOwnedByPodGang(wl, podGang) {
+		return false, fmt.Errorf("prebuilt kueue Workload %s/%s is not owned by PodGang UID %s; waiting for the Workload of an earlier PodGang of the same name to be garbage collected", podGang.Namespace, podGang.Name, podGang.UID)
+	}
+	return wl.DeletionTimestamp == nil && !workloadNeedsReplacement(wl), nil
 }
 
 // workloadNeedsReplacement reports whether wl is permanently unusable and must be deleted and rebuilt.
@@ -264,8 +295,15 @@ func (b *schedulerBackend) buildPrebuiltWorkload(ctx context.Context, pcs *grove
 		}
 		if topologyRequest != nil {
 			podSet.TopologyRequest = topologyRequest.request
+		} else if cliqueTemplate.Annotations[podSetUnconstrainedAnnotation] == "true" {
+			// Kueue derives this request from the Pod annotation only for Workloads it builds itself.
+			podSet.TopologyRequest = &kueuev1beta2.PodSetTopologyRequest{Unconstrained: ptr.To(true)}
+			podSet.Template.Annotations = map[string]string{podSetUnconstrainedAnnotation: "true"}
 		}
 		podSets = append(podSets, podSet)
+	}
+	if ptr.Deref(b.config.EnablePodSetGroupTopology, false) {
+		applyTopologyGroups(ctx, podGang, podSets)
 	}
 	// Kueue checks a prebuilt Workload against its pods' PodSets sorted by name, and finishes it as OutOfSync
 	// if the Workload lists them in another order.
@@ -609,6 +647,11 @@ func (b *schedulerBackend) ValidatePodCliqueSet(_ context.Context, pcs *grovecor
 	if len(bothRequiredAndPreferredCliques) > 0 {
 		return fmt.Errorf("kueue backend does not support a PodClique resolving both a required and a preferred topology domain because Kueue rejects a pod with more than one topology annotation, but the following resolve both: %s", strings.Join(bothRequiredAndPreferredCliques, ", "))
 	}
+
+	// With enablePodSetGroupTopology, a required group constraint is honoured as one group or rejected.
+	if errs, _ := b.checkTopologyGroups(pcs, opts...); len(errs) > 0 {
+		return fmt.Errorf("kueue backend with enablePodSetGroupTopology enabled cannot honour a required PodCliqueScalingGroup topology constraint: %s", strings.Join(errs, "; "))
+	}
 	return nil
 }
 
@@ -670,7 +713,8 @@ func (b *schedulerBackend) ValidatePodCliqueScale(_ context.Context, oldReplicas
 
 func defaultConfig() configv1beta1.KueueSchedulerConfiguration {
 	return configv1beta1.KueueSchedulerConfiguration{
-		UnderlyingSchedulerName: string(configv1beta1.SchedulerNameKube),
+		UnderlyingSchedulerName:   string(configv1beta1.SchedulerNameKube),
+		EnablePodSetGroupTopology: ptr.To(false),
 	}
 }
 
@@ -678,6 +722,9 @@ func withDefaults(cfg configv1beta1.KueueSchedulerConfiguration) configv1beta1.K
 	defaults := defaultConfig()
 	if cfg.UnderlyingSchedulerName == "" {
 		cfg.UnderlyingSchedulerName = defaults.UnderlyingSchedulerName
+	}
+	if cfg.EnablePodSetGroupTopology == nil {
+		cfg.EnablePodSetGroupTopology = defaults.EnablePodSetGroupTopology
 	}
 	return cfg
 }

@@ -41,17 +41,15 @@ func IsStandalonePCLQ(pclq *grovecorev1beta1.PodClique) bool {
 		controllerRef.Kind == constants.KindPodCliqueSet
 }
 
-// GetPCLQsByOwner retrieves PodClique objects that are owned by the specified owner kind and object key, and match the provided selector labels.
-func GetPCLQsByOwner(ctx context.Context, cl client.Client, ownerKind string, ownerObjectKey client.ObjectKey, selectorLabels map[string]string) ([]grovecorev1beta1.PodClique, error) {
-	pclqs, err := ListPCLQsMatchingLabels(ctx, cl, ownerObjectKey.Namespace, selectorLabels)
+// GetPCLQsByOwner returns label-matching PodCliques controlled by the owner's UID.
+// ownerObjectMeta must include the existing owner's API-server-assigned UID.
+func GetPCLQsByOwner(ctx context.Context, cl client.Client, ownerObjectMeta metav1.ObjectMeta, selectorLabels map[string]string) ([]grovecorev1beta1.PodClique, error) {
+	pclqs, err := ListPCLQsMatchingLabels(ctx, cl, ownerObjectMeta.Namespace, selectorLabels)
 	if err != nil {
-		return pclqs, err
+		return nil, err
 	}
 	filteredPCLQs := lo.Filter(pclqs, func(pclq grovecorev1beta1.PodClique, _ int) bool {
-		if len(pclq.OwnerReferences) == 0 {
-			return false
-		}
-		return pclq.OwnerReferences[0].Kind == ownerKind && pclq.OwnerReferences[0].Name == ownerObjectKey.Name
+		return metav1.IsControlledBy(&pclq, &ownerObjectMeta)
 	})
 	return filteredPCLQs, nil
 }

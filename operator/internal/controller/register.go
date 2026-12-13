@@ -40,18 +40,26 @@ func RegisterControllers(mgr ctrl.Manager, config *configv1beta1.OperatorConfigu
 	if err := componentutils.RegisterPodControllerUIDIndex(context.Background(), mgr.GetFieldIndexer()); err != nil {
 		return err
 	}
-	pcsReconciler := podcliqueset.NewReconciler(mgr, config.Controllers.PodCliqueSet, config.TopologyAwareScheduling, config.Network, schedRegistry)
-	if err := pcsReconciler.RegisterWithManager(mgr); err != nil {
-		return err
-	}
 	pclqReconciler, err := podclique.NewReconciler(mgr, config.Controllers.PodClique, schedRegistry)
 	if err != nil {
+		return err
+	}
+	pcsgReconciler := podcliquescalinggroup.NewReconciler(mgr, config.Controllers.PodCliqueScalingGroup)
+	pcsReconciler := podcliqueset.NewReconciler(
+		mgr,
+		config.Controllers.PodCliqueSet,
+		config.TopologyAwareScheduling,
+		config.Network,
+		schedRegistry,
+		pcsgReconciler.GetPCSReplicaResourceObserver(),
+		pclqReconciler.GetPCSReplicaResourceObserver(),
+	)
+	if err := pcsReconciler.RegisterWithManager(mgr); err != nil {
 		return err
 	}
 	if err := pclqReconciler.RegisterWithManager(mgr); err != nil {
 		return err
 	}
-	pcsgReconciler := podcliquescalinggroup.NewReconciler(mgr, config.Controllers.PodCliqueScalingGroup)
 	if err := pcsgReconciler.RegisterWithManager(mgr); err != nil {
 		return err
 	}
