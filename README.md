@@ -6,7 +6,7 @@
 
 **One workload API. Any AI workload. Pluggable schedulers.**
 
-Grove is a Kubernetes API for running multi-pod AI workloads, such as disaggregated inference, distributed training, and RL pipelines, as one unit. You describe every component of the system in a single custom resource, and Grove schedules, starts, scales, and places those components together. Inference runs on Grove today; training and RL support is in progress.
+Grove is a Kubernetes API for running multi-pod AI workloads, such as disaggregated inference, distributed training, and RL pipelines, as one unit. You describe every component of the system in a single custom resource, and Grove schedules, starts, scales, and places those components together. Inference runs on Grove today. Training and RL jobs that run to completion still need terminal states, termination, and restart policies, which are [in progress](#training-and-rl).
 
 Any framework can run its workloads on Grove, so platform teams support them all without writing scheduler-specific controllers.
 
@@ -86,8 +86,8 @@ You choose the scheduler per PodCliqueSet with `podSpec.schedulerName`. KAI Sche
 ## Example Use Cases
 
 - **Multi-node, disaggregated inference for large models** ***(Dynamo, llm-d, SGLang, vLLM, etc.)***: [Visualization](docs/assets/multinode-disaggregated.excalidraw.png)
-- **Distributed training** *(work in progress)* ***(Kubeflow Trainer, Megatron-LM, PyTorch Distributed, etc.)***
-- **RL and hybrid training/serving pipelines** *(work in progress)* ***(Ray, verl, etc.)***
+- **Distributed training** ***(Kubeflow Trainer, Megatron-LM, PyTorch Distributed, etc.)***: work in progress, see the [roadmap](#training-and-rl)
+- **RL and hybrid training/serving pipelines** ***(Ray, verl, etc.)***: work in progress, see the [roadmap](#training-and-rl)
 - **Single-node, disaggregated inference**: [Visualization](docs/assets/singlenode-disaggregated.excalidraw.png)
 - **Agentic pipelines of models**: [Visualization](docs/assets/agentic-pipeline.excalidraw.png)
 - **Aggregated single-node or single-accelerator inference**: [Visualization](docs/assets/singlenode-aggregated.excalidraw.png)
@@ -122,7 +122,7 @@ Change and resize running workloads without breaking the gangs they depend on.
 
 ### Training and RL
 
-Run training jobs and mixed training/serving pipelines on the same primitives as inference.
+Run training jobs and mixed training/serving pipelines on the same primitives as inference. Gang scheduling, startup ordering, and placement already apply to these pods; what is missing is the job lifecycle.
 
 - 🚧 Terminal states, termination, and restart policies ([#397](https://github.com/ai-dynamo/grove/issues/397), [GREP-0877](https://github.com/ai-dynamo/grove/pull/878))
 - 🔭 Integrations with Ray, Kubeflow Trainer, and RL frameworks
