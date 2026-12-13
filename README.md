@@ -6,7 +6,7 @@
 
 **One workload API. Any AI workload. Pluggable schedulers.**
 
-Grove is a Kubernetes API for running multi-pod AI workloads, such as disaggregated inference, distributed training, and RL pipelines (training and RL in progress), as one unit. You describe every component of the system in a single custom resource, and Grove schedules, starts, scales, and places those components together.
+Grove is a Kubernetes API for running multi-pod AI workloads, such as disaggregated inference, distributed training, and RL pipelines, as one unit. You describe every component of the system in a single custom resource, and Grove schedules, starts, scales, and places those components together. Inference runs on Grove today; training and RL support is in progress.
 
 Any framework can run its workloads on Grove, so platform teams support them all without writing scheduler-specific controllers.
 
@@ -63,13 +63,13 @@ cliques:
   - name: prefill-leader
     spec:
       replicas: 1
-      podSpec: ...                    # a full node each
+      podSpec: ...
   - name: prefill-worker
     spec:
       replicas: 4
       minAvailable: 4                 # all four workers, or none of them
       startsAfter: [prefill-leader]   # workers start once the leader is Ready
-      podSpec: ...
+      podSpec: ...                    # a full node each
 podCliqueScalingGroups:
   - name: prefill                     # one instance = 1 leader + 4 workers, scaled as a unit
     cliqueNames: [prefill-leader, prefill-worker]
@@ -79,7 +79,7 @@ podCliqueScalingGroups:
       pack: {required: rack}          # each instance's pods share a rack
 ```
 
-You choose the scheduler per PodCliqueSet with `podSpec.schedulerName`. KAI Scheduler and Volcano place each PodGang all-or-nothing. Kueue admits each PodGang all-or-nothing, then the default scheduler places its pods. The default scheduler on its own places pods one at a time, with Kubernetes workload-aware scheduling in progress ([GREP-531](docs/proposals/531-default-scheduler-hierarchical-scheduling/README.md)). **→ [How Grove schedules a multi-node workload](docs/user-guide/01_core-concepts/how-grove-schedules.md)** builds this spec one requirement at a time and compares the backends.
+You choose the scheduler per PodCliqueSet with `podSpec.schedulerName`. KAI Scheduler and Volcano place each PodGang all-or-nothing. Kueue admits each PodGang all-or-nothing, then the default scheduler places its pods. The default scheduler on its own places pods one at a time; gang scheduling there, through Kubernetes workload-aware scheduling, is in progress ([GREP-531](docs/proposals/531-default-scheduler-hierarchical-scheduling/README.md)). **→ [How Grove schedules a multi-node workload](docs/user-guide/01_core-concepts/how-grove-schedules.md)** builds this spec one requirement at a time and compares the backends.
 
 **→ [Core Concepts tutorial](docs/user-guide/01_core-concepts/01_overview.md)** · **→ [API Reference](docs/api-reference/operator-api.md)** · **→ [More samples](operator/samples)**
 
