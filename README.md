@@ -14,10 +14,10 @@ Any framework can run its workloads on Grove, so platform teams support them all
 
 Kubernetes schedules and scales individual pods. AI workloads need more:
 
-- **Multi-pod scaling units** - A model instance or training job can span many pods and nodes. Grove scales it as one unit, at every level.
-- **Hierarchical gang scheduling** - The pods a workload needs are placed together or not at all, so partial placements don't sit idle or deadlock. This holds from a leader/worker group up to a full inference pipeline or training job.
-- **Startup ordering** - Components start only once the ones they depend on are ready, such as workers before an MPI leader.
-- **Topology-aware placement** - Tightly coupled pods land in the same rack, zone, or interconnect domain. Grove can also set up multi-node NVLink for workloads that opt in.
+- **Multi-pod scaling units** - A model instance or training job can span many pods and nodes. Grove scales at each level: individual PodCliques, coupled scaling groups, or full PodCliqueSet replicas.
+- **Hierarchical gang scheduling** - Required pods are placed together or not at all, so partial placements don't sit idle or deadlock. This holds at every level, from a leader/worker group up to a full disaggregated pipeline (at least one prefill and one decode instance) or training job.
+- **Startup ordering** - Components start only once the ones they depend on are ready, such as a leader before its workers or workers before an MPI leader.
+- **Topology-aware placement** - Tightly coupled pods land in the same NVLink domain, rack, or zone to minimize communication overhead. Grove can also set up multi-node NVLink for workloads that opt in.
 - **Your choice of scheduler** - Gangs are scheduler-neutral `PodGang` resources. KAI Scheduler, Volcano, and Kueue backends ship today, with Kubernetes workload-aware scheduling and more on the [roadmap](#roadmap).
 
 ## Install
@@ -49,10 +49,10 @@ Grove adds four concepts to Kubernetes:
 
 | Concept | What it is |
 | :--- | :--- |
-| [PodCliqueSet](operator/api/core/v1beta1/podcliqueset.go) | The top-level resource. It describes a whole multi-pod system, such as an inference stack or a training job, and is scaled by copying the whole system. |
+| [PodCliqueSet](operator/api/core/v1beta1/podcliqueset.go) | The top-level resource. It describes a whole multi-pod system, such as an inference stack or a training job, and scales by replicating the system with topology-aware spread for availability. |
 | [PodClique](operator/api/core/v1beta1/podclique.go) | A group of pods with one role, such as frontend, leader, or worker. Each clique has its own pod spec, replica count, and startup dependencies. |
 | [PodCliqueScalingGroup](operator/api/core/v1beta1/scalinggroup.go) | A set of cliques that scale together as one unit, such as a prefill leader and its workers. |
-| [PodGang](scheduler/api/core/v1alpha1/podgang.go) | The unit Grove hands to the scheduler: pods that must be placed together or not at all. Grove creates PodGangs for you from the other three. |
+| [PodGang](scheduler/api/core/v1alpha1/podgang.go) | The scheduler-facing gang unit: a collection of pod groups, each with a guaranteed minimum replica count (`minAvailable`) placed all-or-nothing. Grove generates PodGangs from the other three resources. |
 
 For example, say you're deploying a multi-node disaggregated inference stack. The model is too large for one node, so each prefill instance runs as one leader and four workers. Those five pods have to be placed together, start in order (leader first), sit on the same rack, and scale as one unit. Here is how the prefill part of that stack looks in a PodCliqueSet:
 

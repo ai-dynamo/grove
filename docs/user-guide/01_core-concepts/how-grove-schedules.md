@@ -40,14 +40,14 @@ spec:
             ...
 ```
 
-**The leader should start only after its workers are ready.** Set the startup order between cliques. The leader's pods are scheduled with the rest of the gang; its containers wait for the workers.
+**The workers should start only after their leader is ready.** Set the startup order between cliques. The workers' pods are scheduled with the rest of the gang; their containers wait for the leader.
 
 ```yaml
     cliqueStartupType: CliqueStartupTypeExplicit
     cliques:
-      - name: prefill-leader
+      - name: prefill-worker
         spec:
-          startsAfter: [prefill-worker]
+          startsAfter: [prefill-leader]
 ```
 
 **You need more prefill instances, and each one is five pods.** Scaling the worker clique alone would break the one-leader-to-four-workers ratio. A PodCliqueScalingGroup bundles the two cliques, so each replica is one complete instance. `minAvailable` on the group is how many instances the system needs to start; each extra instance gets its own PodGang, so it can be placed without waiting for the others.
@@ -116,27 +116,27 @@ spec:
               - name: frontend
                 image: my-frontend:latest
                 resources: {requests: {cpu: 500m}}   # CPU utilization autoscaling needs a CPU request
-      - name: prefill-worker
-        spec:
-          roleName: worker
-          replicas: 4
-          minAvailable: 4         # all 4 workers or none
-          podSpec:
-            schedulerName: kai-scheduler
-            containers:
-              - name: worker
-                image: my-engine:latest
-                resources: {limits: {nvidia.com/gpu: 8}}   # use your accelerator's resource name
       - name: prefill-leader
         spec:
           roleName: leader
           replicas: 1
           minAvailable: 1
-          startsAfter: [prefill-worker]   # the leader's containers start once its workers are Ready
           podSpec:
             schedulerName: kai-scheduler
             containers:
               - name: leader
+                image: my-engine:latest
+                resources: {limits: {nvidia.com/gpu: 8}}   # use your accelerator's resource name
+      - name: prefill-worker
+        spec:
+          roleName: worker
+          replicas: 4
+          minAvailable: 4         # all 4 workers or none
+          startsAfter: [prefill-leader]   # the workers' containers start once their leader is Ready
+          podSpec:
+            schedulerName: kai-scheduler
+            containers:
+              - name: worker
                 image: my-engine:latest
                 resources: {limits: {nvidia.com/gpu: 8}}   # use your accelerator's resource name
     podCliqueScalingGroups:
