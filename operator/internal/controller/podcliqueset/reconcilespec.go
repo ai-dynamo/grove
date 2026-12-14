@@ -61,6 +61,12 @@ func (r *Reconciler) reconcileSpec(ctx context.Context, logger logr.Logger, pcs 
 			return r.recordIncompleteReconcile(ctx, logger, pcs, &stepResult)
 		}
 	}
+	// Clear errors from earlier attempts after all spec reconciliation steps succeed.
+	if len(pcs.Status.LastErrors) > 0 {
+		if err := r.reconcileStatusRecorder.RecordErrors(ctx, pcs, nil); err != nil {
+			return ctrlcommon.ReconcileWithErrors("error clearing last errors", err)
+		}
+	}
 	logger.V(1).Info("Finished spec reconciliation flow", "PodCliqueSet", client.ObjectKeyFromObject(pcs))
 	return ctrlcommon.ContinueReconcile()
 }
