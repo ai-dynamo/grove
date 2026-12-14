@@ -12,10 +12,8 @@
   - [Limitations/Risks &amp; Mitigations](#limitationsrisks--mitigations)
 - [Design Details](#design-details)
   - [API Specification (<code>grove.io/v1beta1</code>)](#api-specification-groveiov1beta1)
-  - [Controller Configuration](#controller-configuration)
   - [Sharding, Naming, and Sizing](#sharding-naming-and-sizing)
-  - [Lifecycle, Labels, Annotations, GC, and RBAC](#lifecycle-labels-annotations-gc-and-rbac)
-  - [Startup Shard Size Migration](#startup-shard-size-migration)
+  - [Lifecycle, Labels, GC, and RBAC](#lifecycle-labels-gc-and-rbac)
   - [Validation and Extension Path](#validation-and-extension-path)
   - [Monitoring](#monitoring)
   - [Test Plan](#test-plan)
@@ -28,13 +26,13 @@
   - [Overloading <code>PodGangMap</code>](#overloading-podgangmap)
   - [One runtime-info object per replica](#one-runtime-info-object-per-replica)
   - [Finalizer-pinned child resources](#finalizer-pinned-child-resources)
-  - [Immutable per-<code>PodCliqueSet</code> <code>shardSize</code> pinning (without startup migration)](#immutable-per-podcliqueset-shardsize-pinning-without-startup-migration)
+  - [Configurable shard size with startup migration](#configurable-shard-size-with-startup-migration)
 - [Appendix](#appendix)
 <!-- /toc -->
 
 ## Summary
 
-This GREP introduces `PodCliqueSetRuntimeInfoShard` in `grove.io/v1beta1`, a sharded, lazily created Kubernetes Custom Resource for storing per-replica `PodCliqueSet` desired metadata (`Spec`) and controller-maintained runtime state (`Status`). Replica entries are partitioned across shards of configurable capacity (`controllers.podCliqueSet.runtimeInfoShardSize`, defaulting to `1,000` replicas per shard) with deterministic names, `OwnerReference`-based garbage collection, and an automatic leader-elected startup migrator that reshard-aligns existing `PodCliqueSet` shards whenever the configured shard size changes. Together, these provide a bounded, etcd-safe foundation that downstream features — such as per-replica revision pinning, scale-in deletion cost, and `v1beta2` per-replica restart/completion tracking (GREP-0877) — can extend additively without bloating `PodCliqueSet` objects or overloading `PodGangMap`.
+This GREP introduces `PodCliqueSetRuntimeInfoShard` in `grove.io/v1beta1`, a sharded, lazily created Kubernetes Custom Resource for storing per-replica `PodCliqueSet` desired metadata (`Spec`) and controller-maintained runtime state (`Status`). Replica entries are partitioned across shards of fixed capacity (`1,000` replicas per shard) with deterministic names and `OwnerReference`-based garbage collection, providing a bounded, etcd-safe foundation that downstream features — such as per-replica revision pinning, scale-in deletion cost, and `v1beta2` per-replica restart/completion tracking (GREP-0877) — can extend additively without bloating `PodCliqueSet` objects or overloading `PodGangMap`.
 
 ## Motivation
 
@@ -51,9 +49,8 @@ Introducing a dedicated, sharded `PodCliqueSetRuntimeInfoShard` resource in `gro
 ### Goals
 
 - Define the `PodCliqueSetRuntimeInfoShard` CRD in `grove.io/v1beta1` with minimal, extensible keyed sparse lists in both `Spec` (`ReplicaRuntimeInfos`) and `Status` (`ReplicaStates`), each keyed by replica `Index`.
-- Establish deterministic sharding with a startup-configurable shard size (`controllers.podCliqueSet.runtimeInfoShardSize`, defaulting to `1,000` replicas per shard) and deterministic naming (`<pcs-name>-runtime-shard-<shard-no>`) for direct `Get` lookups without label-selector list scans.
-- Automatically migrate all existing `PodCliqueSet` shards on the cluster at operator startup (under leader election, before controllers begin reconciling) whenever their recorded shard size differs from the configured `runtimeInfoShardSize`.
-- Define lazy shard creation, `OwnerReference`-based garbage collection, labels/annotations, RBAC, and validation invariants.
+- Establish deterministic sharding with a fixed shard size of `1,000` replicas per shard and deterministic naming (`<pcs-name>-runtime-shard-<shard-no>`) for direct `Get` lookups without label-selector list scans.
+- Define lazy shard creation, `OwnerReference`-based garbage collection, labels, RBAC, and validation invariants.
 - Provide a clean additive evolution path so future `v1beta1` features and `v1beta2` extensions (such as GREP-0877) can add fields to `PodCliqueSetReplicaRuntimeInfo` and `ReplicaRuntimeState` without breaking existing shard objects.
 
 ### Non-Goals
@@ -77,8 +74,7 @@ flowchart LR
 
 Key design properties:
 
-- **Configurable sharding read on startup:** Each shard covers a contiguous range of `shardSize` replica indices (`shard-0` covers `[0, shardSize - 1]`, `shard-1` covers `[shardSize, 2*shardSize - 1]`, and in general `shardNo = index / shardSize`). `shardSize` defaults to `1,000` and is configurable via `OperatorConfiguration` (`controllers.podCliqueSet.runtimeInfoShardSize`) and Helm `operator/charts/values.yaml`.
-- **Self-describing shards and automatic startup migration:** Every shard records the shard size it was materialized under in annotation `grove.io/runtime-info-shard-size`. On operator startup, after acquiring leader election and before controllers begin reconciling, Grove scans existing shards and losslessly migrates any `PodCliqueSet` whose shards do not match the configured `runtimeInfoShardSize`.
+- **Fixed-size deterministic sharding:** Each shard covers a contiguous range of `1,000` replica indices (`shard-0` covers `0..999`, `shard-1` covers `1000..1999`, and in general `shardNo = index / 1000`).
 - **Sparse lists with map semantics:** Both `spec.replicaRuntimeInfos` and `status.replicaStates` are sparse lists keyed by `index` (`+listType=map`, `+listMapKey=index`). Only replicas that actually carry metadata or state have an entry.
 - **Lazy creation:** A shard is created only when a controller or consumer has at least one non-empty entry to persist for that shard's index range. Workloads that do not use per-replica features create zero shard objects and incur zero extra API writes.
 - **Clean separation of `Spec` and `Status`:** `Spec` holds desired per-replica runtime metadata, while `Status` (served through the `/status` subresource) holds controller-maintained per-replica runtime state, avoiding optimistic-concurrency conflicts between desired metadata writes and controller status updates.
@@ -98,10 +94,8 @@ As an author of GREP-0877 (termination and restart policies), I want a shared, s
 
 | Risk | Mitigation |
 |---|---|
-| **Additional API objects in etcd.** Introducing a new CRD adds objects per `PodCliqueSet` when per-replica state is used. | Shards are created lazily only when an entry must be persisted (zero objects for workloads without per-replica metadata/state), hold up to `runtimeInfoShardSize` (`1,000` default) replicas per shard, and carry a controller `OwnerReference` for automatic garbage collection. |
-| **Operator rollout split-brain when changing `runtimeInfoShardSize`.** During a rolling upgrade of the Grove operator itself, an old operator pod and a new operator pod could temporarily coexist with different configured shard sizes. | Startup shard migration runs only after acquiring the leader election lease (`<-mgr.Elected()`) and strictly before `RegisterControllers` starts reconcilers, so old and new operator replicas never read or write conflicting shard layouts concurrently. |
-| **Operator crash mid-migration.** Overwriting shards in the wrong order during resharding could drop entries if the operator crashes midway. | The migrator writes target shards in a provably lossless order (descending `shardNo` when shrinking, ascending `shardNo` when growing), stamps `grove.io/runtime-info-shard-size` on each shard only after both `Spec` and `Status` are persisted, and fails closed if conflicting multi-hop unmigrated shard sizes are detected. |
-| **Startup latency on large clusters.** Migrating every `PodCliqueSet` on startup could delay controller readiness if done naively. | The migrator lists `PodCliqueSetRuntimeInfoShard` objects directly (`O(existing shards)` — an instant no-op when shards are already aligned or when lazy creation created zero shards) and migrates mismatched `PodCliqueSet`s with bounded concurrency. |
+| **Additional API objects in etcd.** Introducing a new CRD adds objects per `PodCliqueSet` when per-replica state is used. | Shards are created lazily only when an entry must be persisted (zero objects for workloads without per-replica metadata/state), hold up to `1,000` replicas per shard, and carry a controller `OwnerReference` for automatic garbage collection. |
+| **Fixed shard size of `1,000` replicas.** Future fields added to `PodCliqueSetReplicaRuntimeInfo` or `ReplicaRuntimeState` increase per-entry payload size. | Even with all `1,000` entries populated across both `Spec` and `Status` with anticipated `v1beta1` and `v1beta2` fields (revision, deletion cost, restart count/phase, terminal state, completion timestamp), serialized JSON stays roughly `200–300 KiB` — leaving generous headroom below etcd's `1.5 MiB` default object limit. Future schema additions are reviewed to preserve bounded entry size. |
 | **Concurrent updates to desired metadata and controller state.** Writing desired metadata and runtime status to the same object could cause resource-version conflicts. | `PodCliqueSetRuntimeInfoShard` enables `+kubebuilder:subresource:status` so `Spec` and `Status` are updated independently, and both slices declare `+listType=map` with `+listMapKey=index` for clean Server-Side Apply merging per replica index. |
 | **Unbounded shard retention after scale-in.** Scaling a `PodCliqueSet` down across shard boundaries could leave empty trailing shards behind. | Controllers prune entries for removed replica indices and delete any shard whose `spec.replicaRuntimeInfos` and `status.replicaStates` are both empty. |
 
@@ -190,8 +184,6 @@ metadata:
     app.kubernetes.io/part-of: my-pcs
     app.kubernetes.io/managed-by: grove-operator
     app.kubernetes.io/component: podcliqueset-runtime-info-shard
-  annotations:
-    grove.io/runtime-info-shard-size: "1000"
   ownerReferences:
     - apiVersion: grove.io/v1beta1
       kind: PodCliqueSet
@@ -207,149 +199,70 @@ status:
     - index: 0
 ```
 
-### Controller Configuration
-
-`shardSize` is configured as an operator startup option on `PodCliqueSetControllerConfiguration` in `operator/api/config/v1beta1/types.go` (with matching `v1alpha1` config conversion) and exposed via Helm in `operator/charts/values.yaml`:
-
-```go
-const (
-	// DefaultRuntimeInfoShardSize is the default number of replica indices per shard.
-	DefaultRuntimeInfoShardSize int32 = 1000
-	// MinRuntimeInfoShardSize is the minimum allowed shard size.
-	MinRuntimeInfoShardSize int32 = 1
-	// MaxRuntimeInfoShardSize bounds per-shard object size safely below etcd's 1.5 MiB limit.
-	MaxRuntimeInfoShardSize int32 = 2000
-)
-
-// PodCliqueSetControllerConfiguration defines the configuration for the PodCliqueSet controller.
-type PodCliqueSetControllerConfiguration struct {
-	// ConcurrentSyncs is the number of workers used for the controller to concurrently work on events.
-	// +optional
-	ConcurrentSyncs *int `json:"concurrentSyncs,omitempty"`
-	// RuntimeInfoShardSize is the number of replica indices stored per PodCliqueSetRuntimeInfoShard.
-	// Defaults to 1000. Valid range is [1, 2000]. Read once at operator startup.
-	// +optional
-	RuntimeInfoShardSize *int32 `json:"runtimeInfoShardSize,omitempty"`
-}
-```
-
-- **Defaulting (`operator/api/config/v1beta1/defaults.go`):** `SetDefaults_PodCliqueSetControllerConfiguration` sets `RuntimeInfoShardSize` to `1000` when nil.
-- **Validation (`operator/api/config/validation/validation.go`):** `validatePodCliqueSetControllerConfiguration` rejects values outside `[1, 2000]`. Failing validation aborts operator startup before any controller or migrator runs.
-- **Helm (`operator/charts/values.yaml`):** Exposes `config.controllers.podCliqueSet.runtimeInfoShardSize: 1000`.
-
 ### Sharding, Naming, and Sizing
 
-- **Configured shard size:** `shardSize = *operatorConfig.Controllers.PodCliqueSet.RuntimeInfoShardSize` (default `1000`, valid range `[1, 2000]`), read once on operator startup and passed into the `PodCliqueSet` reconciler and shard helpers.
+- **Fixed shard size:** `RuntimeInfoShardSize = 1000` (defined as a constant in `operator/api/core/v1beta1`).
 - **Index-to-shard mapping:** For any replica index `index >= 0`:
-  - `shardNo = index / shardSize`
-  - Valid index range for `shardNo`: `[shardNo * shardSize, (shardNo + 1) * shardSize - 1]`.
+  - `shardNo = index / 1000`
+  - Valid index range for `shardNo`: `[shardNo * 1000, (shardNo + 1) * 1000 - 1]`.
 - **Deterministic shard name:** `<pcs-name>-runtime-shard-<shard-no>` (for example, `my-pcs-runtime-shard-0`, `my-pcs-runtime-shard-1`), in the same namespace as the owning `PodCliqueSet`. Because the name is deterministic from the owning `PodCliqueSet` name and `shardNo`, controllers perform direct `Get` lookups rather than label-selector `List` calls.
 - **Name-length constraint:** `PodCliqueSet` names are already bounded by Grove's admission validation so child resource names stay within DNS subdomain / label limits (`253` / `63` characters); the suffix `-runtime-shard-<shard-no>` fits well within the 253-character Kubernetes object name limit.
-- **Object-size headroom:** Even when all `1,000` entries in a shard (or up to the `2,000` upper bound) are populated across both `Spec` and `Status` with future fields (revision name, deletion cost, restart count, restart phase, terminal state, completion timestamp), serialized JSON size remains roughly `200–300 KiB` at `1,000` (`~400–600 KiB` at `2,000`) — leaving generous headroom below etcd's default `1.5 MiB` per-object limit and keeping reconcile patches small.
+- **Object-size headroom:** Even when all `1,000` entries in a shard are populated across both `Spec` and `Status` with future fields (revision name, deletion cost, restart count, restart phase, terminal state, completion timestamp), serialized JSON size remains roughly `200–300 KiB` — leaving generous headroom below etcd's default `1.5 MiB` per-object limit and keeping reconcile patches small.
 
-### Lifecycle, Labels, Annotations, GC, and RBAC
+### Lifecycle, Labels, GC, and RBAC
 
 - **Lazy creation:** A `PodCliqueSetRuntimeInfoShard` is created only when a controller needs to persist at least one entry in `spec.replicaRuntimeInfos` or `status.replicaStates` for that shard's range. If a shard does not exist on `Get` (`apierrors.IsNotFound`), readers treat every replica index in that shard's range as having no stored metadata or state.
 - **Ownership and garbage collection:** Every shard carries a controller `OwnerReference` pointing to its owning `PodCliqueSet` (`controller: true`, `blockOwnerDeletion: true`), ensuring Kubernetes garbage collection deletes all shards automatically when the `PodCliqueSet` is deleted. No finalizers are required on shards.
-- **Labels and annotations:** Each shard carries Grove's standard ownership labels and its effective shard-size annotation:
-  - Labels:
-    - `app.kubernetes.io/part-of: <pcs-name>`
-    - `app.kubernetes.io/managed-by: grove-operator`
-    - `app.kubernetes.io/component: podcliqueset-runtime-info-shard`
-  - Annotation:
-    - `grove.io/runtime-info-shard-size: "<shardSize>"` — records the shard size used to materialize this shard, keeping `PodCliqueSetRuntimeInfoShardSpec` minimal while allowing the startup migrator to detect mismatches without modifying `PodCliqueSet` objects. A missing annotation is interpreted as `DefaultRuntimeInfoShardSize` (`1000`).
+- **Labels:** Each shard carries Grove's standard ownership labels:
+  - `app.kubernetes.io/part-of: <pcs-name>`
+  - `app.kubernetes.io/managed-by: grove-operator`
+  - `app.kubernetes.io/component: podcliqueset-runtime-info-shard`
 - **Pruning on scale-in / reset:** When entries are removed (for example, after a scale-in drops replica indices above `spec.replicas - 1` or when a consumer clears state) and both `spec.replicaRuntimeInfos` and `status.replicaStates` become empty, the controller deletes the shard so unused objects do not accumulate.
 - **CRD installation and RBAC:**
   - The generated CRD manifest (`grove.io_podcliquesetruntimeinfoshards.yaml`) is packaged under `operator/api/core/crds/` and installed via the Helm chart / `crdInstaller` alongside existing `grove.io` CRDs.
   - The operator `ClusterRole` is granted `get`, `list`, `watch`, `create`, `update`, `patch`, and `delete` on `podcliquesetruntimeinfoshards` and `get`, `update`, and `patch` on `podcliquesetruntimeinfoshards/status` in API group `grove.io`.
-
-### Startup Shard Size Migration
-
-Whenever the Grove operator starts with a configured `runtimeInfoShardSize` (`newSize`), all existing `PodCliqueSet` shards on the cluster whose `grove.io/runtime-info-shard-size` annotation does not equal `newSize` are migrated to align with `newSize` before any controller reconciles `PodCliqueSet` resources.
-
-```mermaid
-flowchart TD
-  Start["Operator startup: load and validate OperatorConfiguration (runtimeInfoShardSize)"] --> Elect["Acquire leader election lease (mgr.Elected)"]
-  Elect --> List["List all PodCliqueSetRuntimeInfoShard objects (direct API client)"]
-  List --> Group["Group shards by owning PodCliqueSet (namespace + OwnerReference/part-of)"]
-  Group --> Aligned{"All shards carry grove.io/runtime-info-shard-size == newSize?"}
-  Aligned -->|"Yes (or 0 shards)"| Register["Register and start controllers"]
-  Aligned -->|"No"| Union["Build deduplicated union of Spec.ReplicaRuntimeInfos and Status.ReplicaStates by Index"]
-  Union --> Order{"Compare newSize vs unmigrated oldSize"}
-  Order -->|"Shrinking (newSize < oldSize)"| Desc["Write target shards in descending shardNo (maxK..0): Spec -> Status -> stamp annotation; prune empty shards"]
-  Order -->|"Growing (newSize > oldSize)"| Asc["Write target shards in ascending shardNo (0..maxK): Spec -> Status -> stamp annotation; delete trailing/empty shards"]
-  Desc --> Register
-  Asc --> Register
-```
-
-- **Execution point and leader election (`operator/cmd/main.go`):** Following the same pre-controller pattern used by `podgangmigrator`, the shard migrator runs using the direct (non-cached) client `cl` after webhooks/certificates are ready and **after acquiring leader election** (`<-mgr.Elected()` when leader election is enabled), strictly before `RegisterControllers` starts the `PodCliqueSet` controller. Waiting for leader election ensures that during a rolling upgrade of the Grove operator itself, the new operator replica never mutates shards while the previous leader is still reconciling with the old shard size. If migration fails after bounded retries, operator startup fails closed so no controller ever runs against mismatched shards.
-- **Fast-path mismatch detection:** The migrator lists `PodCliqueSetRuntimeInfoShard` objects across all namespaces rather than scanning every `PodCliqueSet`. `PodCliqueSet`s with zero shards require zero work (future lazy creations will use `newSize` directly). Shards are grouped by owning `PodCliqueSet` (`namespace` + controller `OwnerReference` / `app.kubernetes.io/part-of`). Any `PodCliqueSet` whose shards all carry `grove.io/runtime-info-shard-size == newSize` is skipped immediately.
-- **Crash-safe, lossless ordered resharding:** For each `PodCliqueSet` with at least one unmigrated shard (whose `grove.io/runtime-info-shard-size` is `oldSize != newSize`, defaulting to `1000` if absent):
-  1. **Multi-hop guard:** Verify that all unmigrated shards for that `PodCliqueSet` share a single `oldSize` (already-migrated shards from a previously interrupted run of the same migration carry `newSize` and are expected). If unmigrated shards carry conflicting `oldSize` values (for example, an operator changed `runtimeInfoShardSize` a second time before finishing an interrupted migration), fail fast with an actionable error naming the owning `PodCliqueSet` and conflicting shard sizes rather than risking data loss.
-  2. **Build union and target buckets:** Take the deduplicated union of all `Spec.ReplicaRuntimeInfos` and all `Status.ReplicaStates` across all existing shards of the `PodCliqueSet` (keyed by `Index`; if an `Index` appears in both an already-migrated shard and an unmigrated shard, the entries are identical because no controller is running), and partition entries into target shards `k = index / newSize`.
-  3. **Write in provably lossless order:**
-     - **Shrinking (`newSize < oldSize`):** Process shard indices `k` in **descending** order from `max(maxTargetShard, maxExistingShard)` down to `0`. Every index `i` originally in old shard `k` satisfies `i >= k * oldSize >= k * newSize`, so any entry moving out of shard `k` belongs to a higher shard `j > k` that has already been completely persisted before shard `k` is overwritten or pruned.
-     - **Growing (`newSize > oldSize`):** Process shard indices `k` in **ascending** order from `0` up to `maxTargetShard`, then delete any trailing shards `> maxTargetShard` (and any intermediate shard whose target bucket is empty). Every index `i` originally in old shard `k` satisfies `i < (k + 1) * oldSize <= (k + 1) * newSize`, so any entry moving out of shard `k` belongs to a lower shard `j < k` that has already been completely persisted before shard `k` is overwritten or deleted.
-  4. **Per-shard commit order (`Spec` → `Status` → annotation):** For each non-empty target shard `k`:
-     - Create (without stamping `newSize` yet if `targetStatus[k]` is non-empty) or update `Spec` with `targetSpec[k]`.
-     - Update `/status` with `targetStatus[k]`.
-     - Lastly, patch annotation `grove.io/runtime-info-shard-size: "<newSize>"`.
-     If target shard `k` is empty (both `targetSpec[k]` and `targetStatus[k]` are empty) and an old shard `k` exists, delete shard `k` at its position in the safe order above.
-  5. **Idempotent crash recovery:** Because the union of all shards preserves 100% of `Spec` and `Status` entries after every single API call and `grove.io/runtime-info-shard-size: "<newSize>"` is stamped only after both `Spec` and `Status` for shard `k` succeed, crashing at any point and restarting the operator with the same `newSize` resumes cleanly with zero lost entries.
 
 ### Validation and Extension Path
 
 - **Structural validation:**
   - `index` must be `>= 0` (enforced via OpenAPI schema `+kubebuilder:validation:Minimum=0`).
   - Uniqueness of `index` within `spec.replicaRuntimeInfos` and within `status.replicaStates` is enforced by Kubernetes via `+listType=map` and `+listMapKey=index`.
-  - Controller helper utilities enforce that any entry written to `<pcs-name>-runtime-shard-<shard-no>` has `index / shardSize == shardNo`.
+  - Controller helper utilities enforce that any entry written to `<pcs-name>-runtime-shard-<shard-no>` has `index / RuntimeInfoShardSize == shardNo`.
 - **Additive evolution into `v1beta2` (GREP-0877) and future `v1beta1` features:**
   - Because `PodCliqueSetRuntimeInfoShard` is introduced in `grove.io/v1beta1` with optional `Spec` and `Status` slices keyed by `index`, future features can add optional fields to `PodCliqueSetReplicaRuntimeInfo` (for example, `revision`, `deletionCost`) or extend `ReplicaRuntimeState` in `grove.io/v1beta2` (for example, GREP-0877's `restartCount`, `restartPhase`, `terminalState`, `completedAt`) as strictly additive, backwards-compatible schema changes.
   - Existing `v1beta1` shard objects convert cleanly to `v1beta2` without data loss or migration of shard names/indices.
 
 ### Monitoring
 
-- **Printer columns:** `PodCliqueSetRuntimeInfoShard` exposes `SHARD-SIZE` (from `.metadata.annotations['grove.io/runtime-info-shard-size']`), `AGE` (and optionally `OWNER` derived from `.metadata.ownerReferences[0].name`) for `kubectl get pcsris`.
-- **Startup migration logging:** The startup migrator logs structured summaries (total shards scanned, number of `PodCliqueSet`s migrated, `oldShardSize` → `newShardSize`, and total migration duration), plus detailed error logs on failure.
+- **Printer columns:** `PodCliqueSetRuntimeInfoShard` exposes `AGE` (and optionally `OWNER` derived from `.metadata.ownerReferences[0].name`) for `kubectl get pcsris`.
 - **Metrics:** Standard `controller-runtime` client and reconciler metrics track API latency, error rates, and cache counts for `PodCliqueSetRuntimeInfoShard` operations.
-- **Events:**
-  - `RuntimeInfoShardMigrated` (`Normal`): emitted on the owning `PodCliqueSet` when its shards are migrated to a new `runtimeInfoShardSize` on startup (reporting `oldShardSize` → `newShardSize` and shard count).
-  - `RuntimeInfoShardMigrationFailed` (`Warning`): emitted on the owning `PodCliqueSet` if startup shard migration fails.
-  - Controllers consuming `PodCliqueSetRuntimeInfoShard` emit `Warning` Kubernetes events on the owning `PodCliqueSet` if shard creation, update, or deletion fails unexpectedly.
+- **Events:** Controllers consuming `PodCliqueSetRuntimeInfoShard` emit `Warning` Kubernetes events on the owning `PodCliqueSet` if shard creation, update, or deletion fails unexpectedly.
 
 ### Test Plan
 
 **Unit tests:**
 
-- `OperatorConfiguration` defaulting and validation: `controllers.podCliqueSet.runtimeInfoShardSize` defaults to `1000`, accepts values in `[1, 2000]`, and rejects `< 1` or `> 2000`.
-- Shard math and naming helpers: `shardNo = index / shardSize` across arbitrary shard sizes (`1`, `500`, `700`, `1000`, `2000`) and boundary indices, index-range validation, and deterministic shard name generation (`<pcs-name>-runtime-shard-<shard-no>`).
+- Shard math and naming helpers: `shardNo = index / 1000` across boundary indices (`0`, `999`, `1000`, `1999`, `2000`), index-range validation, and deterministic shard name generation (`<pcs-name>-runtime-shard-<shard-no>`).
 - Sparse list helpers: upsert, lookup, delete-by-index, empty-shard detection, and out-of-range index rejection.
-- Startup resharding algorithm:
-  - shrinking (`1000 → 500`, and non-divisor `1000 → 700`) verifying descending write order and empty-shard pruning;
-  - growing (`500 → 1000`, and non-divisor `700 → 1000`) verifying ascending write order and deletion of trailing/empty shards;
-  - sparse shards with empty intermediate ranges, zero-shard `PodCliqueSet`s, missing annotation defaulting to `1000`, and idempotent no-op when already aligned;
-  - crash recovery: injecting a failure after every individual `Spec`, `/status`, annotation-patch, or `Delete` call and asserting that re-running migration loses zero `Spec` or `Status` entries;
-  - multi-hop guard: asserting fail-fast error when unmigrated shards of the same `PodCliqueSet` carry conflicting `oldSize` annotations.
 - Codegen and scheme verification: `deepcopy-gen`, `PodCliqueSetRuntimeInfoShard` registration in `grove.io/v1beta1`, CRD OpenAPI schema validation (`index >= 0`, `+listType=map` / `+listMapKey=index`), and operator RBAC manifest verification.
 
 **Envtest / E2E tests:**
 
 - Lazy creation: creating a `PodCliqueSet` with no per-replica metadata/state creates zero `PodCliqueSetRuntimeInfoShard` objects.
-- CRUD and subresource isolation: creating a shard with `grove.io/runtime-info-shard-size`, updating `spec.replicaRuntimeInfos` and `status.replicaStates` independently via the `/status` subresource, and verifying Server-Side Apply map merging by `index` and duplicate-index rejection.
-- Startup migration and HA ordering: restarting the operator with a changed `runtimeInfoShardSize` (both shrinking and growing) migrates all existing `PodCliqueSet` shards cleanly under leader election before controllers reconcile, preserves all `Spec` and `Status` entries, deletes obsolete shards, and emits `RuntimeInfoShardMigrated`.
+- CRUD and subresource isolation: creating a shard, updating `spec.replicaRuntimeInfos` and `status.replicaStates` independently via the `/status` subresource, and verifying Server-Side Apply map merging by `index` and duplicate-index rejection.
 - Garbage collection and pruning: deleting a `PodCliqueSet` garbage-collects all owned shards via `OwnerReference`; removing all entries from a shard deletes the empty shard cleanly.
 
 ### Graduation Criteria
 
 #### Alpha
 
-- `PodCliqueSetRuntimeInfoShard` CRD (`grove.io/v1beta1`), Go API types, scheme registration, RBAC, `controllers.podCliqueSet.runtimeInfoShardSize` config option (default `1000`), shared sharding/lookup helpers, and the leader-elected startup shard migrator merged and shipped via Helm / `crdInstaller`.
-- Unit and envtest coverage passing for sharding math, config defaulting/validation, crash-safe startup migration (shrinking, growing, crash recovery, leader-election ordering), schema validation, `/status` subresource updates, and `OwnerReference` garbage collection.
+- `PodCliqueSetRuntimeInfoShard` CRD (`grove.io/v1beta1`), Go API types, scheme registration, RBAC, and shared sharding/lookup helpers merged and shipped via Helm / `crdInstaller`.
+- Unit and envtest coverage passing for sharding math, schema validation, `/status` subresource updates, and `OwnerReference` garbage collection.
 
 #### Beta
 
-- Consumed end-to-end by at least one Grove controller feature (for example, GREP-0877 in `v1beta2` or revision pinning) with e2e coverage, including live operator restart with changed `runtimeInfoShardSize`.
-- No breaking changes to shard naming, sharding layout, `grove.io/runtime-info-shard-size` annotation semantics, or `v1beta1` base struct keys since Alpha.
+- Consumed end-to-end by at least one Grove controller feature (for example, GREP-0877 in `v1beta2` or revision pinning) with e2e coverage.
+- No breaking changes to shard naming, sharding layout (`RuntimeInfoShardSize = 1000`), or `v1beta1` base struct keys since Alpha.
 
 #### GA
 
@@ -370,14 +283,14 @@ Adding `replicaRuntimeInfos` / `replicaStates` arrays directly to `PodCliqueSetS
 Storing per-replica runtime metadata and restart/completion state inside each replica's `PodGangMap`.
 
 - **Pro:** One `PodGangMap` already exists per `PodCliqueSet` replica.
-- **Con:** Conflates gang-scheduling topology with replica lifecycle metadata, prevents independent deletion/reset of `PodGangMap` during replica recreation without losing restart counts, and creates one object per replica instead of amortizing up to `runtimeInfoShardSize` replicas per shard.
+- **Con:** Conflates gang-scheduling topology with replica lifecycle metadata, prevents independent deletion/reset of `PodGangMap` during replica recreation without losing restart counts, and creates one object per replica instead of amortizing up to `1,000` replicas per shard.
 
 ### One runtime-info object per replica
 
 Creating a dedicated `<pcs-name>-runtime-<index>` object for every replica index.
 
 - **Pro:** Eliminates shard-range math.
-- **Con:** Multiplies etcd object count, informer watch memory, and API server list payload size by `spec.replicas` for large workloads, whereas sharding at `1,000` replicas (default) bounds object count to `ceil(replicas / shardSize)` while keeping individual objects compact.
+- **Con:** Multiplies etcd object count, informer watch memory, and API server list payload size by `spec.replicas` for large workloads, whereas sharding at `1,000` replicas bounds object count to `ceil(replicas / 1000)` while keeping individual objects compact.
 
 ### Finalizer-pinned child resources
 
@@ -386,12 +299,12 @@ Storing per-replica accounting as annotations on child resources (`PodClique`, `
 - **Pro:** No new CRD.
 - **Con:** Deadlocks deterministic-named child objects during delete-and-recreate restarts, leaves zombie `Terminating` objects in etcd for the lifetime of the `PodCliqueSet`, and blocks garbage collection of owned resources such as `ResourceClaim`s.
 
-### Immutable per-`PodCliqueSet` `shardSize` pinning (without startup migration)
+### Configurable shard size with startup migration
 
-Recording `shardSize` immutably on each `PodCliqueSet` at creation time and leaving existing `PodCliqueSet`s on their original shard size when the operator configuration changes.
+Exposing `runtimeInfoShardSize` as an operator startup option, annotating each shard with its shard size, and running a leader-elected startup migrator to reshard existing `PodCliqueSetRuntimeInfoShard` objects whenever the configured size changes.
 
-- **Pro:** Avoids resharding work on operator startup.
-- **Con:** Leaves long-lived clusters with heterogeneous shard sizes across `PodCliqueSet`s indefinitely, requires every controller and tooling lookup to read per-`PodCliqueSet` shard-size metadata before computing `shardNo`, and prevents operators from shrinking oversized shards on existing large `PodCliqueSet`s without recreating the workload.
+- **Pro:** Allows operators to tune shard capacity per cluster without recreating workloads.
+- **Con:** Introduces extra operator configuration surface, per-shard metadata annotations, leader-elected startup resharding logic, crash-recovery failure modes, and rollout coordination complexity, whereas a fixed shard size of `1,000` replicas already keeps fully populated shards around `200–300 KiB` (well below etcd's `1.5 MiB` limit) and keeps sharding math stateless and deterministic.
 
 ## Appendix
 
