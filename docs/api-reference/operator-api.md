@@ -1044,6 +1044,7 @@ _Appears in:_
 - [PodClique](#podclique)
 - [PodCliqueScalingGroup](#podcliquescalinggroup)
 - [PodCliqueSet](#podcliqueset)
+- [PodCliqueSetRuntimeInfoShard](#podcliquesetruntimeinfoshard)
 - [PodGangMap](#podgangmap)
 
 
@@ -1433,6 +1434,22 @@ _Appears in:_
 | `cancellationMessage` _string_ | CancellationMessage explains why the replacement was canceled. |  |  |
 
 
+#### PodCliqueSetReplicaRuntimeInfo
+
+
+
+PodCliqueSetReplicaRuntimeInfo holds desired runtime metadata for a single PodCliqueSet replica.
+
+
+
+_Appears in:_
+- [PodCliqueSetRuntimeInfoShardSpec](#podcliquesetruntimeinfoshardspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `index` _integer_ | Index is the zero-based replica index within the owning PodCliqueSet. |  | Minimum: 0 <br /> |
+
+
 #### PodCliqueSetReplicaUpdateProgress
 
 
@@ -1452,6 +1469,58 @@ _Appears in:_
 | `updateEndedAt` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#time-v1-meta)_ | UpdateEndedAt is the time at which the update ended for this PodCliqueSet replica index.<br />The update ends when all child resources have been updated with the latest specification, when all Pods are<br />running the latest specification. |  |  |
 | `inFlightEpochs` _string array_ | InFlightEpochs are the grove.io/epochs of the PodGangs currently being rolled (in flight) for this replica's<br />coherent update. The orchestrator waits for the PodGangs at these epochs to become ready before advancing to the<br />next iteration. Today a single epoch is in flight at a time; the field is a list so that a future iteration<br />supporting concurrent in-flight batches needs no API change.<br />It is cleared once the coherent update for this replica completes. |  |  |
 | `message` _string_ | Message describes the current reason the orchestrator has not advanced the coherent update this reconcile. Populated<br />whenever any advance precondition is not met: PodGangs at the current InFlightEpochs not yet reporting LastReady,<br />subsumed pods still coming up, or an availability budget preventing further takedown.<br />Cleared once all preconditions hold. |  |  |
+
+
+#### PodCliqueSetRuntimeInfoShard
+
+
+
+PodCliqueSetRuntimeInfoShard stores sharded per-replica desired metadata and
+controller-maintained runtime state for a contiguous range of PodCliqueSet replica indices.
+
+
+
+
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `apiVersion` _string_ | `grove.io/v1beta1` | | |
+| `kind` _string_ | `PodCliqueSetRuntimeInfoShard` | | |
+| `metadata` _[ObjectMeta](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#objectmeta-v1-meta)_ | Refer to Kubernetes API documentation for fields of `metadata`. |  |  |
+| `spec` _[PodCliqueSetRuntimeInfoShardSpec](#podcliquesetruntimeinfoshardspec)_ | Spec holds desired per-replica runtime metadata (extensible for future fields such as<br />revision pinning and deletion cost). |  |  |
+| `status` _[PodCliqueSetRuntimeInfoShardStatus](#podcliquesetruntimeinfoshardstatus)_ | Status holds controller-maintained per-replica runtime state (extensible by downstream<br />features such as GREP-0877 in v1beta2). |  |  |
+
+
+#### PodCliqueSetRuntimeInfoShardSpec
+
+
+
+PodCliqueSetRuntimeInfoShardSpec defines desired per-replica runtime metadata within a shard.
+
+
+
+_Appears in:_
+- [PodCliqueSetRuntimeInfoShard](#podcliquesetruntimeinfoshard)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `replicaRuntimeInfos` _[PodCliqueSetReplicaRuntimeInfo](#podcliquesetreplicaruntimeinfo) array_ | ReplicaRuntimeInfos is a sparse list of per-replica metadata keyed by replica index. |  |  |
+
+
+#### PodCliqueSetRuntimeInfoShardStatus
+
+
+
+PodCliqueSetRuntimeInfoShardStatus defines controller-maintained per-replica runtime state within a shard.
+
+
+
+_Appears in:_
+- [PodCliqueSetRuntimeInfoShard](#podcliquesetruntimeinfoshard)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `replicaStates` _[ReplicaRuntimeState](#replicaruntimestate) array_ | ReplicaStates is a sparse list of per-replica runtime state keyed by replica index. |  |  |
 
 
 #### PodCliqueSetScalingProgress
@@ -1757,6 +1826,22 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `podCliqueSetReplicaIndex` _integer_ | PodCliqueSetReplicaIndex is the index of the PodCliqueSet replica this map belongs to. |  |  |
 | `entries` _[PodGangEntry](#podgangentry) array_ | Entries is the ordered list of desired PodGang entries for this PodCliqueSet replica. An Anchor<br />entry materializes into one PodGang. A Tail or ScaleOut entry materializes into one PodGang per<br />PodCliqueScalingGroup replica index it carries. |  |  |
+
+
+#### ReplicaRuntimeState
+
+
+
+ReplicaRuntimeState holds controller-maintained runtime state for a single replica index.
+
+
+
+_Appears in:_
+- [PodCliqueSetRuntimeInfoShardStatus](#podcliquesetruntimeinfoshardstatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `index` _integer_ | Index is the zero-based replica index within the owning PodCliqueSet. |  | Minimum: 0 <br /> |
 
 
 #### ResourceClaimTemplateConfig

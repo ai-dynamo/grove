@@ -44,6 +44,10 @@ func (c *FakeGroveV1beta1) PodCliqueSets(namespace string) v1beta1.PodCliqueSetI
 	return newFakePodCliqueSets(c, namespace)
 }
 
+func (c *FakeGroveV1beta1) PodCliqueSetRuntimeInfoShards(namespace string) v1beta1.PodCliqueSetRuntimeInfoShardInterface {
+	return newFakePodCliqueSetRuntimeInfoShards(c, namespace)
+}
+
 func (c *FakeGroveV1beta1) PodGangMaps(namespace string) v1beta1.PodGangMapInterface {
 	return newFakePodGangMaps(c, namespace)
 }

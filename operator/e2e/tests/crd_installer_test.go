@@ -39,10 +39,11 @@ var groveCRDNames = []string{
 	"podcliquescalinggroups.grove.io",
 	"clustertopologybindings.grove.io",
 	"podgangmaps.grove.io",
+	"podcliquesetruntimeinfoshards.grove.io",
 	"podgangs.scheduler.grove.io",
 }
 
-// Test_CRD_Installer_AllCRDsExist verifies that all 6 Grove CRDs are present and
+// Test_CRD_Installer_AllCRDsExist verifies that all 7 Grove CRDs are present and
 // established in the cluster after the operator has been deployed.
 func Test_CRD_Installer_AllCRDsExist(t *testing.T) {
 	ctx := context.Background()
@@ -142,7 +143,7 @@ func Test_CRD_Installer_Idempotent(t *testing.T) {
 		t.Fatalf("operator pod did not become ready after restart: %v", err)
 	}
 
-	// All 6 CRDs must still exist and be Established after the restart.
+	// All 7 CRDs must still exist and be Established after the restart.
 	for _, crdName := range groveCRDNames {
 		crd := &unstructured.Unstructured{}
 		crd.SetGroupVersionKind(customResourceDefinition)

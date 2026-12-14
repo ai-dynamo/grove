@@ -93,6 +93,9 @@ const (
 	LabelComponentNamePodGang = "podgang"
 	// LabelComponentNamePodGangMap is the label key representing the component name for a PodGangMap resource.
 	LabelComponentNamePodGangMap = "pcs-podgangmap"
+	// LabelComponentNamePodCliqueSetRuntimeInfoShard is the label value representing the component name for a
+	// PodCliqueSetRuntimeInfoShard resource.
+	LabelComponentNamePodCliqueSetRuntimeInfoShard = "podcliqueset-runtime-info-shard"
 	// LabelComponentNamePodCliqueSetReplicaPodGroup is the label value for the PodGroup a scheduler backend creates for a PodCliqueSet replica.
 	LabelComponentNamePodCliqueSetReplicaPodGroup = "pcs-replica-podgroup"
 	// LabelComponentNamePodCliqueSetPodClique is the label key representing the component name for a PodClique

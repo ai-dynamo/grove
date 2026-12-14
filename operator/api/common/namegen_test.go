@@ -368,6 +368,25 @@ func TestGeneratePodGangMapName(t *testing.T) {
 	assert.Equal(t, expected, actual)
 }
 
+func TestGeneratePodCliqueSetRuntimeInfoShardName(t *testing.T) {
+	tests := []struct {
+		name     string
+		pcsName  string
+		shardNo  int32
+		expected string
+	}{
+		{name: "shard 0", pcsName: "my-pcs", shardNo: 0, expected: "my-pcs-runtime-shard-0"},
+		{name: "shard 1", pcsName: "my-pcs", shardNo: 1, expected: "my-pcs-runtime-shard-1"},
+		{name: "higher shard", pcsName: "workload-a", shardNo: 12, expected: "workload-a-runtime-shard-12"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.expected, GeneratePodCliqueSetRuntimeInfoShardName(tt.pcsName, tt.shardNo))
+		})
+	}
+}
+
 func TestExtractPodCliqueNameFromStandalonePCLQFQN(t *testing.T) {
 	tests := []struct {
 		name           string

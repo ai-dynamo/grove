@@ -38,19 +38,20 @@ import (
 )
 
 var (
-	podGVK            = corev1.SchemeGroupVersion.WithKind("Pod")
-	secretGVK         = corev1.SchemeGroupVersion.WithKind("Secret")
-	roleGVK           = rbacv1.SchemeGroupVersion.WithKind("Role")
-	roleBindingGVK    = rbacv1.SchemeGroupVersion.WithKind("RoleBinding")
-	serviceGVK        = corev1.SchemeGroupVersion.WithKind("Service")
-	serviceAccountGVK = corev1.SchemeGroupVersion.WithKind("ServiceAccount")
-	hpaV2GVK          = autoscalingv2.SchemeGroupVersion.WithKind("HorizontalPodAutoscaler")
-	hpaV1GVK          = autoscalingv1.SchemeGroupVersion.WithKind("HorizontalPodAutoscaler")
-	pcsGVK            = grovecorev1beta1.SchemeGroupVersion.WithKind(constants.KindPodCliqueSet)
-	pcsgGVK           = grovecorev1beta1.SchemeGroupVersion.WithKind(constants.KindPodCliqueScalingGroup)
-	pclqGVK           = grovecorev1beta1.SchemeGroupVersion.WithKind(constants.KindPodClique)
-	podGangGVK        = groveschedulerv1alpha1.SchemeGroupVersion.WithKind(groveschedulerv1alpha1.KindPodGang)
-	podGangMapGVK     = grovecorev1beta1.SchemeGroupVersion.WithKind(constants.KindPodGangMap)
+	podGVK                 = corev1.SchemeGroupVersion.WithKind("Pod")
+	secretGVK              = corev1.SchemeGroupVersion.WithKind("Secret")
+	roleGVK                = rbacv1.SchemeGroupVersion.WithKind("Role")
+	roleBindingGVK         = rbacv1.SchemeGroupVersion.WithKind("RoleBinding")
+	serviceGVK             = corev1.SchemeGroupVersion.WithKind("Service")
+	serviceAccountGVK      = corev1.SchemeGroupVersion.WithKind("ServiceAccount")
+	hpaV2GVK               = autoscalingv2.SchemeGroupVersion.WithKind("HorizontalPodAutoscaler")
+	hpaV1GVK               = autoscalingv1.SchemeGroupVersion.WithKind("HorizontalPodAutoscaler")
+	pcsGVK                 = grovecorev1beta1.SchemeGroupVersion.WithKind(constants.KindPodCliqueSet)
+	pcsgGVK                = grovecorev1beta1.SchemeGroupVersion.WithKind(constants.KindPodCliqueScalingGroup)
+	pclqGVK                = grovecorev1beta1.SchemeGroupVersion.WithKind(constants.KindPodClique)
+	podGangGVK             = groveschedulerv1alpha1.SchemeGroupVersion.WithKind(groveschedulerv1alpha1.KindPodGang)
+	podGangMapGVK          = grovecorev1beta1.SchemeGroupVersion.WithKind(constants.KindPodGangMap)
+	pcsRuntimeInfoShardGVK = grovecorev1beta1.SchemeGroupVersion.WithKind(constants.KindPodCliqueSetRuntimeInfoShard)
 
 	errDecodeRequestObject  = errors.New("failed to decode request")
 	errUnsupportedOperation = errors.New("unsupported operation")
@@ -78,7 +79,7 @@ func (d *requestDecoder) decode(logger logr.Logger, req admission.Request) (*met
 	// The grove.io rule matches v1beta1 with matchPolicy Equivalent, so grove.io requests arrive with the v1beta1 kind.
 	switch reqGVK {
 	case pcsgGVK, pclqGVK, podGVK, serviceAccountGVK, serviceGVK, secretGVK, roleGVK, roleBindingGVK,
-		hpaV2GVK, hpaV1GVK, podGangMapGVK, podGangGVK:
+		hpaV2GVK, hpaV1GVK, podGangMapGVK, pcsRuntimeInfoShardGVK, podGangGVK:
 		return d.decodeAsPartialObjectMetadata(req)
 	default:
 		logger.Info("Skipping decoding, unknown GVK", "GVK", reqGVK)

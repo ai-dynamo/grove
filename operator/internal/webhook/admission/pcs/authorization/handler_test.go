@@ -236,6 +236,26 @@ func TestHandle(t *testing.T) {
 			operation:    admissionv1.Delete,
 			allowed:      false,
 		},
+		{
+			name:         "reconciler serviceaccount can DELETE a PodCliqueSetRuntimeInfoShard",
+			pcsNeeded:    true,
+			pcsName:      "test-pcs-name",
+			pcsNamespace: "test-pcs-namespace",
+			resourceGVK:  pcsRuntimeInfoShardGVK,
+			username:     reconcilerServiceAccountUserName,
+			operation:    admissionv1.Delete,
+			allowed:      true,
+		},
+		{
+			name:         "other users cannot DELETE a PodCliqueSetRuntimeInfoShard",
+			pcsNeeded:    true,
+			pcsName:      "test-pcs-name",
+			pcsNamespace: "test-pcs-namespace",
+			resourceGVK:  pcsRuntimeInfoShardGVK,
+			username:     "platinum",
+			operation:    admissionv1.Delete,
+			allowed:      false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -308,7 +328,7 @@ func TestHandleCreateOrUpdate(t *testing.T) {
 		{
 			name: "resource creation/updation by reconciler serviceaccount is allowed",
 			gvks: []schema.GroupVersionKind{
-				pcsgGVK, pclqGVK, podGVK, serviceAccountGVK, serviceGVK, secretGVK, roleGVK, roleBindingGVK, hpaV2GVK, hpaV1GVK, podGangGVK, podGangMapGVK,
+				pcsgGVK, pclqGVK, podGVK, serviceAccountGVK, serviceGVK, secretGVK, roleGVK, roleBindingGVK, hpaV2GVK, hpaV1GVK, podGangGVK, podGangMapGVK, pcsRuntimeInfoShardGVK,
 			},
 			username: reconcilerServiceAccountUserName,
 			allowed:  true,
@@ -316,7 +336,7 @@ func TestHandleCreateOrUpdate(t *testing.T) {
 		{
 			name: "resource creation/updation by exempt serviceaccount is allowed",
 			gvks: []schema.GroupVersionKind{
-				pcsgGVK, pclqGVK, podGVK, serviceAccountGVK, serviceGVK, secretGVK, roleGVK, roleBindingGVK, hpaV2GVK, hpaV1GVK, podGangGVK, podGangMapGVK,
+				pcsgGVK, pclqGVK, podGVK, serviceAccountGVK, serviceGVK, secretGVK, roleGVK, roleBindingGVK, hpaV2GVK, hpaV1GVK, podGangGVK, podGangMapGVK, pcsRuntimeInfoShardGVK,
 			},
 			username: exemptServiceAccountUserNames[0],
 			allowed:  true,
@@ -324,7 +344,7 @@ func TestHandleCreateOrUpdate(t *testing.T) {
 		{
 			name: "resource creation/updation by other serviceaccounts is denied",
 			gvks: []schema.GroupVersionKind{
-				pcsgGVK, pclqGVK, podGVK, serviceAccountGVK, serviceGVK, secretGVK, roleGVK, roleBindingGVK, hpaV2GVK, hpaV1GVK, podGangGVK, podGangMapGVK,
+				pcsgGVK, pclqGVK, podGVK, serviceAccountGVK, serviceGVK, secretGVK, roleGVK, roleBindingGVK, hpaV2GVK, hpaV1GVK, podGangGVK, podGangMapGVK, pcsRuntimeInfoShardGVK,
 			},
 			username: "boingo",
 			allowed:  false,

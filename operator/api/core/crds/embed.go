@@ -27,6 +27,8 @@ var (
 	podCliqueScalingGroupCRD string
 	//go:embed grove.io_podgangmaps.yaml
 	podGangMapCRD string
+	//go:embed grove.io_podcliquesetruntimeinfoshards.yaml
+	podCliqueSetRuntimeInfoShardCRD string
 )
 
 // PodCliqueCRD returns the PodClique CRD
@@ -52,4 +54,9 @@ func PodCliqueScalingGroupCRD() string {
 // PodGangMapCRD returns the PodGangMap CRD
 func PodGangMapCRD() string {
 	return podGangMapCRD
+}
+
+// PodCliqueSetRuntimeInfoShardCRD returns the PodCliqueSetRuntimeInfoShard CRD
+func PodCliqueSetRuntimeInfoShardCRD() string {
+	return podCliqueSetRuntimeInfoShardCRD
 }

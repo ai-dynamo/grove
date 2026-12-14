@@ -46,6 +46,14 @@ type PodCliqueSetListerExpansion interface{}
 // PodCliqueSetNamespaceLister.
 type PodCliqueSetNamespaceListerExpansion interface{}
 
+// PodCliqueSetRuntimeInfoShardListerExpansion allows custom methods to be added to
+// PodCliqueSetRuntimeInfoShardLister.
+type PodCliqueSetRuntimeInfoShardListerExpansion interface{}
+
+// PodCliqueSetRuntimeInfoShardNamespaceListerExpansion allows custom methods to be added to
+// PodCliqueSetRuntimeInfoShardNamespaceLister.
+type PodCliqueSetRuntimeInfoShardNamespaceListerExpansion interface{}
+
 // PodGangMapListerExpansion allows custom methods to be added to
 // PodGangMapLister.
 type PodGangMapListerExpansion interface{}

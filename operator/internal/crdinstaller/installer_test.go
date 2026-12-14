@@ -80,12 +80,12 @@ spec:
 `
 }
 
-// TestInstallCRDs_AllApplied verifies that InstallCRDs applies all 6 Grove CRDs
+// TestInstallCRDs_AllApplied verifies that InstallCRDs applies all 7 Grove CRDs
 // (operator and scheduler) in a single call with no errors.
 //
 // Flow:
 //  1. Call InstallCRDs against a fresh fake client.
-//  2. For each of the 6 expected CRD names, fetch the object from the API.
+//  2. For each of the 7 expected CRD names, fetch the object from the API.
 //  3. Assert every fetch succeeds, confirming all CRDs were created.
 func TestInstallCRDs_AllApplied(t *testing.T) {
 	cl := buildFakeClient()
@@ -97,18 +97,20 @@ func TestInstallCRDs_AllApplied(t *testing.T) {
 		operatorcrds.PodCliqueScalingGroupCRD(),
 		operatorcrds.ClusterTopologyCRD(),
 		operatorcrds.PodGangMapCRD(),
+		operatorcrds.PodCliqueSetRuntimeInfoShardCRD(),
 		schedulercrds.PodGangCRD(),
 	}
 	err := crdinstaller.InstallCRDs(ctx, cl, logr.Discard(), allCRDs, testConversion)
 	require.NoError(t, err)
 
-	// Verify all 6 CRDs exist and only PodCliqueSet uses webhook conversion.
+	// Verify all 7 CRDs exist and only PodCliqueSet uses webhook conversion.
 	for _, crdName := range []string{
 		"podcliques.grove.io",
 		"podcliquesets.grove.io",
 		"podcliquescalinggroups.grove.io",
 		"clustertopologybindings.grove.io",
 		"podgangmaps.grove.io",
+		"podcliquesetruntimeinfoshards.grove.io",
 		"podgangs.scheduler.grove.io",
 	} {
 		crd := &apiextensionsv1.CustomResourceDefinition{}
@@ -392,6 +394,46 @@ func TestInstallCRDs_ClusterTopologyBindingShortName(t *testing.T) {
 	shortNames := crd.Spec.Names.ShortNames
 	assert.Contains(t, shortNames, "ctb", "ClusterTopologyBinding should have shortName 'ctb'")
 	assert.NotContains(t, shortNames, "ct", "ClusterTopologyBinding should NOT have shortName 'ct' (conflicts with old ClusterTopology)")
+}
+
+// TestInstallCRDs_PodCliqueSetRuntimeInfoShardSchema verifies that the PodCliqueSetRuntimeInfoShard CRD
+// exposes the expected shortName, v1beta1 storage version, /status subresource, and list-map OpenAPI schema.
+func TestInstallCRDs_PodCliqueSetRuntimeInfoShardSchema(t *testing.T) {
+	cl := buildFakeClient()
+	ctx := context.Background()
+
+	err := crdinstaller.InstallCRDs(ctx, cl, logr.Discard(), []string{operatorcrds.PodCliqueSetRuntimeInfoShardCRD()}, testConversion)
+	require.NoError(t, err)
+
+	crd := &apiextensionsv1.CustomResourceDefinition{}
+	require.NoError(t, cl.Get(ctx, client.ObjectKey{Name: "podcliquesetruntimeinfoshards.grove.io"}, crd))
+
+	assert.Equal(t, apiextensionsv1.NamespaceScoped, crd.Spec.Scope)
+	assert.Contains(t, crd.Spec.Names.ShortNames, "pcsris")
+	require.Len(t, crd.Spec.Versions, 1)
+
+	v := crd.Spec.Versions[0]
+	assert.Equal(t, "v1beta1", v.Name)
+	assert.True(t, v.Served)
+	assert.True(t, v.Storage)
+	require.NotNil(t, v.Subresources)
+	assert.NotNil(t, v.Subresources.Status)
+
+	require.NotNil(t, v.Schema)
+	require.NotNil(t, v.Schema.OpenAPIV3Schema)
+	specInfos := v.Schema.OpenAPIV3Schema.Properties["spec"].Properties["replicaRuntimeInfos"]
+	assert.Equal(t, "map", *specInfos.XListType)
+	assert.Equal(t, []string{"index"}, specInfos.XListMapKeys)
+	require.NotNil(t, specInfos.Items)
+	require.NotNil(t, specInfos.Items.Schema)
+	assert.Equal(t, float64(0), *specInfos.Items.Schema.Properties["index"].Minimum)
+
+	statusStates := v.Schema.OpenAPIV3Schema.Properties["status"].Properties["replicaStates"]
+	assert.Equal(t, "map", *statusStates.XListType)
+	assert.Equal(t, []string{"index"}, statusStates.XListMapKeys)
+	require.NotNil(t, statusStates.Items)
+	require.NotNil(t, statusStates.Items.Schema)
+	assert.Equal(t, float64(0), *statusStates.Items.Schema.Properties["index"].Minimum)
 }
 
 func TestInstallCRDs_DeletesEmptyLegacyClusterTopologyCRD(t *testing.T) {

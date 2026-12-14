@@ -123,6 +123,12 @@ func GeneratePodGangMapName(pcsNameReplica ResourceNameReplica) string {
 	return fmt.Sprintf("%s-%d", pcsNameReplica.Name, pcsNameReplica.Replica)
 }
 
+// GeneratePodCliqueSetRuntimeInfoShardName generates a deterministic PodCliqueSetRuntimeInfoShard
+// resource name for a PodCliqueSet and shard number: <pcs-name>-runtime-shard-<shard-no>.
+func GeneratePodCliqueSetRuntimeInfoShardName(pcsName string, shardNo int32) string {
+	return fmt.Sprintf("%s-runtime-shard-%d", pcsName, shardNo)
+}
+
 // GeneratePodGangNameForPodCliqueOwnedByPodCliqueSet generates the PodGang name for a PodClique
 // that is directly owned by a PodCliqueSet.
 func GeneratePodGangNameForPodCliqueOwnedByPodCliqueSet(pcs *v1alpha1.PodCliqueSet, pcsReplicaIndex int) string {
