@@ -657,23 +657,23 @@ func TestCoherentRedistributionReusesReplacedIndices(t *testing.T) {
 	anchor0 := podGangNameForEpoch(testAnchor0Epoch)
 	anchor1 := podGangNameForEpoch(testAnchor1Epoch)
 	podSpec := corev1.PodSpec{
-		SchedulerName: string(configv1alpha1.SchedulerNameKube),
+		SchedulerName: string(configv1beta1.SchedulerNameKube),
 		Containers:    []corev1.Container{{Name: "worker", Image: "worker"}},
 	}
 	pcs := testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, "uid").
-		WithCliqueStartupType(ptr.To(grovecorev1alpha1.CliqueStartupTypeInOrder)).
+		WithCliqueStartupType(ptr.To(grovecorev1beta1.CliqueStartupTypeInOrder)).
 		WithPodCliqueTemplateSpec(testutils.NewPodCliqueTemplateSpecBuilder(testCliqueName).WithPodSpec(podSpec).Build()).
 		Build()
 
 	for _, tc := range []struct {
 		name     string
 		replicas int32
-		entries  []grovecorev1alpha1.PodGangEntry
+		entries  []grovecorev1beta1.PodGangEntry
 	}{
 		{
 			name:     "three pods, two move to the new anchor PodGang",
 			replicas: 3,
-			entries: []grovecorev1alpha1.PodGangEntry{
+			entries: []grovecorev1beta1.PodGangEntry{
 				anchorEntryWithCliques(testAnchor0Epoch, map[string]int32{testCliqueName: 1}),
 				anchorEntryWithCliques(testAnchor1Epoch, map[string]int32{testCliqueName: 2}),
 			},
@@ -681,7 +681,7 @@ func TestCoherentRedistributionReusesReplacedIndices(t *testing.T) {
 		{
 			name:     "a one-pod leader clique moves to the new anchor PodGang",
 			replicas: 1,
-			entries: []grovecorev1alpha1.PodGangEntry{
+			entries: []grovecorev1beta1.PodGangEntry{
 				anchorEntryWithCliques(testAnchor1Epoch, map[string]int32{testCliqueName: 1}),
 			},
 		},
