@@ -103,6 +103,11 @@ func createManagerOptions(operatorCfg *configv1beta1.OperatorConfiguration) ctrl
 		Scheme:                  groveclientscheme.Scheme,
 		GracefulShutdownTimeout: ptr.To(5 * time.Second),
 		Cache:                   cacheOptions(),
+		// Grove reads its own token Secrets by name. A cached read would make the manager
+		// list and watch every Secret in the cluster and keep their contents in memory.
+		Client: client.Options{
+			Cache: &client.CacheOptions{DisableFor: []client.Object{&corev1.Secret{}}},
+		},
 		Metrics: ctrlmetricsserver.Options{
 			BindAddress: net.JoinHostPort(operatorCfg.Server.Metrics.BindAddress, strconv.Itoa(operatorCfg.Server.Metrics.Port)),
 		},

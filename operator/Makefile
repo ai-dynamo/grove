@@ -158,6 +158,12 @@ run-upgrade-e2e: $(GOTESTSUM)
 run-downgrade-e2e:
 	@$(MAKE) run-upgrade-e2e TEST_PATTERN='$(or $(TEST_PATTERN),^Test_VDGR)'
 
+# Run the KAI backend migration scenario in its own KAI-enabled cluster.
+.PHONY: run-kai-backend-upgrade-e2e
+run-kai-backend-upgrade-e2e: export E2E_SCHEDULER__KAI__ENABLED = true
+run-kai-backend-upgrade-e2e:
+	@$(MAKE) run-upgrade-e2e TEST_PATTERN='^Test_VUPG3_KAIBackendReplicaPodGroupMigration$$'
+
 # Create a k3d cluster for e2e testing (with Grove and Kai scheduler deployed)
 # This is optional - tests work with any Kubernetes cluster that has the required components
 .PHONY: e2e-cluster-up

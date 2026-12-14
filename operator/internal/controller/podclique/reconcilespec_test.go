@@ -16,20 +16,25 @@ package podclique
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
+	apiconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/internal/constants"
+	ctrlcommon "github.com/ai-dynamo/grove/operator/internal/controller/common"
 	"github.com/ai-dynamo/grove/operator/internal/controller/common/component"
 	pcsreplicacomponent "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/components/podcliquesetreplica"
 	pcsexpectations "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/expectations"
 	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/sync"
+	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
 	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
 	testutils "github.com/ai-dynamo/grove/operator/test/utils"
 
 	"github.com/go-logr/logr"
+	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -39,7 +44,104 @@ import (
 	clocktesting "k8s.io/utils/clock/testing"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
+
+// TestReconcileSpecLastErrors verifies error recovery, failed clearing, and steady-state writes.
+func TestReconcileSpecLastErrors(t *testing.T) {
+	t.Parallel()
+	pcs := testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, "uid").Build()
+	pclq := testutils.NewPodCliqueBuilder(pcs.Name, pcs.UID, "worker", pcs.Namespace, 0).Build()
+	pclq.Finalizers = []string{apiconstants.FinalizerPodClique}
+	pclq.Generation = 3
+	pclq.Status.ObservedGeneration = new(int64(3))
+	pclq.Status.UpdatedReplicas = 2
+	wantStatus := pclq.Status.DeepCopy()
+
+	var clearErr error
+	var statusPatches int
+	cl := interceptor.NewClient(testutils.SetupFakeClient(pcs, pclq), interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, cl client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			statusPatches++
+			if clearErr != nil && len(obj.(*grovecorev1beta1.PodClique).Status.LastErrors) == 0 {
+				return clearErr
+			}
+			return cl.SubResource(subResource).Patch(ctx, obj, patch, opts...)
+		},
+	})
+	operator := &reconcileSpecTestOperator{}
+	registry := component.NewOperatorRegistry[grovecorev1beta1.PodClique, component.EmptyState, component.NoResult]()
+	for _, kind := range getOrderedKindsForSync() {
+		registry.Register(kind, operator)
+	}
+	r := &Reconciler{
+		client:                  cl,
+		operatorRegistry:        registry,
+		reconcileStatusRecorder: ctrlcommon.NewReconcileErrorRecorder(cl),
+	}
+	firstFailure := &groveerr.GroveError{
+		Code: "ERR_TEST_SYNC", Operation: component.OperationSync,
+		Message: "first attempt failed", ObservedAt: time.Unix(100, 0).UTC(),
+	}
+	retryFailure := &groveerr.GroveError{
+		Code: "ERR_TEST_RETRY", Operation: component.OperationSync,
+		Message: "retry failed", ObservedAt: time.Unix(200, 0).UTC(),
+	}
+	clearFailure := errors.New("status patch failed")
+
+	// These are consecutive attempts on the same resource, not independent test cases.
+	for _, attempt := range []struct {
+		name        string
+		syncErr     error
+		clearErr    error
+		wantPatches int
+	}{
+		{name: "records failure", syncErr: firstFailure, wantPatches: 1},
+		{name: "records a failing retry", syncErr: retryFailure, wantPatches: 1},
+		{name: "clears errors after success", wantPatches: 1},
+		{name: "records another failure", syncErr: firstFailure, wantPatches: 1},
+		{name: "returns a failed clear without losing stored errors", clearErr: clearFailure, wantPatches: 1},
+		{name: "retries clearing errors", wantPatches: 1},
+		{name: "skips clearing an empty list"},
+	} {
+		operator.err = attempt.syncErr
+		clearErr = attempt.clearErr
+		statusPatches = 0
+		fresh := &grovecorev1beta1.PodClique{}
+		require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(pclq), fresh))
+
+		step := r.reconcileSpec(t.Context(), logr.Discard(), fresh)
+
+		_, err := step.Result()
+		switch {
+		case attempt.syncErr != nil:
+			require.ErrorIs(t, err, attempt.syncErr, attempt.name)
+			wantStatus.LastErrors = groveerr.MapToLastErrors(step.GetErrors())
+		case attempt.clearErr != nil:
+			require.ErrorIs(t, err, attempt.clearErr, attempt.name)
+		default:
+			require.NoError(t, err, attempt.name)
+			wantStatus.LastErrors = nil
+		}
+		assert.Equal(t, err != nil, step.NeedsRequeue(), attempt.name)
+		assert.Equal(t, err != nil, ctrlcommon.ShortCircuitReconcileFlow(step), attempt.name)
+		stored := &grovecorev1beta1.PodClique{}
+		require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(pclq), stored))
+		if diff := cmp.Diff(*wantStatus, stored.Status); diff != "" {
+			t.Errorf("%s: persisted status mismatch (-want +got):\n%s", attempt.name, diff)
+		}
+		assert.Equal(t, attempt.wantPatches, statusPatches, attempt.name)
+	}
+}
+
+type reconcileSpecTestOperator struct {
+	component.Operator[grovecorev1beta1.PodClique, component.EmptyState, component.NoResult]
+	err error
+}
+
+func (o *reconcileSpecTestOperator) Sync(context.Context, logr.Logger, *grovecorev1beta1.PodClique, *component.EmptyState) (component.NoResult, error) {
+	return component.NoResult{}, o.err
+}
 
 // TestProcessUpdateAfterLegacyPCSReconciliation exercises the real PCS replica component and PCLQ
 // update processing. Initializing scheduling metadata or finishing a legacy update must not cause a
