@@ -211,7 +211,7 @@ func populateWorstCaseValue(t *testing.T, v reflect.Value, fixedTime metav1.Time
 		v.SetUint(math.MaxUint64)
 	case reflect.Float32, reflect.Float64:
 		v.SetFloat(123456.789)
-	case reflect.Ptr:
+	case reflect.Pointer:
 		elem := reflect.New(v.Type().Elem())
 		populateWorstCaseValue(t, elem.Elem(), fixedTime)
 		v.Set(elem)
