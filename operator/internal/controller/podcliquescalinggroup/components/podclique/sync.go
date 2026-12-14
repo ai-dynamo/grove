@@ -83,6 +83,11 @@ func (r _resource) prepareSyncContext(ctx context.Context, pcsg *grovecorev1beta
 		)
 	}
 
+	if syncSnap.pcs.Status.CurrentGenerationHash == nil {
+		return nil, groveerr.NewRequeueAfter(component.OperationSync,
+			"waiting for PCS generation initialization", constants.InformerCacheSyncRetryInterval)
+	}
+
 	// Resolve PCS replica index and matching PCSG config for resource sharing
 	syncSnap.pcsReplicaIndex, err = getPCSReplicaFromPCSG(pcsg)
 	if err != nil {
@@ -192,7 +197,7 @@ func (r _resource) reconcileInProgressUpdate(ctx context.Context, logger logr.Lo
 		return err
 	}
 
-	if componentutils.IsCoherentStrategy(ss.pcs) {
+	if componentutils.IsCoherentUpdateInProgress(ss.pcs) {
 		if err := r.reconcileReplicasToCommittedPodGangs(ctx, logger, ss); err != nil {
 			return err
 		}
@@ -480,7 +485,7 @@ func getExpectedPodCliqueFQNsByPCSGReplica(pcsg *grovecorev1beta1.PodCliqueScali
 
 // getExistingPCLQs retrieves all PodCliques owned by the specified PodCliqueScalingGroup
 func (r _resource) getExistingPCLQs(ctx context.Context, pcsg *grovecorev1beta1.PodCliqueScalingGroup) ([]grovecorev1beta1.PodClique, error) {
-	existingPCLQs, err := componentutils.GetPCLQsByOwner(ctx, r.client, apiconstants.KindPodCliqueScalingGroup, client.ObjectKeyFromObject(pcsg), getPodCliqueSelectorLabels(pcsg.ObjectMeta))
+	existingPCLQs, err := componentutils.GetPCLQsByOwner(ctx, r.client, pcsg.ObjectMeta, getPodCliqueSelectorLabels(pcsg.ObjectMeta))
 	if err != nil {
 		return nil, groveerr.WrapError(err,
 			errCodeListPodCliquesForPCSG,
@@ -515,8 +520,8 @@ func getExpectedPCLQPodTemplateHashMap(pcs *grovecorev1beta1.PodCliqueSet, pcsg 
 // refreshExistingPCLQs removes all the excess PCLQs that belong to any PCSG replica > expectedPCSGReplicas.
 // After every successful delete operation of PCSG replica(s), this method will be called to ensure that further processing
 // operates on a consistent state of existing PCLQs.
-// NOTE: We will be adding expectations usage in this components as well. Then all deletions will be captured as expectations and after every
-// deletion of PCSG we will re-queued.
+// NOTE: We will be adding expectations usage in this components as well. Then all deletions will be captured
+// as expectations and after every deletion of PCSG we will re-queued.
 // refreshExistingPCLQs updates the sync context to remove PodCliques belonging to deleted PCSG replicas
 func (ss *syncSnapshot) refreshExistingPCLQs(pcsg *grovecorev1beta1.PodCliqueScalingGroup) error {
 	revisedExistingPCLQs := make([]grovecorev1beta1.PodClique, 0, len(ss.existingPCLQs))
@@ -542,26 +547,33 @@ func (ss *syncSnapshot) refreshExistingPCLQs(pcsg *grovecorev1beta1.PodCliqueSca
 	return nil
 }
 
-// ensurePCSGResourceClaims creates PCSG-level AllReplicas and PerReplica ResourceClaims
-// and cleans up stale PerReplica RCs from previous scale-in operations.
+// ensurePCSGResourceClaims creates PCSG-level AllReplicas and PerReplica ResourceClaims and cleans up stale PerReplica
+// ResourceClaims from previous scale-in operations.
 func (r _resource) ensurePCSGResourceClaims(ctx context.Context, ss *syncSnapshot) error {
 	if ss.pcsgConfig == nil || len(ss.pcsgConfig.ResourceSharing) == 0 {
 		return nil
 	}
 	resourceSharers := resourceclaim.ResourceSharersFromPCSG(ss.pcsgConfig.ResourceSharing)
-	labels := resourceclaim.ResourceClaimLabels(ss.pcs.Name)
-	labels[apicommon.LabelPodCliqueScalingGroup] = ss.pcsg.Name
+	selectorLabels := resourceclaim.ResourceClaimLabels(ss.pcs.Name)
+	selectorLabels[apicommon.LabelPodCliqueScalingGroup] = ss.pcsg.Name
 
-	if err := r.ensurePCSGAllReplicasRCs(ctx, ss, resourceSharers, labels); err != nil {
+	// claimLabels adds the PCS replica-index label when creating or updating desired claims. Cleanup must use
+	// selectorLabels without that additional label. Stale claims created before this label was introduced may not have it,
+	// and the ensure calls below do not update stale claims. Using claimLabels for cleanup would therefore skip those
+	// claims instead of deleting them.
+	claimLabels := maps.Clone(selectorLabels)
+	claimLabels[apicommon.LabelPodCliqueSetReplicaIndex] = strconv.Itoa(ss.pcsReplicaIndex)
+
+	if err := r.ensurePCSGAllReplicasRCs(ctx, ss, resourceSharers, claimLabels); err != nil {
 		return err
 	}
-	if err := r.ensurePCSGPerReplicaRCs(ctx, ss, resourceSharers, labels); err != nil {
+	if err := r.ensurePCSGPerReplicaRCs(ctx, ss, resourceSharers, claimLabels); err != nil {
 		return err
 	}
 
 	return resourceclaim.CleanupStalePerReplicaRCs(
 		ctx, r.client,
-		ss.pcsg.Namespace, labels,
+		ss.pcsg.Namespace, selectorLabels,
 		int(ss.pcsg.Spec.Replicas),
 		apicommon.LabelPodCliqueScalingGroupReplicaIndex,
 	)

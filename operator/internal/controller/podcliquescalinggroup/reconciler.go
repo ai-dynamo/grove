@@ -60,6 +60,12 @@ func NewReconciler(mgr ctrl.Manager, controllerCfg groveconfigv1beta1.PodCliqueS
 	}
 }
 
+// GetPCSReplicaResourceObserver returns the existing PodCliqueScalingGroup
+// component registry's read-only observer for PCS replica resources.
+func (r *Reconciler) GetPCSReplicaResourceObserver() component.PCSReplicaResourceObserver {
+	return r.operatorRegistry
+}
+
 // Reconcile reconciles a PodCliqueScalingGroup resource.
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := ctrllogger.FromContext(ctx).WithName(controllerName)

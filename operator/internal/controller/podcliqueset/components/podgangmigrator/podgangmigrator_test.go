@@ -21,11 +21,14 @@ import (
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	apiconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
+	configv1beta1 "github.com/ai-dynamo/grove/operator/api/config/v1beta1"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	groveclientscheme "github.com/ai-dynamo/grove/operator/internal/client"
-	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/components/sync"
+	"github.com/ai-dynamo/grove/operator/internal/constants"
+	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/sync"
 	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
 	"github.com/ai-dynamo/grove/operator/internal/scheduler"
+	"github.com/ai-dynamo/grove/operator/internal/scheduler/kai"
 	testutils "github.com/ai-dynamo/grove/operator/test/utils"
 
 	groveschedulerv1alpha1 "github.com/ai-dynamo/grove/scheduler/api/core/v1alpha1"
@@ -223,8 +226,9 @@ func TestSyncHoldsGateUntilEpochPodGangsExist(t *testing.T) {
 	operator := New(cl, groveclientscheme.Scheme, newFakeRegistry()).(*_resource)
 
 	pcs := getPCS(t, cl)
-	_, err := operator.Sync(context.Background(), logr.Discard(), pcs, &pcssync.State{ExpectedReplicaIndices: lo.Range(int(pcs.Spec.Replicas))})
-	assert.True(t, groveerr.IsContinueReconcileAndRequeue(err))
+	result, err := operator.Sync(context.Background(), logr.Discard(), pcs, &pcssync.State{ExpectedReplicaIndices: lo.Range(int(pcs.Spec.Replicas))})
+	require.NoError(t, err)
+	assert.Equal(t, pcssync.Result{RequeueAfter: new(constants.ComponentSyncRetryInterval)}, result)
 
 	// The relabeling still happened, but the gate is held until the epoch PodGangs exist.
 	assertReplicaMigrated(t, cl, 0, epochs)
@@ -284,6 +288,27 @@ func TestMigratePodSkipsMembershipWhenBackendHasNoAnnotations(t *testing.T) {
 	got := getPod(t, cl, pod.Name)
 	assert.Equal(t, "epoch-podgang", got.Labels[apicommon.LabelPodGang])
 	assert.NotContains(t, got.Annotations, testMembershipAnnotationKey, "backend without membership annotations must add none")
+}
+
+func TestMigratePodLeavesKAIMembershipToReplicaPodGroupReconciliation(t *testing.T) {
+	for _, membership := range []string{"legacy-podgang", "grove-pcs-0"} {
+		t.Run(membership, func(t *testing.T) {
+			pod := testutils.NewPodBuilder("p0", testNamespace).
+				WithLabels(map[string]string{apicommon.LabelPodGang: "legacy-podgang", apicommon.LabelBasePodGang: "legacy-podgang"}).
+				WithSchedulerName(string(configv1beta1.SchedulerNameKai)).Build()
+			pod.Annotations = map[string]string{"pod-group-name": membership}
+			pod.Labels["kai.scheduler/subgroup-name"] = "existing-leaf"
+			cl := newMigratorClient(pod)
+			backend := kai.New(cl, cl.Scheme(), nil, configv1beta1.SchedulerProfile{Name: configv1beta1.SchedulerNameKai})
+			r := New(cl, cl.Scheme(), fakeRegistry{backend: backend}).(*_resource)
+			require.NoError(t, r.migratePodLabelsAndAnnotations(context.Background(), pod, "epoch-podgang"))
+			got := getPod(t, cl, pod.Name)
+			assert.Equal(t, "epoch-podgang", got.Labels[apicommon.LabelPodGang])
+			assert.NotContains(t, got.Labels, apicommon.LabelBasePodGang)
+			assert.Equal(t, membership, got.Annotations["pod-group-name"])
+			assert.Equal(t, "existing-leaf", got.Labels["kai.scheduler/subgroup-name"])
+		})
+	}
 }
 
 func TestDeleteIsNoOp(t *testing.T) {

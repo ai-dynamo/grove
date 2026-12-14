@@ -22,8 +22,9 @@ import (
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	apiconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
+	"github.com/ai-dynamo/grove/operator/internal/constants"
 	"github.com/ai-dynamo/grove/operator/internal/controller/common/component"
-	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/components/sync"
+	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/sync"
 	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
 	"github.com/ai-dynamo/grove/operator/internal/podgangmigrator"
 	"github.com/ai-dynamo/grove/operator/internal/scheduler"
@@ -99,8 +100,8 @@ func (r _resource) Sync(ctx context.Context, logger logr.Logger, pcs *grovecorev
 	if !allCreated {
 		// Continue the reconcile so the PodGang component creates the missing PodGangs, then requeue to
 		// re-check and lift the gate.
-		return pcssync.Result{}, groveerr.NewContinueReconcileAndRequeue(component.OperationSync,
-			fmt.Sprintf("All epoch-schemed PodGangs for PodCliqueSet %v are not yet created, holding the migration gate until they exist", client.ObjectKeyFromObject(pcs)))
+		logger.V(1).Info("Holding the migration gate until all epoch-schemed PodGangs exist")
+		return pcssync.Result{RequeueAfter: new(constants.ComponentSyncRetryInterval)}, nil
 	}
 	return pcssync.Result{}, r.clearMigrationGate(ctx, logger, pcs)
 }
@@ -305,7 +306,7 @@ func (r _resource) allEpochBasedPodGangsCreated(ctx context.Context, pcs *grovec
 		}
 		pcsRnr := apicommon.ResourceNameReplica{Name: pcs.Name, Replica: pcsReplicaIndex}
 		for _, entry := range pgm.Spec.Entries {
-			expectedPodGangNames := expectedPodGangNamesForEntry(pcsRnr, entry)
+			expectedPodGangNames := componentutils.ExpectedPodGangNamesForEntry(pcsRnr, entry)
 			for _, expectedPodGangName := range expectedPodGangNames {
 				pgExists, err := r.podGangExists(ctx, pcs.Namespace, expectedPodGangName)
 				if err != nil {
@@ -318,21 +319,6 @@ func (r _resource) allEpochBasedPodGangsCreated(ctx context.Context, pcs *grovec
 		}
 	}
 	return true, nil
-}
-
-// expectedPodGangNamesForEntry computes the expected PodGang names that are associated to the given PodGangEntry.
-// For an anchor entry, there will be just one PodGang and for non-anchor entry there can be one or more PodGangs.
-func expectedPodGangNamesForEntry(pcsRnr apicommon.ResourceNameReplica, entry grovecorev1beta1.PodGangEntry) []string {
-	if entry.Role == grovecorev1beta1.PodGangEntryRoleAnchor {
-		return []string{apicommon.GenerateAnchorPodGangName(pcsRnr, entry.Epoch)}
-	}
-	var nonAnchorPodGangNames []string
-	for pcsgName, pcsgReplicaIndices := range entry.PCSGReplicaIndices {
-		for _, pcsgReplicaIndex := range pcsgReplicaIndices {
-			nonAnchorPodGangNames = append(nonAnchorPodGangNames, apicommon.GenerateNonAnchorPodGangName(pcsRnr, entry.Epoch, pcsgName, pcsgReplicaIndex))
-		}
-	}
-	return nonAnchorPodGangNames
 }
 
 // podGangExists reports whether the named PodGang exists in the namespace.

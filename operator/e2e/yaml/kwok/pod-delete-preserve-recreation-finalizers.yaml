@@ -1,0 +1,23 @@
+# Preserve the explicit descendant-deletion hold used by RR25. KWOK's default fast
+# Pod deletion removes finalizers; this override issues deletion without stripping
+# them, so an old Pod remains observable until the test releases its finalizer.
+# Only the selected test Pod carries this label; ordinary workload Pods are unaffected.
+apiVersion: kwok.x-k8s.io/v1alpha1
+kind: Stage
+metadata:
+  name: pod-delete-preserve-recreation-finalizers
+spec:
+  resourceRef:
+    apiGroup: v1
+    kind: Pod
+  selector:
+    matchExpressions:
+      - key: .metadata.deletionTimestamp
+        operator: Exists
+      - key: '.metadata.labels["e2e.grove.io/preserve-recreation-finalizers"]'
+        operator: In
+        values:
+          - "true"
+  weight: 20
+  next:
+    delete: true
