@@ -269,13 +269,28 @@ func ListPodCliqueSetRuntimeInfoShardsForPCS(ctx context.Context, cl client.Clie
 }
 
 // DeleteRuntimeInfoShardIfEmpty deletes shard when both its Spec.ReplicaRuntimeInfos and
-// Status.ReplicaStates are empty. Returns true if the shard was deleted, or false if it was
-// non-empty or already absent.
+// Status.ReplicaStates are empty. When shard carries a UID or ResourceVersion, they are
+// passed as delete preconditions so a concurrent write that repopulates the shard causes a
+// 409 Conflict instead of silently deleting the updated object. Returns true if the shard
+// was deleted, or false if it was non-empty or already absent.
 func DeleteRuntimeInfoShardIfEmpty(ctx context.Context, cl client.Client, shard *grovecorev1beta1.PodCliqueSetRuntimeInfoShard) (bool, error) {
 	if shard == nil || !IsRuntimeInfoShardEmpty(shard) {
 		return false, nil
 	}
-	if err := cl.Delete(ctx, shard); err != nil {
+	var opts []client.DeleteOption
+	preconditions := client.Preconditions{}
+	if shard.UID != "" {
+		uid := shard.UID
+		preconditions.UID = &uid
+	}
+	if shard.ResourceVersion != "" {
+		rv := shard.ResourceVersion
+		preconditions.ResourceVersion = &rv
+	}
+	if preconditions.UID != nil || preconditions.ResourceVersion != nil {
+		opts = append(opts, preconditions)
+	}
+	if err := cl.Delete(ctx, shard, opts...); err != nil {
 		if apierrors.IsNotFound(err) {
 			return false, nil
 		}

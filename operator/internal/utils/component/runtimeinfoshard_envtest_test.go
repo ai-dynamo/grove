@@ -132,7 +132,28 @@ func TestPodCliqueSetRuntimeInfoShard_Envtest(t *testing.T) {
 
 		finalShard, err := GetPodCliqueSetRuntimeInfoShard(ctx, cl, client.ObjectKeyFromObject(pcs), 0)
 		require.NoError(t, err)
-		deleted, err := DeleteRuntimeInfoShardIfEmpty(ctx, cl, finalShard)
+
+		// Simulate a stale empty snapshot racing a concurrent write: the ResourceVersion
+		// precondition must reject the delete with 409 Conflict and preserve the new entry.
+		staleEmpty := finalShard.DeepCopy()
+		require.NoError(t, UpsertReplicaRuntimeInfo(finalShard, 0, grovecorev1beta1.PodCliqueSetReplicaRuntimeInfo{Index: 5}))
+		require.NoError(t, cl.Update(ctx, finalShard))
+
+		deleted, err := DeleteRuntimeInfoShardIfEmpty(ctx, cl, staleEmpty)
+		require.Error(t, err)
+		assert.True(t, apierrors.IsConflict(err), "expected Conflict for stale empty delete, got: %v", err)
+		assert.False(t, deleted)
+
+		// Clear the concurrently added entry and confirm deleting at the current ResourceVersion succeeds.
+		reloaded, err := GetPodCliqueSetRuntimeInfoShard(ctx, cl, client.ObjectKeyFromObject(pcs), 0)
+		require.NoError(t, err)
+		assert.Equal(t, []grovecorev1beta1.PodCliqueSetReplicaRuntimeInfo{{Index: 5}}, reloaded.Spec.ReplicaRuntimeInfos)
+		DeleteReplicaRuntimeInfo(reloaded, 5)
+		require.NoError(t, cl.Update(ctx, reloaded))
+
+		finalEmpty, err := GetPodCliqueSetRuntimeInfoShard(ctx, cl, client.ObjectKeyFromObject(pcs), 0)
+		require.NoError(t, err)
+		deleted, err = DeleteRuntimeInfoShardIfEmpty(ctx, cl, finalEmpty)
 		require.NoError(t, err)
 		assert.True(t, deleted)
 

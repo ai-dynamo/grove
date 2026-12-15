@@ -36,12 +36,14 @@ import (
 	pclqcomponent "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/components/podclique"
 	pcsreplicacomponent "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/components/podcliquesetreplica"
 	podgangcomponent "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/components/podgang"
+	runtimeinfoshardcomponent "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/components/runtimeinfoshard"
 	pcsexpectations "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/expectations"
 	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/sync"
 	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
 	"github.com/ai-dynamo/grove/operator/internal/expect"
 	"github.com/ai-dynamo/grove/operator/internal/mnnvl"
 	"github.com/ai-dynamo/grove/operator/internal/scheduler"
+	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
 	testutils "github.com/ai-dynamo/grove/operator/test/utils"
 
 	groveschedulerv1alpha1 "github.com/ai-dynamo/grove/scheduler/api/core/v1alpha1"
@@ -498,7 +500,7 @@ func TestDifferentIndexSourceCleanupRequiresObservation(t *testing.T) {
 	participants := []component.Kind{
 		component.KindPodClique, component.KindPodCliqueScalingGroup, component.KindHeadlessService,
 		component.KindPodGang, component.KindHorizontalPodAutoscaler, component.KindPodGangMap,
-		component.KindResourceClaim, component.KindComputeDomain,
+		component.KindPodCliqueSetRuntimeInfoShard, component.KindResourceClaim, component.KindComputeDomain,
 	}
 	tests := []struct {
 		name               string
@@ -510,9 +512,11 @@ func TestDifferentIndexSourceCleanupRequiresObservation(t *testing.T) {
 		{name: "remaining ResourceClaims keep the source pending", pendingParticipant: component.KindResourceClaim},
 		{name: "remaining ComputeDomains keep the source pending", pendingParticipant: component.KindComputeDomain},
 		{name: "remaining PodGangMaps keep the source pending", pendingParticipant: component.KindPodGangMap},
+		{name: "remaining PodCliqueSetRuntimeInfoShards keep the source pending", pendingParticipant: component.KindPodCliqueSetRuntimeInfoShard},
 		{name: "missing ResourceClaim observer cannot release the source", missingParticipant: component.KindResourceClaim},
 		{name: "missing ComputeDomain observer cannot release the source", missingParticipant: component.KindComputeDomain},
 		{name: "missing PodGangMap observer cannot release the source", missingParticipant: component.KindPodGangMap},
+		{name: "missing PodCliqueSetRuntimeInfoShard observer cannot release the source", missingParticipant: component.KindPodCliqueSetRuntimeInfoShard},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1338,6 +1342,7 @@ func TestGetKindSyncGroups(t *testing.T) {
 		component.KindPodCliqueScalingGroup,
 		component.KindPodGang,
 		component.KindPodGangMap,
+		component.KindPodCliqueSetRuntimeInfoShard,
 		component.KindPodGangMigrator,
 	}
 
@@ -2028,4 +2033,158 @@ func newPCSDescendantObservers(t *testing.T, cl client.Client) (component.PCSRep
 	pclqObserver, err := pclqcomponents.CreateOperatorRegistry(mgr, eventRecorder, expect.NewExpectationsStore(), &testutils.FakeSchedulerRegistry{})
 	require.NoError(t, err)
 	return pcsgObserver, pclqObserver
+}
+
+// TestSyncPodCliqueSetResourcesPrunesRuntimeInfoShardsOnScaleIn exercises the real
+// runtimeinfoshard component operator inside syncPodCliqueSetResources: scaling in
+// replicas prunes their Spec and Status entries, preserves surviving replicas in a
+// shared shard, deletes shards that become empty, and confirms cleanup so
+// ScalingProgress clears.
+func TestSyncPodCliqueSetResourcesPrunesRuntimeInfoShardsOnScaleIn(t *testing.T) {
+	t.Parallel()
+	pcs := testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, "pcs-uid").
+		WithReplicas(1).
+		WithScalingProgress(&grovecorev1beta1.PodCliqueSetScalingProgress{
+			ScaleInReplicaIndices: []int32{1, 1000},
+		}).Build()
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, grovecorev1beta1.AddToScheme(scheme))
+
+	shard0, err := componentutils.NewPodCliqueSetRuntimeInfoShard(pcs, 0, scheme)
+	require.NoError(t, err)
+	require.NoError(t, componentutils.UpsertReplicaRuntimeInfo(shard0, 0, grovecorev1beta1.PodCliqueSetReplicaRuntimeInfo{Index: 0}))
+	require.NoError(t, componentutils.UpsertReplicaRuntimeInfo(shard0, 0, grovecorev1beta1.PodCliqueSetReplicaRuntimeInfo{Index: 1}))
+	require.NoError(t, componentutils.UpsertReplicaRuntimeState(shard0, 0, grovecorev1beta1.ReplicaRuntimeState{Index: 0}))
+	require.NoError(t, componentutils.UpsertReplicaRuntimeState(shard0, 0, grovecorev1beta1.ReplicaRuntimeState{Index: 1}))
+
+	shard1, err := componentutils.NewPodCliqueSetRuntimeInfoShard(pcs, 1, scheme)
+	require.NoError(t, err)
+	require.NoError(t, componentutils.UpsertReplicaRuntimeInfo(shard1, 1, grovecorev1beta1.PodCliqueSetReplicaRuntimeInfo{Index: 1000}))
+	require.NoError(t, componentutils.UpsertReplicaRuntimeState(shard1, 1, grovecorev1beta1.ReplicaRuntimeState{Index: 1000}))
+
+	cl := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(pcs, shard0, shard1).
+		WithStatusSubresource(pcs, &grovecorev1beta1.PodCliqueSetRuntimeInfoShard{}).
+		Build()
+
+	reg := component.NewOperatorRegistry[grovecorev1beta1.PodCliqueSet, pcssync.State, pcssync.Result]()
+	reg.Register(component.KindPodCliqueSetReplica, componentSyncTestOperator{
+		sync: func(_ context.Context, _ logr.Logger, _ *grovecorev1beta1.PodCliqueSet, state *pcssync.State) (pcssync.Result, error) {
+			state.ExpectedReplicaIndices = []int{0}
+			state.ScaleInReplicaIndices = []int{1, 1000}
+			return pcssync.Result{}, nil
+		},
+	})
+	reg.Register(component.KindPodCliqueSetRuntimeInfoShard, runtimeinfoshardcomponent.New(cl), component.AsReplicaScoped())
+
+	emptyObserver := pcsReplicaResourceObserverFunc(func(context.Context, *grovecorev1beta1.PodCliqueSet, []int) ([]int, error) {
+		return nil, nil
+	})
+	reconciler := &Reconciler{
+		client:                        cl,
+		eventRecorder:                 record.NewFakeRecorder(10),
+		operatorRegistry:              reg,
+		scalingProgressExpectations:   &pcsexpectations.ScalingProgress{},
+		currentlyUpdatingExpectations: &pcsexpectations.CurrentlyUpdating{},
+		pcsgResourceObserver:          emptyObserver,
+		pclqResourceObserver:          emptyObserver,
+	}
+
+	stepResult := reconciler.syncPodCliqueSetResources(t.Context(), logr.Discard(), pcs, &pcssync.State{})
+	result, err := stepResult.Result()
+	require.NoError(t, err)
+	assert.Equal(t, constants.InformerCacheSyncRetryInterval, result.RequeueAfter, "persisted scale-in completion must wait for informer cache visibility")
+
+	// shard0 retains only replica 0; shard1 is deleted because it became empty.
+	gotShard0, err := componentutils.GetPodCliqueSetRuntimeInfoShard(t.Context(), cl, client.ObjectKeyFromObject(pcs), 0)
+	require.NoError(t, err)
+	assert.Equal(t, []grovecorev1beta1.PodCliqueSetReplicaRuntimeInfo{{Index: 0}}, gotShard0.Spec.ReplicaRuntimeInfos)
+	assert.Equal(t, []grovecorev1beta1.ReplicaRuntimeState{{Index: 0}}, gotShard0.Status.ReplicaStates)
+
+	_, err = componentutils.GetPodCliqueSetRuntimeInfoShard(t.Context(), cl, client.ObjectKeyFromObject(pcs), 1)
+	assert.True(t, apierrors.IsNotFound(err), "empty shard1 must be deleted")
+
+	persistedPCS := &grovecorev1beta1.PodCliqueSet{}
+	require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(pcs), persistedPCS))
+	assert.Nil(t, persistedPCS.Status.ScalingProgress, "confirmed scale-in must clear ScalingProgress")
+}
+
+// TestSyncPodCliqueSetResourcesTerminatingRuntimeInfoShardBlocksReplacementCleanup verifies
+// that a terminating PodCliqueSetRuntimeInfoShard held by a finalizer prevents replacement
+// source cleanup confirmation until the shard disappears.
+func TestSyncPodCliqueSetResourcesTerminatingRuntimeInfoShardBlocksReplacementCleanup(t *testing.T) {
+	t.Parallel()
+	pcs := testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, "pcs-uid").
+		WithReplicas(1).
+		WithUpdateProgress(&grovecorev1beta1.PodCliqueSetUpdateProgress{
+			RequiresReplicaRecreation: new(true),
+			CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{
+				ReplicaIndex: 2,
+				Replacement:  &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{TargetReplicaIndex: 1},
+			}},
+		}).Build()
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, grovecorev1beta1.AddToScheme(scheme))
+
+	terminatingShard, err := componentutils.NewPodCliqueSetRuntimeInfoShard(pcs, 0, scheme)
+	require.NoError(t, err)
+	now := metav1.Now()
+	terminatingShard.DeletionTimestamp = &now
+	terminatingShard.Finalizers = []string{"test.grove.io/hold"}
+
+	cl := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(pcs, terminatingShard).
+		WithStatusSubresource(pcs, &grovecorev1beta1.PodCliqueSetRuntimeInfoShard{}).
+		Build()
+
+	reg := component.NewOperatorRegistry[grovecorev1beta1.PodCliqueSet, pcssync.State, pcssync.Result]()
+	reg.Register(component.KindPodCliqueSetReplica, componentSyncTestOperator{
+		sync: func(_ context.Context, _ logr.Logger, _ *grovecorev1beta1.PodCliqueSet, state *pcssync.State) (pcssync.Result, error) {
+			state.ExpectedReplicaIndices = []int{1}
+			state.ScaleInReplicaIndices = []int{2}
+			return pcssync.Result{}, nil
+		},
+	})
+	reg.Register(component.KindPodCliqueSetRuntimeInfoShard, runtimeinfoshardcomponent.New(cl), component.AsReplicaScoped())
+
+	emptyObserver := pcsReplicaResourceObserverFunc(func(context.Context, *grovecorev1beta1.PodCliqueSet, []int) ([]int, error) {
+		return nil, nil
+	})
+	reconciler := &Reconciler{
+		client:                        cl,
+		eventRecorder:                 record.NewFakeRecorder(10),
+		operatorRegistry:              reg,
+		scalingProgressExpectations:   &pcsexpectations.ScalingProgress{},
+		currentlyUpdatingExpectations: &pcsexpectations.CurrentlyUpdating{},
+		pcsgResourceObserver:          emptyObserver,
+		pclqResourceObserver:          emptyObserver,
+	}
+
+	// While shard-0 is terminating, replacement source 2 cleanup must remain pending.
+	stepResult := reconciler.syncPodCliqueSetResources(t.Context(), logr.Discard(), pcs, &pcssync.State{})
+	result, err := stepResult.Result()
+	require.NoError(t, err)
+	assert.Equal(t, constants.ComponentSyncRetryInterval, result.RequeueAfter)
+	assert.Nil(t, pcs.Status.UpdateProgress.CurrentlyUpdating[0].Replacement.SourceCleanupCompletedAt,
+		"terminating shard must block replacement source cleanup confirmation")
+
+	// Once the finalizer is removed and the terminating shard disappears, cleanup confirms.
+	gotShard := &grovecorev1beta1.PodCliqueSetRuntimeInfoShard{}
+	require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(terminatingShard), gotShard))
+	gotShard.Finalizers = nil
+	require.NoError(t, cl.Update(t.Context(), gotShard))
+
+	stepResult = reconciler.syncPodCliqueSetResources(t.Context(), logr.Discard(), pcs, &pcssync.State{})
+	result, err = stepResult.Result()
+	require.NoError(t, err)
+	assert.Equal(t, constants.InformerCacheSyncRetryInterval, result.RequeueAfter)
+
+	persistedPCS := &grovecorev1beta1.PodCliqueSet{}
+	require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(pcs), persistedPCS))
+	require.NotNil(t, persistedPCS.Status.UpdateProgress.CurrentlyUpdating[0].Replacement.SourceCleanupCompletedAt,
+		"source cleanup must confirm once the terminating shard disappears")
 }
