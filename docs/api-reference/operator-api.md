@@ -1504,7 +1504,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `replicaRuntimeInfos` _[PodCliqueSetReplicaRuntimeInfo](#podcliquesetreplicaruntimeinfo) array_ | ReplicaRuntimeInfos is a sparse list of per-replica metadata keyed by replica index. |  |  |
+| `replicaRuntimeInfos` _[PodCliqueSetReplicaRuntimeInfo](#podcliquesetreplicaruntimeinfo) array_ | ReplicaRuntimeInfos is a sparse list of per-replica metadata keyed by replica index. |  | MaxItems: 1000 <br /> |
 
 
 #### PodCliqueSetRuntimeInfoShardStatus
@@ -1520,7 +1520,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `replicaStates` _[ReplicaRuntimeState](#replicaruntimestate) array_ | ReplicaStates is a sparse list of per-replica runtime state keyed by replica index. |  |  |
+| `replicaStates` _[ReplicaRuntimeState](#replicaruntimestate) array_ | ReplicaStates is a sparse list of per-replica runtime state keyed by replica index. |  | MaxItems: 1000 <br /> |
 
 
 #### PodCliqueSetScalingProgress

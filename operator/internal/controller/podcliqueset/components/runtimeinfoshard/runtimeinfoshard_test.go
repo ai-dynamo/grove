@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
+	"github.com/ai-dynamo/grove/operator/internal/constants"
 	"github.com/ai-dynamo/grove/operator/internal/controller/common/component"
 	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/sync"
 	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
@@ -31,6 +32,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -305,6 +307,83 @@ func TestSyncErrors(t *testing.T) {
 	})
 }
 
+func TestSyncConflictRetriesWithoutErrorAndContinuesOtherShards(t *testing.T) {
+	t.Parallel()
+	scheme := newTestScheme(t)
+	pcs := newTestPCS(testPCSName, "pcs-uid-1")
+	conflictErr := apierrors.NewConflict(schema.GroupResource{Group: "grove.io", Resource: "podcliquesetruntimeinfoshards"}, "test-pcs-runtime-shard-0", errors.New("resourceVersion mismatch"))
+
+	t.Run("spec patch conflict requeues softly and still reconciles other shards", func(t *testing.T) {
+		t.Parallel()
+		shard0 := newShard(t, scheme, pcs, 0, []int32{0}, nil)
+		shard1 := newShard(t, scheme, pcs, 1, []int32{1000}, nil)
+		cl := newFakeClient(t, scheme, interceptor.Funcs{
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if obj.GetName() == shard0.Name {
+					return conflictErr
+				}
+				return c.Patch(ctx, obj, patch, opts...)
+			},
+		}, shard0, shard1)
+
+		res, err := New(cl).Sync(t.Context(), logr.Discard(), pcs, &pcssync.State{})
+		require.NoError(t, err)
+		require.NotNil(t, res.RequeueAfter)
+		assert.Equal(t, constants.ComponentSyncRetryInterval, *res.RequeueAfter)
+		assert.False(t, res.StopAndRequeue)
+
+		// shard1 was still pruned and deleted despite shard0 conflicting.
+		_, err = componentutils.GetPodCliqueSetRuntimeInfoShard(t.Context(), cl, client.ObjectKeyFromObject(pcs), 1)
+		assert.True(t, apierrors.IsNotFound(err))
+	})
+
+	t.Run("status patch conflict requeues softly and still reconciles other shards", func(t *testing.T) {
+		t.Parallel()
+		shard0 := newShard(t, scheme, pcs, 0, nil, []int32{0})
+		shard1 := newShard(t, scheme, pcs, 1, nil, []int32{1000})
+		cl := newFakeClient(t, scheme, interceptor.Funcs{
+			SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				if obj.GetName() == shard0.Name {
+					return conflictErr
+				}
+				return c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+			},
+		}, shard0, shard1)
+
+		res, err := New(cl).Sync(t.Context(), logr.Discard(), pcs, &pcssync.State{})
+		require.NoError(t, err)
+		require.NotNil(t, res.RequeueAfter)
+		assert.Equal(t, constants.ComponentSyncRetryInterval, *res.RequeueAfter)
+		assert.False(t, res.StopAndRequeue)
+
+		_, err = componentutils.GetPodCliqueSetRuntimeInfoShard(t.Context(), cl, client.ObjectKeyFromObject(pcs), 1)
+		assert.True(t, apierrors.IsNotFound(err))
+	})
+
+	t.Run("empty shard delete conflict requeues softly and still reconciles other shards", func(t *testing.T) {
+		t.Parallel()
+		shard0 := newShard(t, scheme, pcs, 0, []int32{0}, nil)
+		shard1 := newShard(t, scheme, pcs, 1, []int32{1000}, nil)
+		cl := newFakeClient(t, scheme, interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if obj.GetName() == shard0.Name {
+					return conflictErr
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+		}, shard0, shard1)
+
+		res, err := New(cl).Sync(t.Context(), logr.Discard(), pcs, &pcssync.State{})
+		require.NoError(t, err)
+		require.NotNil(t, res.RequeueAfter)
+		assert.Equal(t, constants.ComponentSyncRetryInterval, *res.RequeueAfter)
+		assert.False(t, res.StopAndRequeue)
+
+		_, err = componentutils.GetPodCliqueSetRuntimeInfoShard(t.Context(), cl, client.ObjectKeyFromObject(pcs), 1)
+		assert.True(t, apierrors.IsNotFound(err))
+	})
+}
+
 func TestReplicaIndicesWithRemainingResources(t *testing.T) {
 	t.Parallel()
 	scheme := newTestScheme(t)
@@ -320,20 +399,32 @@ func TestReplicaIndicesWithRemainingResources(t *testing.T) {
 	shard1.Finalizers = []string{"test.grove.io/hold"}
 	// shard2: controlled by older PCS UID (out of scope).
 	shard2 := newShard(t, scheme, oldPCS, 2, []int32{2000}, []int32{2000})
+	// shard3: controlled by pcs but missing required managed labels (out of scope for both Sync and observer).
+	unlabeledShard := newShard(t, scheme, pcs, 3, []int32{3000}, []int32{3000})
+	unlabeledShard.Labels = nil
 
-	cl := newFakeClient(t, scheme, interceptor.Funcs{}, shard0, shard1, shard2)
-	observer := New(cl).(component.PCSReplicaResourceObserver)
+	cl := newFakeClient(t, scheme, interceptor.Funcs{}, shard0, shard1, shard2, unlabeledShard)
+	op := New(cl)
+	observer := op.(component.PCSReplicaResourceObserver)
 
 	// Empty request returns nil without error.
 	got, err := observer.ReplicaIndicesWithRemainingResources(t.Context(), pcs, nil)
 	require.NoError(t, err)
 	assert.Nil(t, got)
 
-	// Index 3000 is in non-existent shard3 -> absent; 2000 is in unowned shard2 -> absent;
-	// 1005 is in terminating shard1 -> remaining; 0, 1, 2 are in shard0 -> remaining; 3 is absent.
-	got, err = observer.ReplicaIndicesWithRemainingResources(t.Context(), pcs, []int{3000, 2000, 1005, 3, 2, 1, 0})
+	// Index 4000 is in non-existent shard4 -> absent; 3000 is in unlabeled shard3 -> absent;
+	// 2000 is in unowned shard2 -> absent; 1005 is in terminating shard1 -> remaining;
+	// 0, 1, 2 are in shard0 -> remaining; 3 is absent.
+	got, err = observer.ReplicaIndicesWithRemainingResources(t.Context(), pcs, []int{4000, 3000, 2000, 1005, 3, 2, 1, 0})
 	require.NoError(t, err)
 	assert.Equal(t, []int{0, 1, 2, 1005}, got)
+
+	// Sync also skips the unlabeled shard, confirming symmetric scope with the observer.
+	_, err = op.Sync(t.Context(), logr.Discard(), pcs, &pcssync.State{ExpectedReplicaIndices: []int{0, 1, 2}})
+	require.NoError(t, err)
+	gotUnlabeled, err := componentutils.GetPodCliqueSetRuntimeInfoShard(t.Context(), cl, client.ObjectKeyFromObject(pcs), 3)
+	require.NoError(t, err)
+	assert.Len(t, gotUnlabeled.Spec.ReplicaRuntimeInfos, 1)
 }
 
 func TestReplicaIndicesWithRemainingResourcesErrors(t *testing.T) {

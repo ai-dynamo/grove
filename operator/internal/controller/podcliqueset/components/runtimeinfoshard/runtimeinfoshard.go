@@ -21,6 +21,7 @@ import (
 	"slices"
 
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
+	"github.com/ai-dynamo/grove/operator/internal/constants"
 	"github.com/ai-dynamo/grove/operator/internal/controller/common/component"
 	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/sync"
 	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
@@ -30,6 +31,7 @@ import (
 	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -107,17 +109,26 @@ func (r _resource) Sync(
 	}
 
 	expectedIndices := sets.New(state.ExpectedReplicaIndices...)
+	anyConflicted := false
 	for i := range shards {
-		if err := r.reconcileShard(ctx, logger, &shards[i], expectedIndices); err != nil {
+		conflicted, err := r.reconcileShard(ctx, logger, &shards[i], expectedIndices)
+		if err != nil {
 			return pcssync.Result{}, err
 		}
+		if conflicted {
+			anyConflicted = true
+		}
+	}
+	if anyConflicted {
+		return pcssync.Result{RequeueAfter: new(constants.ComponentSyncRetryInterval)}, nil
 	}
 	return pcssync.Result{}, nil
 }
 
 // ReplicaIndicesWithRemainingResources returns the subset of pcsReplicaIndices that still have
 // an entry in Spec.ReplicaRuntimeInfos or Status.ReplicaStates of their owning shard, or whose
-// owning shard is currently terminating.
+// owning shard is currently terminating. Only shards matching both the controller OwnerReference
+// and PodCliqueSetRuntimeInfoShardLabels are in scope, matching Sync.
 func (r _resource) ReplicaIndicesWithRemainingResources(
 	ctx context.Context,
 	pcs *grovecorev1beta1.PodCliqueSet,
@@ -133,6 +144,7 @@ func (r _resource) ReplicaIndicesWithRemainingResources(
 	}
 
 	pcsObjKey := client.ObjectKeyFromObject(pcs)
+	expectedLabels := labels.SelectorFromSet(componentutils.PodCliqueSetRuntimeInfoShardLabels(pcs.Name))
 	remaining := sets.New[int]()
 	for _, shardNo := range shardNos {
 		shard, err := componentutils.GetPodCliqueSetRuntimeInfoShard(ctx, r.client, pcsObjKey, shardNo)
@@ -147,7 +159,7 @@ func (r _resource) ReplicaIndicesWithRemainingResources(
 				fmt.Sprintf("failed to get PodCliqueSetRuntimeInfoShard %d for PodCliqueSet %v", shardNo, pcsObjKey),
 			)
 		}
-		if !metav1.IsControlledBy(shard, pcs) {
+		if !metav1.IsControlledBy(shard, pcs) || !expectedLabels.Matches(labels.Set(shard.Labels)) {
 			continue
 		}
 		if !shard.DeletionTimestamp.IsZero() {
@@ -202,9 +214,9 @@ func (r _resource) reconcileShard(
 	logger logr.Logger,
 	shard *grovecorev1beta1.PodCliqueSetRuntimeInfoShard,
 	expectedIndices sets.Set[int],
-) error {
+) (bool, error) {
 	if !shard.DeletionTimestamp.IsZero() {
-		return nil
+		return false, nil
 	}
 
 	specToRemove := unexpectedSpecIndices(shard.Spec.ReplicaRuntimeInfos, expectedIndices)
@@ -216,9 +228,13 @@ func (r _resource) reconcileShard(
 		patch := client.MergeFromWithOptions(originalSpec, client.MergeFromWithOptimisticLock{})
 		if err := r.client.Patch(ctx, shard, patch); err != nil {
 			if apierrors.IsNotFound(err) {
-				return nil
+				return false, nil
 			}
-			return groveerr.WrapError(
+			if apierrors.IsConflict(err) {
+				logger.V(1).Info("Conflict pruning spec entries from PodCliqueSetRuntimeInfoShard, will retry", "shard", client.ObjectKeyFromObject(shard))
+				return true, nil
+			}
+			return false, groveerr.WrapError(
 				err,
 				errCodePatchRuntimeInfoShard,
 				component.OperationSync,
@@ -237,9 +253,13 @@ func (r _resource) reconcileShard(
 		patch := client.MergeFromWithOptions(originalStatus, client.MergeFromWithOptimisticLock{})
 		if err := r.client.Status().Patch(ctx, shard, patch); err != nil {
 			if apierrors.IsNotFound(err) {
-				return nil
+				return false, nil
 			}
-			return groveerr.WrapError(
+			if apierrors.IsConflict(err) {
+				logger.V(1).Info("Conflict pruning status entries from PodCliqueSetRuntimeInfoShard, will retry", "shard", client.ObjectKeyFromObject(shard))
+				return true, nil
+			}
+			return false, groveerr.WrapError(
 				err,
 				errCodePatchRuntimeInfoShardStatus,
 				component.OperationSync,
@@ -251,7 +271,11 @@ func (r _resource) reconcileShard(
 
 	deleted, err := componentutils.DeleteRuntimeInfoShardIfEmpty(ctx, r.client, shard)
 	if err != nil {
-		return groveerr.WrapError(
+		if apierrors.IsConflict(err) {
+			logger.V(1).Info("Conflict deleting empty PodCliqueSetRuntimeInfoShard, will retry", "shard", client.ObjectKeyFromObject(shard))
+			return true, nil
+		}
+		return false, groveerr.WrapError(
 			err,
 			errCodeDeleteRuntimeInfoShard,
 			component.OperationSync,
@@ -261,7 +285,7 @@ func (r _resource) reconcileShard(
 	if deleted {
 		logger.Info("Deleted empty PodCliqueSetRuntimeInfoShard", "shard", client.ObjectKeyFromObject(shard))
 	}
-	return nil
+	return false, nil
 }
 
 func unexpectedSpecIndices(entries []grovecorev1beta1.PodCliqueSetReplicaRuntimeInfo, expectedIndices sets.Set[int]) []int32 {

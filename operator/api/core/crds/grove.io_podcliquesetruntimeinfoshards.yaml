@@ -68,6 +68,7 @@ spec:
                   required:
                   - index
                   type: object
+                maxItems: 1000
                 type: array
                 x-kubernetes-list-map-keys:
                 - index
@@ -94,6 +95,7 @@ spec:
                   required:
                   - index
                   type: object
+                maxItems: 1000
                 type: array
                 x-kubernetes-list-map-keys:
                 - index

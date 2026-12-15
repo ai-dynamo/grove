@@ -424,6 +424,8 @@ func TestInstallCRDs_PodCliqueSetRuntimeInfoShardSchema(t *testing.T) {
 	specInfos := v.Schema.OpenAPIV3Schema.Properties["spec"].Properties["replicaRuntimeInfos"]
 	assert.Equal(t, "map", *specInfos.XListType)
 	assert.Equal(t, []string{"index"}, specInfos.XListMapKeys)
+	require.NotNil(t, specInfos.MaxItems)
+	assert.Equal(t, int64(1000), *specInfos.MaxItems)
 	require.NotNil(t, specInfos.Items)
 	require.NotNil(t, specInfos.Items.Schema)
 	assert.Equal(t, float64(0), *specInfos.Items.Schema.Properties["index"].Minimum)
@@ -431,6 +433,8 @@ func TestInstallCRDs_PodCliqueSetRuntimeInfoShardSchema(t *testing.T) {
 	statusStates := v.Schema.OpenAPIV3Schema.Properties["status"].Properties["replicaStates"]
 	assert.Equal(t, "map", *statusStates.XListType)
 	assert.Equal(t, []string{"index"}, statusStates.XListMapKeys)
+	require.NotNil(t, statusStates.MaxItems)
+	assert.Equal(t, int64(1000), *statusStates.MaxItems)
 	require.NotNil(t, statusStates.Items)
 	require.NotNil(t, statusStates.Items.Schema)
 	assert.Equal(t, float64(0), *statusStates.Items.Schema.Properties["index"].Minimum)

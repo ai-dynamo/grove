@@ -197,6 +197,26 @@ func TestPodCliqueSetRuntimeInfoShard_Envtest(t *testing.T) {
 		err = cl.Status().Update(ctx, dupStatus)
 		require.Error(t, err)
 		assert.True(t, apierrors.IsInvalid(err), "expected Invalid error for duplicate status index, got: %v", err)
+
+		// Exceeding MaxItems=1000 in Spec
+		overLimitSpec := validShard.DeepCopy()
+		overLimitSpec.Spec.ReplicaRuntimeInfos = make([]grovecorev1beta1.PodCliqueSetReplicaRuntimeInfo, grovecorev1beta1.RuntimeInfoShardSize+1)
+		for i := range overLimitSpec.Spec.ReplicaRuntimeInfos {
+			overLimitSpec.Spec.ReplicaRuntimeInfos[i] = grovecorev1beta1.PodCliqueSetReplicaRuntimeInfo{Index: int32(i)}
+		}
+		err = cl.Update(ctx, overLimitSpec)
+		require.Error(t, err)
+		assert.True(t, apierrors.IsInvalid(err), "expected Invalid error for >1000 spec items, got: %v", err)
+
+		// Exceeding MaxItems=1000 in Status
+		overLimitStatus := validShard.DeepCopy()
+		overLimitStatus.Status.ReplicaStates = make([]grovecorev1beta1.ReplicaRuntimeState, grovecorev1beta1.RuntimeInfoShardSize+1)
+		for i := range overLimitStatus.Status.ReplicaStates {
+			overLimitStatus.Status.ReplicaStates[i] = grovecorev1beta1.ReplicaRuntimeState{Index: int32(i)}
+		}
+		err = cl.Status().Update(ctx, overLimitStatus)
+		require.Error(t, err)
+		assert.True(t, apierrors.IsInvalid(err), "expected Invalid error for >1000 status items, got: %v", err)
 	})
 
 	t.Run("Server-Side Apply merges listMapKey=index entries across independent field managers", func(t *testing.T) {

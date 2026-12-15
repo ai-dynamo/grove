@@ -62,6 +62,7 @@ type PodCliqueSetRuntimeInfoShardSpec struct {
 	// ReplicaRuntimeInfos is a sparse list of per-replica metadata keyed by replica index.
 	// +listType=map
 	// +listMapKey=index
+	// +kubebuilder:validation:MaxItems=1000
 	// +optional
 	ReplicaRuntimeInfos []PodCliqueSetReplicaRuntimeInfo `json:"replicaRuntimeInfos,omitempty"`
 }
@@ -78,6 +79,7 @@ type PodCliqueSetRuntimeInfoShardStatus struct {
 	// ReplicaStates is a sparse list of per-replica runtime state keyed by replica index.
 	// +listType=map
 	// +listMapKey=index
+	// +kubebuilder:validation:MaxItems=1000
 	// +optional
 	ReplicaStates []ReplicaRuntimeState `json:"replicaStates,omitempty"`
 }
