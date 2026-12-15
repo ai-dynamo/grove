@@ -72,8 +72,9 @@ func (r *Reconciler) RegisterWithManager(mgr manager.Manager) error {
 		Complete(r)
 }
 
-// podCliqueScalingGroupReconcilePredicate admits creates, spec changes, and changes to the parent
-// PodCliqueSet generation annotation used to trigger OnDelete template propagation.
+// podCliqueScalingGroupReconcilePredicate admits creates, spec changes, changes to the parent
+// PodCliqueSet generation annotation used to trigger OnDelete template propagation, and changes to the
+// revision label, so members with an unchanged pod template move to the new revision.
 func podCliqueScalingGroupReconcilePredicate() predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc: func(_ event.CreateEvent) bool { return true },
@@ -85,7 +86,8 @@ func podCliqueScalingGroupReconcilePredicate() predicate.Predicate {
 				return false
 			}
 			return oldPCSG.Generation != newPCSG.Generation ||
-				oldPCSG.Annotations[constants.AnnotationOnDeletePodCliqueSetGenerationHash] != newPCSG.Annotations[constants.AnnotationOnDeletePodCliqueSetGenerationHash]
+				oldPCSG.Annotations[constants.AnnotationOnDeletePodCliqueSetGenerationHash] != newPCSG.Annotations[constants.AnnotationOnDeletePodCliqueSetGenerationHash] ||
+				oldPCSG.Labels[apicommon.LabelPodCliqueSetRevision] != newPCSG.Labels[apicommon.LabelPodCliqueSetRevision]
 		},
 		GenericFunc: func(_ event.GenericEvent) bool { return false },
 	}

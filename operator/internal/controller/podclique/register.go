@@ -64,6 +64,7 @@ func (r *Reconciler) RegisterWithManager(mgr ctrl.Manager) error {
 					predicate.Or(
 						predicate.GenerationChangedPredicate{},
 						predicate.AnnotationChangedPredicate{},
+						podCliqueSetGenerationOrRevisionLabelChangedPredicate(),
 					),
 				),
 			),
@@ -90,6 +91,20 @@ func (r *Reconciler) RegisterWithManager(mgr ctrl.Manager) error {
 			builder.WithPredicates(podGangMapPredicate()),
 		).
 		Complete(r)
+}
+
+// podCliqueSetGenerationOrRevisionLabelChangedPredicate admits owner updates that change the PodCliqueSet generation or
+// revision label. An update that leaves the clique's pod template unchanged, or adopts a legacy PodClique into a
+// revision, changes only these labels and not the spec, so the PodClique's generation does not change.
+func podCliqueSetGenerationOrRevisionLabelChangedPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		UpdateFunc: func(updateEvent event.UpdateEvent) bool {
+			oldLabels := updateEvent.ObjectOld.GetLabels()
+			newLabels := updateEvent.ObjectNew.GetLabels()
+			return oldLabels[apicommon.LabelPodCliqueSetGenerationHash] != newLabels[apicommon.LabelPodCliqueSetGenerationHash] ||
+				oldLabels[apicommon.LabelPodCliqueSetRevision] != newLabels[apicommon.LabelPodCliqueSetRevision]
+		},
+	}
 }
 
 // managedPodCliquePredicate filters PodClique events to only process managed PodCliques owned by expected resources
@@ -228,7 +243,7 @@ func mapPodCliqueSetToPCLQs() handler.MapFunc {
 	}
 }
 
-// podCliqueSetPredicate filters PodCliqueSet events to updates that select a new PCS replica for update.
+// podCliqueSetPredicate filters PodCliqueSet events to updates that select a new PCS replica.
 func podCliqueSetPredicate() predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc: func(_ event.CreateEvent) bool { return false },

@@ -19,6 +19,7 @@ package upgrade
 import (
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -167,16 +168,30 @@ func uninstallGrove(t *testing.T, tc *testctx.TestContext) {
 	}), "uninstall Grove chart")
 }
 
-// upgradeGrove handles the upgrade of Grove to the current codebase.
-func upgradeGrove(t *testing.T, tc *testctx.TestContext, customizeValues func(map[string]any)) {
+var (
+	// buildMu guards currentImages.
+	buildMu sync.Mutex
+	// currentImages caches the checkout images so the operator is built once per package run.
+	currentImages map[string]string
+)
+
+// buildCurrentGrove builds the operator images from the current checkout on first use.
+// A failed build is not cached, so a later test retries it.
+func buildCurrentGrove(t *testing.T, tc *testctx.TestContext) map[string]string {
 	t.Helper()
+
+	buildMu.Lock()
+	defer buildMu.Unlock()
+	if currentImages != nil {
+		return currentImages
+	}
 
 	testctx.Logger.Info("building current Grove operator")
 
 	rootDir, err := setup.GetOperatorRootDir()
 	require.NoError(t, err, "locate current root directory")
 
-	builtImages, err := setup.BuildWithSkaffold(t.Context(), &setup.SkaffoldInstallConfig{
+	images, err := setup.BuildWithSkaffold(t.Context(), &setup.SkaffoldInstallConfig{
 		SkaffoldYAMLPath: filepath.Join(rootDir, "skaffold.yaml"),
 		RestConfig:       tc.Client.RestConfig,
 		PushRepo:         "localhost:5001",
@@ -193,6 +208,16 @@ func upgradeGrove(t *testing.T, tc *testctx.TestContext, customizeValues func(ma
 		Logger: testctx.Logger,
 	})
 	require.NoError(t, err, "building new operator images")
+
+	currentImages = images
+	return currentImages
+}
+
+// upgradeGrove handles the upgrade of Grove to the current codebase.
+func upgradeGrove(t *testing.T, tc *testctx.TestContext, customizeValues func(map[string]any)) {
+	t.Helper()
+
+	builtImages := buildCurrentGrove(t, tc)
 
 	// Use the build digests so a cached latest tag cannot select a different checkout.
 	operatorTag, ok := strings.CutPrefix(builtImages["grove-operator"], "localhost:5001/grove-operator:")

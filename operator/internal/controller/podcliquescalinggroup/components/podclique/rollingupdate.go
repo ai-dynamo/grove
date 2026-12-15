@@ -163,6 +163,9 @@ func (r _resource) markUpdateEnd(ctx context.Context, logger logr.Logger, pcsg *
 
 	pcsg.Status.UpdateProgress.UpdateEndedAt = ptr.To(metav1.Now())
 	pcsg.Status.CurrentPodCliqueSetGenerationHash = ptr.To(pcsg.Status.UpdateProgress.PodCliqueSetGenerationHash)
+	if pcsg.Status.UpdateRevision != "" {
+		pcsg.Status.CurrentRevision = pcsg.Status.UpdateRevision
+	}
 
 	if err := r.client.Status().Patch(ctx, pcsg, patch); err != nil {
 		return groveerr.WrapError(

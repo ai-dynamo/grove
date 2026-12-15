@@ -93,11 +93,11 @@ func TestGenerationHashesClearIfSatisfied(t *testing.T) {
 			var expectations GenerationHashes
 			objectMeta := metav1.ObjectMeta{Namespace: "default", Name: "pcs", UID: "uid"}
 			if tc.record {
-				expectations.Record(objectMeta, tc.generationHash, tc.schedulingHash)
+				expectations.Record(objectMeta, tc.generationHash, tc.schedulingHash, "")
 			}
 
-			assert.Equal(t, tc.wantSatisfied, expectations.ClearIfSatisfied(objectMeta, tc.observedGenerationHash, tc.observedSchedulingHash))
-			assert.Equal(t, tc.wantSatisfied, expectations.ClearIfSatisfied(objectMeta, nil, nil), "only a satisfied expectation should be removed")
+			assert.Equal(t, tc.wantSatisfied, expectations.ClearIfSatisfied(objectMeta, tc.observedGenerationHash, tc.observedSchedulingHash, ""))
+			assert.Equal(t, tc.wantSatisfied, expectations.ClearIfSatisfied(objectMeta, nil, nil, ""), "only a satisfied expectation should be removed")
 		})
 	}
 }
@@ -107,12 +107,12 @@ func TestGenerationHashesRecordCopiesSchedulingHash(t *testing.T) {
 	var expectations GenerationHashes
 	objectMeta := metav1.ObjectMeta{Namespace: "default", Name: "pcs", UID: "uid"}
 	schedulingHash := "scheduling"
-	expectations.Record(objectMeta, "generation", &schedulingHash)
+	expectations.Record(objectMeta, "generation", &schedulingHash, "")
 
 	schedulingHash = "changed"
 
-	assert.False(t, expectations.ClearIfSatisfied(objectMeta, new("generation"), &schedulingHash))
-	assert.True(t, expectations.ClearIfSatisfied(objectMeta, new("generation"), new("scheduling")))
+	assert.False(t, expectations.ClearIfSatisfied(objectMeta, new("generation"), &schedulingHash, ""))
+	assert.True(t, expectations.ClearIfSatisfied(objectMeta, new("generation"), new("scheduling"), ""))
 }
 
 func TestGenerationHashesRecordReplacesSnapshot(t *testing.T) {
@@ -123,17 +123,17 @@ func TestGenerationHashesRecordReplacesSnapshot(t *testing.T) {
 			var expectations GenerationHashes
 			objectMeta := metav1.ObjectMeta{Namespace: "default", Name: "pcs", UID: "uid"}
 			key := generationHashesExpectationKey(objectMeta)
-			expectations.Record(objectMeta, "generation", nil)
+			expectations.Record(objectMeta, "generation", nil, "")
 			previousSnapshot, found := expectations.expectations.Load(key)
 			require.True(t, found)
 
-			expectations.Record(objectMeta, generationHash, nil)
+			expectations.Record(objectMeta, generationHash, nil, "")
 
 			currentSnapshot, found := expectations.expectations.Load(key)
 			require.True(t, found)
 			assert.NotSame(t, previousSnapshot, currentSnapshot, "even equal hashes must produce distinct snapshots")
 			assert.False(t, expectations.expectations.CompareAndDelete(key, previousSnapshot), "an acknowledgment holding an older snapshot must retain the newer record")
-			assert.True(t, expectations.ClearIfSatisfied(objectMeta, &generationHash, nil))
+			assert.True(t, expectations.ClearIfSatisfied(objectMeta, &generationHash, nil, ""))
 		})
 	}
 }
@@ -142,12 +142,12 @@ func TestGenerationHashesRecordSupersedesBothHashes(t *testing.T) {
 	t.Parallel()
 	var expectations GenerationHashes
 	objectMeta := metav1.ObjectMeta{Namespace: "default", Name: "pcs", UID: "uid"}
-	expectations.Record(objectMeta, "old-generation", new("old-scheduling"))
-	expectations.Record(objectMeta, "new-generation", new("new-scheduling"))
+	expectations.Record(objectMeta, "old-generation", new("old-scheduling"), "")
+	expectations.Record(objectMeta, "new-generation", new("new-scheduling"), "")
 
-	assert.False(t, expectations.ClearIfSatisfied(objectMeta, new("old-generation"), new("old-scheduling")))
-	assert.False(t, expectations.ClearIfSatisfied(objectMeta, new("new-generation"), new("old-scheduling")))
-	assert.True(t, expectations.ClearIfSatisfied(objectMeta, new("new-generation"), new("new-scheduling")))
+	assert.False(t, expectations.ClearIfSatisfied(objectMeta, new("old-generation"), new("old-scheduling"), ""))
+	assert.False(t, expectations.ClearIfSatisfied(objectMeta, new("new-generation"), new("old-scheduling"), ""))
+	assert.True(t, expectations.ClearIfSatisfied(objectMeta, new("new-generation"), new("new-scheduling"), ""))
 }
 
 func TestGenerationHashesIsolatesPodCliqueSets(t *testing.T) {
@@ -165,19 +165,19 @@ func TestGenerationHashesIsolatesPodCliqueSets(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			var expectations GenerationHashes
-			expectations.Record(objectMeta, "generation", nil)
-			assert.True(t, expectations.ClearIfSatisfied(tc.otherMeta, nil, nil), "another PCS must not inherit this expectation")
-			expectations.Record(tc.otherMeta, "other-generation", nil)
+			expectations.Record(objectMeta, "generation", nil, "")
+			assert.True(t, expectations.ClearIfSatisfied(tc.otherMeta, nil, nil, ""), "another PCS must not inherit this expectation")
+			expectations.Record(tc.otherMeta, "other-generation", nil, "")
 
-			assert.True(t, expectations.ClearIfSatisfied(objectMeta, new("generation"), nil))
-			assert.False(t, expectations.ClearIfSatisfied(tc.otherMeta, nil, nil), "acknowledging one PCS must retain the other's expectation")
+			assert.True(t, expectations.ClearIfSatisfied(objectMeta, new("generation"), nil, ""))
+			assert.False(t, expectations.ClearIfSatisfied(tc.otherMeta, nil, nil, ""), "acknowledging one PCS must retain the other's expectation")
 
-			expectations.Record(objectMeta, "generation", nil)
+			expectations.Record(objectMeta, "generation", nil, "")
 			expectations.Forget(objectMeta)
 			expectations.Forget(objectMeta)
-			assert.True(t, expectations.ClearIfSatisfied(objectMeta, nil, nil), "forgetting an expectation must be idempotent")
-			assert.False(t, expectations.ClearIfSatisfied(tc.otherMeta, nil, nil), "forgetting one PCS must retain the other's expectation")
-			assert.True(t, expectations.ClearIfSatisfied(tc.otherMeta, new("other-generation"), nil))
+			assert.True(t, expectations.ClearIfSatisfied(objectMeta, nil, nil, ""), "forgetting an expectation must be idempotent")
+			assert.False(t, expectations.ClearIfSatisfied(tc.otherMeta, nil, nil, ""), "forgetting one PCS must retain the other's expectation")
+			assert.True(t, expectations.ClearIfSatisfied(tc.otherMeta, new("other-generation"), nil, ""))
 		})
 	}
 }
@@ -190,15 +190,15 @@ func TestGenerationHashesConcurrentAccess(t *testing.T) {
 	for range 4 {
 		workers.Go(func() {
 			for range 100 {
-				expectations.Record(objectMeta, "generation", new("scheduling"))
-				expectations.ClearIfSatisfied(objectMeta, new("generation"), new("scheduling"))
+				expectations.Record(objectMeta, "generation", new("scheduling"), "")
+				expectations.ClearIfSatisfied(objectMeta, new("generation"), new("scheduling"), "")
 				expectations.Forget(objectMeta)
 			}
 		})
 	}
 	workers.Wait()
 
-	expectations.Record(objectMeta, "final-generation", new("final-scheduling"))
-	assert.False(t, expectations.ClearIfSatisfied(objectMeta, new("generation"), new("scheduling")))
-	assert.True(t, expectations.ClearIfSatisfied(objectMeta, new("final-generation"), new("final-scheduling")))
+	expectations.Record(objectMeta, "final-generation", new("final-scheduling"), "")
+	assert.False(t, expectations.ClearIfSatisfied(objectMeta, new("generation"), new("scheduling"), ""))
+	assert.True(t, expectations.ClearIfSatisfied(objectMeta, new("final-generation"), new("final-scheduling"), ""))
 }

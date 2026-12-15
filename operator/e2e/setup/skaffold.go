@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -192,12 +193,13 @@ func runSkaffoldBuild(ctx context.Context, absSkaffoldPath, skaffoldDir string, 
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 
-	// cmd.Stderr is logging, it'll get passed on at debug level only
-	cmd.Stderr = config.Logger.WriterLevel(log.DebugLevel)
+	// cmd.Stderr is logging. It is passed on at debug level and kept for the error on failure.
+	var stderr bytes.Buffer
+	cmd.Stderr = io.MultiWriter(config.Logger.WriterLevel(log.DebugLevel), &stderr)
 
 	config.Logger.Debugf("   Running: skaffold %v", args)
 	if err := cmd.Run(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %s", err, tail(stderr.String(), 4096))
 	}
 
 	// Parse the JSON output to get built images
@@ -352,4 +354,12 @@ func filterEnv(env []string, keysToRemove ...string) []string {
 		return !found
 	})
 	return filtered
+}
+
+// tail returns at most the last n bytes of s.
+func tail(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[len(s)-n:]
 }

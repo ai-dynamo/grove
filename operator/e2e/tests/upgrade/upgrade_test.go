@@ -75,17 +75,26 @@ type podSurvivalUpgrade struct {
 	fromVersion          string
 	workload             *testctx.WorkloadConfig
 	podsBeforeUpgrade    *corev1.PodList
+	hashesBeforeUpgrade  workloadHashes
 	storedVersionsBefore []string
 }
 
-// deployWorkload deploys the workload on the fromVersion operator and captures its pods and the versions
-// that release stores.
+// deployWorkload deploys the workload on the fromVersion operator and captures its pods, their hash labels
+// and the versions that release stores.
 func (s *podSurvivalUpgrade) deployWorkload(t *testing.T, tc *testctx.TestContext) {
 	_, err := tc.DeployAndVerifyWorkload()
 	require.NoError(t, err, "applying workload")
 	s.podsBeforeUpgrade, err = tc.ListPods()
 	require.NoError(t, err, "listing workload pods")
+	s.hashesBeforeUpgrade = captureWorkloadHashes(t, tc)
 	s.storedVersionsBefore = commonStoredVersions(t, tc)
+}
+
+// verifyAdopted waits for the upgraded operator to record the revisions of the workload, then asserts that
+// no pod was replaced and no hash label changed.
+func (s *podSurvivalUpgrade) verifyAdopted(t *testing.T, tc *testctx.TestContext) {
+	waitForRevisionsConverged(t, tc)
+	s.hashesBeforeUpgrade.requireUnchanged(t, tc)
 }
 
 // verifyPodsSurvive checks that the grove.io CRDs store this checkout's version alongside whatever the
@@ -94,12 +103,14 @@ func (s *podSurvivalUpgrade) deployWorkload(t *testing.T, tc *testctx.TestContex
 func (s *podSurvivalUpgrade) verifyPodsSurvive(t *testing.T, tc *testctx.TestContext) {
 	waitForStoredVersions(t, tc, withCurrentStorageVersion(s.storedVersionsBefore)...)
 	requirePCSReadableAtBothVersions(t, tc, types.NamespacedName{Namespace: s.workload.Namespace, Name: s.workload.Name})
-	verifyPodUIDsUnchanged(t, tc, s.podsBeforeUpgrade)
+	s.verifyAdopted(t, tc)
 
 	tc.ScalePCSAndWait(s.workload.Name, 2, 4, 0)
 	initContainerImage := fmt.Sprintf("ghcr.io/ai-dynamo/grove/grove-initc:%s", s.fromVersion)
 	verifyInitContainerUpdate(t, tc, s.podsBeforeUpgrade, initContainerImage)
 	verifyPodUIDsUnchanged(t, tc, s.podsBeforeUpgrade)
+	s.hashesBeforeUpgrade.requireUnchanged(t, tc)
+	waitForRevisionsConverged(t, tc)
 }
 
 // Test_VUPG1_UpgradeFromLatestGitHubRelease verifies that a workload's pods created with the latest released
@@ -171,6 +182,7 @@ func (s *podSurvivalUpgrade) downgradeAndVerify(t *testing.T, tc *testctx.TestCo
 	pcsKey := types.NamespacedName{Namespace: s.workload.Namespace, Name: s.workload.Name}
 
 	waitForStoredVersions(t, tc, withCurrentStorageVersion(s.storedVersionsBefore)...)
+	s.verifyAdopted(t, tc)
 	verifyPodUIDsUnchanged(t, tc, s.podsBeforeUpgrade)
 	pcsBeforeDowngrade := &corev1alpha1.PodCliqueSet{}
 	require.NoError(t, tc.Client.Get(t.Context(), pcsKey, pcsBeforeDowngrade), "get PodCliqueSet at v1alpha1")
@@ -281,7 +293,8 @@ func Test_VUPG3_LegacyGenerationRetentionPreservesStandaloneScaling(t *testing.T
 						beforePods, err = tc.ListPods()
 						require.NoError(t, err)
 						require.Len(t, beforePods.Items, 6)
-						updateutils.AssertGenerationHashConverged(tc)
+						// The released operator records no revisions.
+						updateutils.AssertLegacyGenerationHashConverged(tc)
 						updateutils.AssertNoActiveChildUpdates(tc)
 					},
 					postUpgrade: func(t *testing.T, tc *testctx.TestContext) {
@@ -687,7 +700,7 @@ func assertLegacyUpdateIdentity(t *testing.T, before, after *grovev1beta1.PodCli
 	t.Helper()
 	require.Equal(t, before.UID, after.UID)
 	require.Equal(t, before.Generation, after.Generation)
-	require.Equal(t, before.Spec, after.Spec)
+	require.Equal(t, expectedSpecAfterUpgrade(before.Spec), after.Spec)
 	require.Equal(t, before.Status.CurrentGenerationHash, after.Status.CurrentGenerationHash)
 	require.NotNil(t, after.Status.UpdateProgress)
 	require.Equal(t, before.Status.UpdateProgress.UpdateStartedAt, after.Status.UpdateProgress.UpdateStartedAt)
@@ -735,9 +748,19 @@ func assertLegacyPCSUnchanged(t *testing.T, before, after *grovev1beta1.PodCliqu
 	t.Helper()
 	assert.Equal(t, before.UID, after.UID)
 	assert.Equal(t, before.Generation, after.Generation)
-	assert.Equal(t, before.Spec, after.Spec)
+	assert.Equal(t, expectedSpecAfterUpgrade(before.Spec), after.Spec)
 	assert.Equal(t, before.Status.CurrentGenerationHash, after.Status.CurrentGenerationHash)
 	assert.Equal(t, before.Status.UpdateProgress, after.Status.UpdateProgress)
+}
+
+// expectedSpecAfterUpgrade returns before's spec with OpenAPI defaults that the upgraded CRD applies on read
+// for fields that did not exist in the pre-upgrade release.
+func expectedSpecAfterUpgrade(before grovev1beta1.PodCliqueSetSpec) grovev1beta1.PodCliqueSetSpec {
+	expected := *before.DeepCopy()
+	if expected.RevisionHistoryLimit == nil {
+		expected.RevisionHistoryLimit = ptr.To(int32(10))
+	}
+	return expected
 }
 
 // standaloneAnchorInventory returns the committed pod count and anchor epochs for a standalone clique.

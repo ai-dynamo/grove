@@ -23,26 +23,26 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// GenerationHashes tracks generation hashes that must appear in the informer cache
+// GenerationHashes tracks generation hashes and the update revision that must appear in the informer cache
 // before the next PodCliqueSet reconciliation proceeds. Its zero value is ready to use.
 // It is safe for concurrent use and must not be copied after first use.
 type GenerationHashes struct {
 	expectations sync.Map
 }
 
-// Record stores the generation hashes that must be observed through the informer cache.
+// Record stores the generation hashes and update revision that must be observed through the informer cache.
 // It copies the optional applied scheduling hash. Nil expects that status field to be absent.
-func (e *GenerationHashes) Record(pcsObjectMeta metav1.ObjectMeta, currentGenerationHash string, appliedSchedulingConfigurationHash *string) {
-	expected := &generationHashesExpectation{currentGenerationHash: currentGenerationHash}
+func (e *GenerationHashes) Record(pcsObjectMeta metav1.ObjectMeta, currentGenerationHash string, appliedSchedulingConfigurationHash *string, updateRevision string) {
+	expected := &generationHashesExpectation{currentGenerationHash: currentGenerationHash, updateRevision: updateRevision}
 	if appliedSchedulingConfigurationHash != nil {
 		expected.appliedSchedulingConfigurationHash = new(*appliedSchedulingConfigurationHash)
 	}
 	e.expectations.Store(generationHashesExpectationKey(pcsObjectMeta), expected)
 }
 
-// ClearIfSatisfied reports whether no expectation exists or the cached hashes match it.
+// ClearIfSatisfied reports whether no expectation exists or the cached values match it.
 // A matching expectation is removed only if no newer Record has replaced it.
-func (e *GenerationHashes) ClearIfSatisfied(pcsObjectMeta metav1.ObjectMeta, currentGenerationHash, appliedSchedulingConfigurationHash *string) bool {
+func (e *GenerationHashes) ClearIfSatisfied(pcsObjectMeta metav1.ObjectMeta, currentGenerationHash, appliedSchedulingConfigurationHash *string, updateRevision string) bool {
 	expectationKey := generationHashesExpectationKey(pcsObjectMeta)
 	storedExpectation, found := e.expectations.Load(expectationKey)
 	if !found {
@@ -50,7 +50,8 @@ func (e *GenerationHashes) ClearIfSatisfied(pcsObjectMeta metav1.ObjectMeta, cur
 	}
 	expected := storedExpectation.(*generationHashesExpectation)
 	if currentGenerationHash == nil || *currentGenerationHash != expected.currentGenerationHash ||
-		!utils.EqualOptional(appliedSchedulingConfigurationHash, expected.appliedSchedulingConfigurationHash) {
+		!utils.EqualOptional(appliedSchedulingConfigurationHash, expected.appliedSchedulingConfigurationHash) ||
+		updateRevision != expected.updateRevision {
 		return false
 	}
 	return e.expectations.CompareAndDelete(expectationKey, storedExpectation)
@@ -66,6 +67,7 @@ func (e *GenerationHashes) Forget(pcsObjectMeta metav1.ObjectMeta) {
 type generationHashesExpectation struct {
 	currentGenerationHash              string
 	appliedSchedulingConfigurationHash *string
+	updateRevision                     string
 }
 
 // generationHashesExpectationKey includes the UID so a deleted PCS cannot block a new PCS with the same name.

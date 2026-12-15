@@ -70,6 +70,14 @@ type PodCliqueSetSpec struct {
 	// PodCliqueScalingGroups.
 	// +optional
 	UpdateStrategy *PodCliqueSetUpdateStrategy `json:"updateStrategy,omitempty"`
+	// RevisionHistoryLimit is the maximum number of most recent unused ControllerRevisions to retain.
+	// Revisions referenced by status.currentRevision, status.updateRevision, or managed child resources
+	// do not count toward this limit and are not pruned while referenced.
+	// Defaults to 10.
+	// +optional
+	// +kubebuilder:default=10
+	// +kubebuilder:validation:Minimum=0
+	RevisionHistoryLimit *int32 `json:"revisionHistoryLimit,omitempty"`
 	// Template describes the template spec for PodGangs that will be created in the PodCliqueSet.
 	Template PodCliqueSetTemplateSpec `json:"template"`
 }
@@ -100,12 +108,11 @@ type PodCliqueSetStatus struct {
 	Selector *string `json:"hpaPodSelector,omitempty"`
 	// PodGangStatuses captures the status for all the PodGang's that are part of the PodCliqueSet.
 	PodGangStatutes []PodGangStatus `json:"podGangStatuses,omitempty"`
-	// CurrentGenerationHash is a hash value generated out of a collection of fields in a PodCliqueSet.
-	// Since only a subset of fields is taken into account when generating the hash, not every change in the PodCliqueSetSpec will
-	// be accounted for when generating this hash value. A field in PodCliqueSetSpec is included if a change to it triggers
-	// a rolling recreate of PodCliques and/or PodCliqueScalingGroups.
-	// Only if this value is not nil and the newly computed hash value is different from the persisted CurrentGenerationHash value
-	// then an update needs to be triggered.
+	// CurrentGenerationHash is a content-derived hash that identifies the target pod templates and scheduling
+	// configuration of PodCliqueSet replicas. It is unrelated to metadata.generation, which tracks every change to
+	// the desired state: CurrentGenerationHash can remain unchanged across object generations, and a rollback can
+	// reuse the hash recorded by an earlier revision. It changes only when an update starts. An update starts when
+	// UpdateRevision changes a pod template or the scheduling configuration.
 	CurrentGenerationHash *string `json:"currentGenerationHash,omitempty"`
 	// AppliedSchedulingConfigurationHash identifies the scheduling configuration
 	// fully realized by all expected PodCliqueSet replicas. The scheduling
@@ -115,6 +122,23 @@ type PodCliqueSetStatus struct {
 	// hashing was introduced.
 	// +optional
 	AppliedSchedulingConfigurationHash *string `json:"appliedSchedulingConfigurationHash,omitempty"`
+	// CurrentRevision references the last pod templates and scheduling configuration fully applied across all
+	// PodCliqueSet replicas. Its value is the metadata.name of the ControllerRevision owned by this
+	// PodCliqueSet that stores this configuration. Updating or recreating an individual replica does not
+	// change CurrentRevision. CurrentRevision is set to UpdateRevision only after all replicas have reached
+	// the target configuration and no update is in progress. A new PodCliqueSet is the exception: it has no
+	// replicas yet, so CurrentRevision is set when its first ControllerRevision is created. A PodCliqueSet created
+	// before ControllerRevisions were introduced keeps an empty CurrentRevision until all its replicas have reached
+	// the target configuration.
+	// +optional
+	CurrentRevision string `json:"currentRevision,omitempty"`
+	// UpdateRevision references the target pod templates and scheduling configuration
+	// for PodCliqueSet replicas. Its value is the metadata.name of the ControllerRevision
+	// owned by this PodCliqueSet that stores this configuration. Setting UpdateRevision does
+	// not mean that replicas have been updated or recreated. CurrentRevision is set to UpdateRevision
+	// only after all replicas have reached the target configuration and no update is in progress.
+	// +optional
+	UpdateRevision string `json:"updateRevision,omitempty"`
 	// UpdateProgress represents the progress of an update.
 	UpdateProgress *PodCliqueSetUpdateProgress `json:"updateProgress,omitempty"`
 	// ScalingProgress records replica indices selected for scale-out or scale-in.

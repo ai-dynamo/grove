@@ -53,6 +53,7 @@ func (r *Reconciler) reconcileStatus(ctx context.Context, logger logr.Logger, pc
 	}
 	stats := r.computeAvailableAndUpdatedReplicas(logger, pcs, state.ExpectedReplicaIndices, standalonePCLQs, pcsgs)
 	mutateReplicas(pcs, stats)
+	mutateCurrentRevision(pcs)
 	mutateUpdateInProgressCondition(pcs, computeUpdateInProgressCounts(
 		flattenResourcesByReplicaIndex(standalonePCLQs),
 		flattenResourcesByReplicaIndex(pcsgs),
@@ -95,6 +96,21 @@ func mutateReplicas(pcs *grovecorev1beta1.PodCliqueSet, stats pcsReplicaStats) {
 		pcs.Status.UpdateProgress.UpdatedPodCliqueScalingGroupsCount = stats.updatedPCSGs
 		pcs.Status.UpdateProgress.TotalPodCliqueScalingGroupsCount = stats.totalPCSGs
 	}
+}
+
+// mutateCurrentRevision moves CurrentRevision to UpdateRevision once no update is in progress and every replica is
+// updated. Under OnDelete the update ends before Pods are replaced, so CurrentRevision waits for the replacements.
+func mutateCurrentRevision(pcs *grovecorev1beta1.PodCliqueSet) {
+	if pcs.Status.UpdateRevision == "" || pcs.Status.CurrentRevision == pcs.Status.UpdateRevision {
+		return
+	}
+	if componentutils.IsRollingUpdateInProgress(pcs) || componentutils.IsPCSReplicaRecreationInProgress(pcs) {
+		return
+	}
+	if pcs.Status.UpdatedReplicas < pcs.Spec.Replicas {
+		return
+	}
+	pcs.Status.CurrentRevision = pcs.Status.UpdateRevision
 }
 
 // mutateSelector publishes the label selector on the PodCliqueSet /scale subresource so HPAs can

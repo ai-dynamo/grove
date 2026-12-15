@@ -73,7 +73,7 @@ func TestReconcileWaitsForGenerationBeforeFinalizer(t *testing.T) {
 		scalingProgressExpectations: &pcsexpectations.ScalingProgress{}, currentlyUpdatingExpectations: &pcsexpectations.CurrentlyUpdating{},
 		operatorRegistry: component.NewOperatorRegistry[grovecorev1beta1.PodCliqueSet, pcssync.State, pcssync.Result](),
 	}
-	r.pcsGenerationStatusExpectations.Record(pcs.ObjectMeta, "persisted-generation", new("persisted-scheduling"))
+	r.pcsGenerationStatusExpectations.Record(pcs.ObjectMeta, "persisted-generation", new("persisted-scheduling"), "")
 
 	result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(pcs)})
 
@@ -83,7 +83,7 @@ func TestReconcileWaitsForGenerationBeforeFinalizer(t *testing.T) {
 	require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(pcs), stored))
 	assert.Empty(t, stored.Finalizers, "a stale generation must stop before the first spec write")
 	assert.Nil(t, stored.Status.ObservedGeneration)
-	assert.False(t, r.pcsGenerationStatusExpectations.ClearIfSatisfied(pcs.ObjectMeta, nil, nil))
+	assert.False(t, r.pcsGenerationStatusExpectations.ClearIfSatisfied(pcs.ObjectMeta, nil, nil, ""))
 }
 
 func TestReconcileDeletionPrecedesGenerationExpectation(t *testing.T) {
@@ -97,14 +97,14 @@ func TestReconcileDeletionPrecedesGenerationExpectation(t *testing.T) {
 		scalingProgressExpectations: &pcsexpectations.ScalingProgress{}, currentlyUpdatingExpectations: &pcsexpectations.CurrentlyUpdating{},
 		operatorRegistry: component.NewOperatorRegistry[grovecorev1beta1.PodCliqueSet, pcssync.State, pcssync.Result](),
 	}
-	r.pcsGenerationStatusExpectations.Record(pcs.ObjectMeta, "persisted-generation", nil)
+	r.pcsGenerationStatusExpectations.Record(pcs.ObjectMeta, "persisted-generation", nil, "")
 
 	result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(pcs)})
 
 	require.NoError(t, err)
 	assert.Zero(t, result.RequeueAfter)
 	assert.True(t, apierrors.IsNotFound(cl.Get(t.Context(), client.ObjectKeyFromObject(pcs), &grovecorev1beta1.PodCliqueSet{})))
-	assert.True(t, r.pcsGenerationStatusExpectations.ClearIfSatisfied(pcs.ObjectMeta, nil, nil))
+	assert.True(t, r.pcsGenerationStatusExpectations.ClearIfSatisfied(pcs.ObjectMeta, nil, nil, ""))
 }
 
 func TestGenerationExpectationDoesNotBlockRecreatedPCS(t *testing.T) {
@@ -112,10 +112,10 @@ func TestGenerationExpectationDoesNotBlockRecreatedPCS(t *testing.T) {
 	oldPCS := testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, "old-uid").Build()
 	newPCS := testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, "new-uid").Build()
 	r := &Reconciler{}
-	r.pcsGenerationStatusExpectations.Record(oldPCS.ObjectMeta, "old-generation", nil)
+	r.pcsGenerationStatusExpectations.Record(oldPCS.ObjectMeta, "old-generation", nil, "")
 
 	assert.False(t, ctrlcommon.ShortCircuitReconcileFlow(r.ensureGenerationStatusExpectationSatisfied(newPCS)))
-	assert.False(t, r.pcsGenerationStatusExpectations.ClearIfSatisfied(oldPCS.ObjectMeta, nil, nil), "another PCS must not consume the old expectation")
+	assert.False(t, r.pcsGenerationStatusExpectations.ClearIfSatisfied(oldPCS.ObjectMeta, nil, nil, ""), "another PCS must not consume the old expectation")
 }
 
 // TestReconcileRefreshesStatusDuringReplicaCleanup verifies that pending cleanup

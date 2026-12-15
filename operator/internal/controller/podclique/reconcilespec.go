@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 
+	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	apiconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/internal/constants"
@@ -77,6 +78,12 @@ func (r *Reconciler) processUpdate(ctx context.Context, logger logr.Logger, pclq
 	pcs, err := componentutils.GetPodCliqueSet(ctx, r.client, pclq.ObjectMeta)
 	if err != nil {
 		return ctrlcommon.ReconcileWithErrors(fmt.Sprintf("could not get owner PodCliqueSet for PodClique: %v", pclqObjectKey), err)
+	}
+
+	// The owner writes the generation and pod template hash labels together. Until it writes the current
+	// generation, the PodClique has no new update target, so starting one would converge to a stale hash.
+	if !componentutils.HasPCLQMaterializedCurrentGeneration(pcs, pclq) {
+		return ctrlcommon.ContinueReconcile()
 	}
 
 	// Handle OnDelete strategy first
@@ -175,12 +182,18 @@ func shouldResetOrTriggerUpdate(pcs *grovecorev1beta1.PodCliqueSet, pclq *grovec
 		return true
 	}
 
-	// PCLQ is undergoing an update for a different PCS generation hash
-	// Irrespective of whether the pod template hash has changed or not, the in-progress update is stale and needs to be
-	// reset in order to set the correct updateProgress.PodCliqueSetGenerationHash
-	inProgressPCLQUpdateNotStale := componentutils.IsPCLQRollingUpdateInProgress(pclq) && pclq.Status.UpdateProgress.PodCliqueSetGenerationHash == *pcs.Status.CurrentGenerationHash
+	// PCLQ is undergoing an update for a different PCS generation hash or pod template hash.
+	// Irrespective of whether the pod template hash has changed or not, an update for another generation is stale and
+	// needs to be reset in order to set the correct updateProgress.PodCliqueSetGenerationHash. The owner can also
+	// carry a different hash forward within a generation, for example when an update is rolled back before it
+	// replaced the Pods, so an update that targets another hash is stale too.
+	targetsCurrentRevision := pclq.Status.UpdateProgress != nil &&
+		pclq.Status.UpdateProgress.PodCliqueSetGenerationHash == *pcs.Status.CurrentGenerationHash &&
+		updateTargetsCurrentPodTemplateHash(pcs, pclq) &&
+		updateTargetsCurrentRevision(pclq)
+	inProgressPCLQUpdateNotStale := componentutils.IsPCLQRollingUpdateInProgress(pclq) && targetsCurrentRevision
 	// PCLQ had an update in the past but that was for an older PCS generation hash.
-	lastCompletedUpdateIsNotStale := componentutils.IsLastPCLQUpdateCompleted(pclq) && pclq.Status.UpdateProgress.PodCliqueSetGenerationHash == *pcs.Status.CurrentGenerationHash
+	lastCompletedUpdateIsNotStale := componentutils.IsLastPCLQUpdateCompleted(pclq) && targetsCurrentRevision
 	if inProgressPCLQUpdateNotStale || lastCompletedUpdateIsNotStale {
 		return false
 	}
@@ -188,9 +201,24 @@ func shouldResetOrTriggerUpdate(pcs *grovecorev1beta1.PodCliqueSet, pclq *grovec
 	return true
 }
 
+// updateTargetsCurrentRevision reports whether the PodClique's accepted UpdateRevision matches its revision label.
+// An unset UpdateRevision (legacy adoption) or unset label does not restart an update; status reconciliation adopts
+// the revision instead.
+func updateTargetsCurrentRevision(pclq *grovecorev1beta1.PodClique) bool {
+	labelRevision := pclq.Labels[apicommon.LabelPodCliqueSetRevision]
+	return labelRevision == "" || pclq.Status.UpdateRevision == "" || pclq.Status.UpdateRevision == labelRevision
+}
+
+// updateTargetsCurrentPodTemplateHash reports whether the PodClique's update targets the pod template hash of the
+// current generation. A hash that cannot be determined does not make the update stale.
+func updateTargetsCurrentPodTemplateHash(pcs *grovecorev1beta1.PodCliqueSet, pclq *grovecorev1beta1.PodClique) bool {
+	targetPodTemplateHash, err := componentutils.GetPCLQTargetPodTemplateHash(pcs, pclq)
+	return err != nil || targetPodTemplateHash == "" || pclq.Status.UpdateProgress.PodTemplateHash == targetPodTemplateHash
+}
+
 // initOrResetUpdate initializes or resets the update progress status for the PodClique
 func (r *Reconciler) initOrResetUpdate(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, pclq *grovecorev1beta1.PodClique) error {
-	podTemplateHash, err := componentutils.GetExpectedPCLQPodTemplateHash(pcs, pclq.ObjectMeta)
+	podTemplateHash, err := componentutils.GetPCLQTargetPodTemplateHash(pcs, pclq)
 	if err != nil {
 		return fmt.Errorf("could not update PodClique %s status with update progress: %w", client.ObjectKeyFromObject(pclq), err)
 	}
@@ -200,6 +228,9 @@ func (r *Reconciler) initOrResetUpdate(ctx context.Context, pcs *grovecorev1beta
 		UpdateStartedAt:            metav1.Now(),
 		PodCliqueSetGenerationHash: *pcs.Status.CurrentGenerationHash,
 		PodTemplateHash:            podTemplateHash,
+	}
+	if labelRevision := pclq.Labels[apicommon.LabelPodCliqueSetRevision]; labelRevision != "" {
+		pclq.Status.UpdateRevision = labelRevision
 	}
 	// OnDelete strategy sets UpdateEndedAt too, since we do not know when all the pods will manually be deleted, and gang termination is disabled when an update is in progress
 	if !componentutils.IsRollingUpdateStrategy(pcs) {

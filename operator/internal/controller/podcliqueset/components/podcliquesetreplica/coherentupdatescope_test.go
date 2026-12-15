@@ -36,7 +36,7 @@ func TestNewlyChangedInScope(t *testing.T) {
 		WithScalingGroupConfig("decode", []string{"decodeworker"}, 3, 1).
 		Build()
 	hashOf := func(cliqueName string) string {
-		return componentutils.ComputePCLQPodTemplateHash(componentutils.FindPodCliqueTemplateSpecByName(pcs, cliqueName), pcs.Spec.Template.PriorityClassName)
+		return componentutils.ComputePCLQPodTemplateHash(componentutils.FindPodCliqueTemplateSpecByName(&pcs.Spec.Template, cliqueName), pcs.Spec.Template.PriorityClassName)
 	}
 	testCases := []struct {
 		description       string
@@ -139,7 +139,7 @@ func TestComputeCoherentUpdateScope(t *testing.T) {
 			WithStandaloneCliqueReplicas("router", 1)
 	}
 	hashOf := func(pcs *grovecorev1beta1.PodCliqueSet, cliqueName string) string {
-		return componentutils.ComputePCLQPodTemplateHash(componentutils.FindPodCliqueTemplateSpecByName(pcs, cliqueName), pcs.Spec.Template.PriorityClassName)
+		return componentutils.ComputePCLQPodTemplateHash(componentutils.FindPodCliqueTemplateSpecByName(&pcs.Spec.Template, cliqueName), pcs.Spec.Template.PriorityClassName)
 	}
 	pclqWithHash := func(cliqueName, podTemplateHash string) *grovecorev1beta1.PodClique {
 		return testutils.NewPodCliqueBuilder(testPCSName, "uid", cliqueName, testNamespace, 0).
@@ -153,7 +153,7 @@ func TestComputeCoherentUpdateScope(t *testing.T) {
 			pclqWithHash("frontend", "stale-hash"),
 			pclqWithHash("router", hashOf(pcs, "router")))}
 
-		scope, err := r.computeCoherentUpdateScope(context.Background(), pcs)
+		scope, err := r.computeCoherentUpdateScope(context.Background(), pcs, nil)
 
 		require.NoError(t, err)
 		assert.Equal(t, []string{"frontend"}, sets.List(scope.standalonePCLQs))
@@ -177,7 +177,7 @@ func TestComputeCoherentUpdateScope(t *testing.T) {
 			pclqWithHash("frontend", hashOf(pcs, "frontend")), // unchanged by this edit, carried via pending
 			pclqWithHash("router", "stale-hash"))}             // changed by this edit
 
-		scope, err := r.computeCoherentUpdateScope(context.Background(), pcs)
+		scope, err := r.computeCoherentUpdateScope(context.Background(), pcs, nil)
 
 		require.NoError(t, err)
 		assert.Equal(t, []string{"frontend", "router"}, sets.List(scope.standalonePCLQs))

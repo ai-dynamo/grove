@@ -59,6 +59,8 @@ type testReplica struct {
 
 func TestMarkUpdateEndReturnsRequeueAfterPatch(t *testing.T) {
 	pcsg := testutils.NewPodCliqueScalingGroupBuilder("test-pcsg", "test-ns", "test-pcs", 0).Build()
+	pcsg.Status.CurrentRevision = "pcs-rev-old"
+	pcsg.Status.UpdateRevision = "pcs-rev-new"
 	pcsg.Status.UpdateProgress = &grovecorev1beta1.PodCliqueScalingGroupUpdateProgress{
 		UpdateStartedAt:            metav1.Now(),
 		PodCliqueSetGenerationHash: testRollingUpdateGenHash,
@@ -83,6 +85,7 @@ func TestMarkUpdateEndReturnsRequeueAfterPatch(t *testing.T) {
 	assert.NotNil(t, updated.Status.UpdateProgress.UpdateEndedAt)
 	require.NotNil(t, updated.Status.CurrentPodCliqueSetGenerationHash)
 	assert.Equal(t, testRollingUpdateGenHash, *updated.Status.CurrentPodCliqueSetGenerationHash)
+	assert.Equal(t, "pcs-rev-new", updated.Status.CurrentRevision)
 }
 
 // TestReconcileInProgressUpdateDoesNotCompleteStaleTarget verifies the safety precondition for

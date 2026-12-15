@@ -957,6 +957,8 @@ func autoConvert_v1alpha1_PodCliqueScalingGroupStatus_To_v1beta1_PodCliqueScalin
 	out.LastErrors = *(*[]v1beta1.LastError)(unsafe.Pointer(&in.LastErrors))
 	out.Conditions = *(*[]v1.Condition)(unsafe.Pointer(&in.Conditions))
 	out.CurrentPodCliqueSetGenerationHash = (*string)(unsafe.Pointer(in.CurrentPodCliqueSetGenerationHash))
+	out.CurrentRevision = in.CurrentRevision
+	out.UpdateRevision = in.UpdateRevision
 	out.UpdateProgress = (*v1beta1.PodCliqueScalingGroupUpdateProgress)(unsafe.Pointer(in.UpdateProgress))
 	return nil
 }
@@ -976,6 +978,8 @@ func autoConvert_v1beta1_PodCliqueScalingGroupStatus_To_v1alpha1_PodCliqueScalin
 	out.LastErrors = *(*[]LastError)(unsafe.Pointer(&in.LastErrors))
 	out.Conditions = *(*[]v1.Condition)(unsafe.Pointer(&in.Conditions))
 	out.CurrentPodCliqueSetGenerationHash = (*string)(unsafe.Pointer(in.CurrentPodCliqueSetGenerationHash))
+	out.CurrentRevision = in.CurrentRevision
+	out.UpdateRevision = in.UpdateRevision
 	out.UpdateProgress = (*PodCliqueScalingGroupUpdateProgress)(unsafe.Pointer(in.UpdateProgress))
 	return nil
 }
@@ -1172,6 +1176,7 @@ func Convert_v1beta1_PodCliqueSetScalingProgress_To_v1alpha1_PodCliqueSetScaling
 func autoConvert_v1alpha1_PodCliqueSetSpec_To_v1beta1_PodCliqueSetSpec(in *PodCliqueSetSpec, out *v1beta1.PodCliqueSetSpec, s conversion.Scope) error {
 	out.Replicas = in.Replicas
 	out.UpdateStrategy = (*v1beta1.PodCliqueSetUpdateStrategy)(unsafe.Pointer(in.UpdateStrategy))
+	out.RevisionHistoryLimit = (*int32)(unsafe.Pointer(in.RevisionHistoryLimit))
 	if err := Convert_v1alpha1_PodCliqueSetTemplateSpec_To_v1beta1_PodCliqueSetTemplateSpec(&in.Template, &out.Template, s); err != nil {
 		return err
 	}
@@ -1186,6 +1191,7 @@ func Convert_v1alpha1_PodCliqueSetSpec_To_v1beta1_PodCliqueSetSpec(in *PodClique
 func autoConvert_v1beta1_PodCliqueSetSpec_To_v1alpha1_PodCliqueSetSpec(in *v1beta1.PodCliqueSetSpec, out *PodCliqueSetSpec, s conversion.Scope) error {
 	out.Replicas = in.Replicas
 	out.UpdateStrategy = (*PodCliqueSetUpdateStrategy)(unsafe.Pointer(in.UpdateStrategy))
+	out.RevisionHistoryLimit = (*int32)(unsafe.Pointer(in.RevisionHistoryLimit))
 	if err := Convert_v1beta1_PodCliqueSetTemplateSpec_To_v1alpha1_PodCliqueSetTemplateSpec(&in.Template, &out.Template, s); err != nil {
 		return err
 	}
@@ -1208,6 +1214,8 @@ func autoConvert_v1alpha1_PodCliqueSetStatus_To_v1beta1_PodCliqueSetStatus(in *P
 	// WARNING: in.PodGangStatutes requires manual conversion: does not exist in peer-type
 	out.CurrentGenerationHash = (*string)(unsafe.Pointer(in.CurrentGenerationHash))
 	out.AppliedSchedulingConfigurationHash = (*string)(unsafe.Pointer(in.AppliedSchedulingConfigurationHash))
+	out.CurrentRevision = in.CurrentRevision
+	out.UpdateRevision = in.UpdateRevision
 	out.UpdateProgress = (*v1beta1.PodCliqueSetUpdateProgress)(unsafe.Pointer(in.UpdateProgress))
 	out.ScalingProgress = (*v1beta1.PodCliqueSetScalingProgress)(unsafe.Pointer(in.ScalingProgress))
 	return nil
@@ -1223,6 +1231,8 @@ func autoConvert_v1beta1_PodCliqueSetStatus_To_v1alpha1_PodCliqueSetStatus(in *v
 	out.Selector = (*string)(unsafe.Pointer(in.Selector))
 	out.CurrentGenerationHash = (*string)(unsafe.Pointer(in.CurrentGenerationHash))
 	out.AppliedSchedulingConfigurationHash = (*string)(unsafe.Pointer(in.AppliedSchedulingConfigurationHash))
+	out.CurrentRevision = in.CurrentRevision
+	out.UpdateRevision = in.UpdateRevision
 	out.UpdateProgress = (*PodCliqueSetUpdateProgress)(unsafe.Pointer(in.UpdateProgress))
 	out.ScalingProgress = (*PodCliqueSetScalingProgress)(unsafe.Pointer(in.ScalingProgress))
 	return nil
@@ -1430,6 +1440,8 @@ func autoConvert_v1alpha1_PodCliqueStatus_To_v1beta1_PodCliqueStatus(in *PodCliq
 	out.Conditions = *(*[]v1.Condition)(unsafe.Pointer(&in.Conditions))
 	out.CurrentPodCliqueSetGenerationHash = (*string)(unsafe.Pointer(in.CurrentPodCliqueSetGenerationHash))
 	out.CurrentPodTemplateHash = (*string)(unsafe.Pointer(in.CurrentPodTemplateHash))
+	out.CurrentRevision = in.CurrentRevision
+	out.UpdateRevision = in.UpdateRevision
 	out.UpdateProgress = (*v1beta1.PodCliqueUpdateProgress)(unsafe.Pointer(in.UpdateProgress))
 	return nil
 }
@@ -1452,6 +1464,8 @@ func autoConvert_v1beta1_PodCliqueStatus_To_v1alpha1_PodCliqueStatus(in *v1beta1
 	out.Conditions = *(*[]v1.Condition)(unsafe.Pointer(&in.Conditions))
 	out.CurrentPodCliqueSetGenerationHash = (*string)(unsafe.Pointer(in.CurrentPodCliqueSetGenerationHash))
 	out.CurrentPodTemplateHash = (*string)(unsafe.Pointer(in.CurrentPodTemplateHash))
+	out.CurrentRevision = in.CurrentRevision
+	out.UpdateRevision = in.UpdateRevision
 	out.UpdateProgress = (*PodCliqueUpdateProgress)(unsafe.Pointer(in.UpdateProgress))
 	return nil
 }

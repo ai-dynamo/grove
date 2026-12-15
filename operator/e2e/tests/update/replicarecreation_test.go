@@ -2395,7 +2395,7 @@ func Test_RR23_PCSGMemberMinAvailableChangeRecreatesReplica(t *testing.T) {
 
 			workers := cordonSchedulableTestWorkers(t, tc)
 			changed := before.PCS.DeepCopy()
-			memberTemplate := componentutils.FindPodCliqueTemplateSpecByName(changed, "pc-c")
+			memberTemplate := componentutils.FindPodCliqueTemplateSpecByName(&changed.Spec.Template, "pc-c")
 			require.NotNil(t, memberTemplate)
 			memberTemplate.Spec.MinAvailable = new(int32(2))
 			require.NoError(t, tc.Client.Patch(tc.Ctx, changed, client.MergeFrom(before.PCS)))
@@ -2545,7 +2545,7 @@ func Test_RR25_SameIndexReplacementWaitsForDescendants(t *testing.T) {
 				t.Cleanup(func() { assert.NoError(t, release()) })
 
 				changed := before.PCS.DeepCopy()
-				memberTemplate := componentutils.FindPodCliqueTemplateSpecByName(changed, "pc-c")
+				memberTemplate := componentutils.FindPodCliqueTemplateSpecByName(&changed.Spec.Template, "pc-c")
 				require.NotNil(t, memberTemplate)
 				memberTemplate.Spec.MinAvailable = new(int32(2))
 				require.NoError(t, tc.Client.Patch(tc.Ctx, changed, client.MergeFrom(before.PCS)))
@@ -3681,7 +3681,7 @@ func requireCombinedMinAvailableChange(t *testing.T, tc *testctx.TestContext, st
 	pcs, err := updateutils.GetPCS(tc, tc.Workload.Name)
 	require.NoError(t, err)
 	base := pcs.DeepCopy()
-	pclqTemplate := componentutils.FindPodCliqueTemplateSpecByName(pcs, "pc-a")
+	pclqTemplate := componentutils.FindPodCliqueTemplateSpecByName(&pcs.Spec.Template, "pc-a")
 	require.NotNil(t, pclqTemplate)
 	pclqTemplate.Spec.MinAvailable = new(standaloneMinAvailable)
 	var pcsgConfig *grovev1beta1.PodCliqueScalingGroupConfig
@@ -4404,7 +4404,7 @@ func assertLatestPodTemplatesOnPCSReplicas(tc *testctx.TestContext, pcsReplicaIn
 			require.Nil(tc.T, pclq.DeletionTimestamp, "PodClique %s must not be terminating", pclq.Name)
 			cliqueName, err := componentutils.GetPodCliqueNameFromPodCliqueFQN(pclq.ObjectMeta)
 			require.NoError(tc.T, err)
-			template := componentutils.FindPodCliqueTemplateSpecByName(pcs, cliqueName)
+			template := componentutils.FindPodCliqueTemplateSpecByName(&pcs.Spec.Template, cliqueName)
 			require.NotNil(tc.T, template, "PodClique %s must have a PCS template", pclq.Name)
 			pclqCountsByCliqueName[cliqueName]++
 			wantPodSpec := template.Spec.PodSpec.DeepCopy()
@@ -4442,7 +4442,7 @@ func expectedPCSGEnvironment(t *testing.T, pcs *grovev1beta1.PodCliqueSet) map[s
 	for _, config := range pcs.Spec.Template.PodCliqueScalingGroupConfigs {
 		templatePodCount := 0
 		for _, cliqueName := range config.CliqueNames {
-			template := componentutils.FindPodCliqueTemplateSpecByName(pcs, cliqueName)
+			template := componentutils.FindPodCliqueTemplateSpecByName(&pcs.Spec.Template, cliqueName)
 			require.NotNil(t, template, "group %s member %s must have a PCS template", config.Name, cliqueName)
 			templatePodCount += int(template.Spec.Replicas)
 		}

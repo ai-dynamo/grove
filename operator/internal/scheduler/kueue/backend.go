@@ -439,7 +439,7 @@ func (b *schedulerBackend) resolveCliqueTemplate(ctx context.Context, pcs *grove
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve template name for PodClique %s/%s: %w", pclq.Namespace, pclq.Name, err)
 	}
-	cliqueTemplate := componentutils.FindPodCliqueTemplateSpecByName(pcs, templateName)
+	cliqueTemplate := componentutils.FindPodCliqueTemplateSpecByName(&pcs.Spec.Template, templateName)
 	if cliqueTemplate == nil {
 		return nil, fmt.Errorf("no clique template %q found for PodClique %s/%s in PodCliqueSet %s/%s", templateName, pclq.Namespace, pclq.Name, pcs.Namespace, pcs.Name)
 	}

@@ -107,6 +107,14 @@ type PodCliqueScalingGroupStatus struct {
 	// CurrentPodCliqueSetGenerationHash establishes a correlation to PodCliqueSet generation hash indicating
 	// that the spec of the PodCliqueSet at this generation is fully realized in the PodCliqueScalingGroup.
 	CurrentPodCliqueSetGenerationHash *string `json:"currentPodCliqueSetGenerationHash,omitempty"`
+	// CurrentRevision is the metadata.name of the owning PodCliqueSet's ControllerRevision whose configuration the group and its member PodCliques have reached.
+	// Empty until convergence.
+	// +optional
+	CurrentRevision string `json:"currentRevision,omitempty"`
+	// UpdateRevision is the metadata.name of the owning PodCliqueSet's ControllerRevision targeted by the PodCliqueScalingGroup controller.
+	// Equals CurrentRevision once converged.
+	// +optional
+	UpdateRevision string `json:"updateRevision,omitempty"`
 	// UpdateProgress provides details about the ongoing update of the PodCliqueScalingGroup.
 	UpdateProgress *PodCliqueScalingGroupUpdateProgress `json:"updateProgress,omitempty"`
 }

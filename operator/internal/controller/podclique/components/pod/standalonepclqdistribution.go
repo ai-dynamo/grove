@@ -47,10 +47,11 @@ func (r _resource) reconcileStandalonePCLQDistribution(ctx context.Context, logg
 	// PodGangMap opens that anchor as soon as the sub-step commits, which can precede this controller
 	// observing the PCS controller's PodClique template update. Creating now would build the anchor's pod
 	// from the stale (old) PodClique and land an old-revision pod that never self-heals, since distribution
-	// is count-driven. Wait until this PodClique's own template hash catches up to the expected hash. This
+	// is count-driven. Wait until the owner has written this PodClique for the current generation. It writes
+	// the generation label together with the template, so the label shows the template is current. This
 	// is scoped to the replica under update, so a replica frozen on its old revision is unaffected.
 	if componentutils.IsPCSReplicaUnderCoherentUpdate(ss.pcs, ss.pcsReplicaIndex) &&
-		ss.pclq.Labels[apicommon.LabelPodTemplateHash] != ss.expectedPodTemplateHash {
+		!componentutils.HasPCLQMaterializedCurrentGeneration(ss.pcs, ss.pclq) {
 		return groveerr.NewRequeueAfter(component.OperationSync,
 			fmt.Sprintf("PodClique %v template not yet propagated for its coherent update, re-queueing", client.ObjectKeyFromObject(ss.pclq)), constants.ComponentSyncRetryInterval)
 	}

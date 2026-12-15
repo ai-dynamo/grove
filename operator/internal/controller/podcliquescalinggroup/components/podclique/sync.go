@@ -32,6 +32,7 @@ import (
 	"github.com/ai-dynamo/grove/operator/internal/resourceclaim"
 	"github.com/ai-dynamo/grove/operator/internal/utils"
 	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
+	"github.com/ai-dynamo/grove/operator/internal/utils/controllerrevision"
 	k8sutils "github.com/ai-dynamo/grove/operator/internal/utils/kubernetes"
 
 	"github.com/go-logr/logr"
@@ -51,10 +52,145 @@ type syncSnapshot struct {
 	expectationsStoreKey           string
 	expectedPCLQFQNsPerPCSGReplica map[int][]string
 	expectedPCLQPodTemplateHashMap map[string]string
+	// latestRevision is spec.template. New members, and members of a PodCliqueSet replica that is not preserved,
+	// are built from it.
+	latestRevision memberRevision
+	// templatesByRevision holds the templates of the revisions on the existing members.
+	templatesByRevision map[string]*grovecorev1beta1.PodCliqueSetTemplateSpec
+}
+
+// memberRevision is a PodCliqueSet revision that member PodCliques are built from.
+type memberRevision struct {
+	// name is the ControllerRevision name. It is empty while the PodCliqueSet has no revision.
+	name string
+	// pcsTemplate is the PodCliqueSet template of the revision.
+	pcsTemplate *grovecorev1beta1.PodCliqueSetTemplateSpec
+	// generationHash is the PodCliqueSet generation of members built from the revision.
+	generationHash string
+	// hashByClique is the pod template hash of the members of each clique built from the revision.
+	hashByClique map[string]string
+}
+
+// targetRevisionForMember returns the revision a member PodClique is built from.
+//   - A preserved member keeps its spec and hash. Its labels and annotations come from the revision it was built
+//     from. When that revision no longer exists, componentutils.ErrPreservedRevisionNotFound is returned and the
+//     member is left unchanged.
+//   - Every other member is built from spec.template.
+func (ss *syncSnapshot) targetRevisionForMember(pclq *grovecorev1beta1.PodClique, preserveRevision bool) (memberRevision, error) {
+	latest := ss.latestRevision
+	if !preserveRevision {
+		return latest, nil
+	}
+	pcsRevision := componentutils.PreservedPodCliqueRevision(pclq)
+	if pcsTemplate, ok := ss.templatesByRevision[pcsRevision]; ok {
+		return memberRevision{name: pcsRevision, pcsTemplate: pcsTemplate, generationHash: latest.generationHash, hashByClique: latest.hashByClique}, nil
+	}
+	if pcsRevision != "" && pcsRevision != latest.name {
+		return memberRevision{}, fmt.Errorf("%w: ControllerRevision %s of PodClique %v", componentutils.ErrPreservedRevisionNotFound, pcsRevision, client.ObjectKeyFromObject(pclq))
+	}
+	return latest, nil
+}
+
+// podTemplateHash returns the pod template hash of members of the clique built from the revision.
+func (m memberRevision) podTemplateHash(cliqueTemplate *grovecorev1beta1.PodCliqueTemplateSpec) string {
+	if hash, ok := m.hashByClique[cliqueTemplate.Name]; ok {
+		return hash
+	}
+	return componentutils.ComputePCLQPodTemplateHash(cliqueTemplate, m.pcsTemplate.PriorityClassName)
+}
+
+// resolveMemberRevisions fills the revisions that member PodCliques are built from, see targetRevisionForMember, and
+// the expected pod template hash of each member PodClique in expectedPCLQPodTemplateHashMap. ControllerRevisions
+// owned by the PodCliqueSet are listed once and shared across hash resolution and preserved member template decoding.
+func (r _resource) resolveMemberRevisions(ctx context.Context, logger logr.Logger, ss *syncSnapshot) error {
+	pcs, pcsg := ss.pcs, ss.pcsg
+	controllerRevisions, err := controllerrevision.ListOwned(ctx, r.client, pcs)
+	if err != nil {
+		return groveerr.WrapError(err, errCodeResolveMemberRevision, component.OperationSync,
+			fmt.Sprintf("failed to list ControllerRevisions for PodCliqueScalingGroup %v", client.ObjectKeyFromObject(pcsg)))
+	}
+	hashResolution, err := componentutils.ResolvePCSGPodTemplateHashes(controllerRevisions, &pcs.Spec.Template, pcsg, ss.existingPCLQs)
+	if err != nil {
+		return groveerr.WrapError(err, errCodeResolveMemberRevision, component.OperationSync,
+			fmt.Sprintf("failed to resolve the pod template hashes of members for PodCliqueScalingGroup %v", client.ObjectKeyFromObject(pcsg)))
+	}
+	if len(hashResolution.HistoryUnavailableCliques) > 0 {
+		logger.Info("ControllerRevision history unavailable while resolving member pod template hashes; falling back to freshly computed hashes",
+			"podCliqueScalingGroup", client.ObjectKeyFromObject(pcsg), "cliques", hashResolution.HistoryUnavailableCliques)
+	}
+	ss.latestRevision = memberRevision{
+		name:           pcs.Status.UpdateRevision,
+		pcsTemplate:    &pcs.Spec.Template,
+		generationHash: *pcs.Status.CurrentGenerationHash,
+		hashByClique:   hashResolution.HashByClique,
+	}
+	ss.expectedPCLQPodTemplateHashMap = componentutils.GetPCLQTemplateHashes(pcsg, hashResolution.HashByClique)
+
+	ss.templatesByRevision = make(map[string]*grovecorev1beta1.PodCliqueSetTemplateSpec)
+	for i := range ss.existingPCLQs {
+		pcsRevision := componentutils.PreservedPodCliqueRevision(&ss.existingPCLQs[i])
+		if pcsRevision == "" {
+			continue
+		}
+		if _, ok := ss.templatesByRevision[pcsRevision]; ok {
+			continue
+		}
+		matchedRevision := controllerrevision.FindByName(controllerRevisions, pcsRevision)
+		// A missing revision is reported for each preserved member that was built from it, see
+		// targetRevisionForMember.
+		if matchedRevision == nil {
+			continue
+		}
+		pcsTemplate, err := controllerrevision.Template(matchedRevision)
+		if err != nil {
+			return groveerr.WrapError(err, errCodeResolveMemberRevision, component.OperationSync,
+				fmt.Sprintf("failed to decode ControllerRevision %s for PodCliqueScalingGroup %v", pcsRevision, client.ObjectKeyFromObject(pcsg)))
+		}
+		ss.templatesByRevision[pcsRevision] = pcsTemplate
+	}
+	return nil
+}
+
+// relabelUnchangedPCLQs sets the revision label to UpdateRevision, and the materialized-generation label to
+// CurrentGenerationHash, on this PCSG's member PodCliques whose pod-template hash already matches the target hash.
+// Only these two labels are changed. PodClique specs and existing Pods are left unchanged. Terminating member
+// PodCliques are skipped. The PodClique controller advances its applied-generation status once it observes the
+// materialized-generation label, so the update completes for these members without replacing their Pods.
+// It does nothing if the owning PCS replica must retain its previous revision.
+func (r _resource) relabelUnchangedPCLQs(ctx context.Context, logger logr.Logger, ss *syncSnapshot) error {
+	target := ss.latestRevision
+	if target.name == "" || componentutils.ShouldPreservePCSReplicaRevision(ss.pcs, ss.pcsReplicaIndex) {
+		return nil
+	}
+	for i := range ss.existingPCLQs {
+		pclq := &ss.existingPCLQs[i]
+		if k8sutils.IsResourceTerminating(pclq.ObjectMeta) ||
+			(pclq.Labels[apicommon.LabelPodCliqueSetRevision] == target.name &&
+				pclq.Labels[apicommon.LabelPodCliqueSetGenerationHash] == target.generationHash) {
+			continue
+		}
+		expectedPodTemplateHash, ok := ss.expectedPCLQPodTemplateHashMap[pclq.Name]
+		if !ok || pclq.Labels[apicommon.LabelPodTemplateHash] != expectedPodTemplateHash {
+			continue
+		}
+		patch := client.MergeFrom(pclq.DeepCopy())
+		if pclq.Labels == nil {
+			pclq.Labels = map[string]string{}
+		}
+		pclq.Labels[apicommon.LabelPodCliqueSetRevision] = target.name
+		componentutils.SetMaterializedPCSGenerationHash(&pclq.ObjectMeta, target.generationHash)
+		if err := r.client.Patch(ctx, pclq, patch); err != nil {
+			return groveerr.WrapError(err, errCodeRelabelPodClique, component.OperationSync,
+				fmt.Sprintf("failed to move PodClique %v to the update revision", client.ObjectKeyFromObject(pclq)))
+		}
+		logger.V(1).Info("Moved PodClique to the update revision without replacing its Pods", "pclq", client.ObjectKeyFromObject(pclq),
+			"revision", target.name, "generationHash", target.generationHash)
+	}
+	return nil
 }
 
 // prepareSyncContext creates and initializes the synchronization context with all necessary data for PCSG reconciliation
-func (r _resource) prepareSyncContext(ctx context.Context, pcsg *grovecorev1beta1.PodCliqueScalingGroup) (*syncSnapshot, error) {
+func (r _resource) prepareSyncContext(ctx context.Context, logger logr.Logger, pcsg *grovecorev1beta1.PodCliqueScalingGroup) (*syncSnapshot, error) {
 	var (
 		syncSnap = &syncSnapshot{
 			pcsg: pcsg,
@@ -115,8 +251,10 @@ func (r _resource) prepareSyncContext(ctx context.Context, pcsg *grovecorev1beta
 	}
 	syncSnap.existingPCLQNameSet = componentutils.PodCliqueNameSet(syncSnap.existingPCLQs)
 
-	// pre-compute expected PodTemplateHash for each PCLQ
-	syncSnap.expectedPCLQPodTemplateHashMap = getExpectedPCLQPodTemplateHashMap(syncSnap.pcs, pcsg)
+	// pre-compute the revisions and expected PodTemplateHash for each PCLQ
+	if err = r.resolveMemberRevisions(ctx, logger, syncSnap); err != nil {
+		return nil, err
+	}
 
 	return syncSnap, nil
 }
@@ -178,10 +316,13 @@ func (r _resource) runSyncFlow(ctx context.Context, logger logr.Logger, ss *sync
 // reconcileExpectedPodCliques materializes the PodCliqueScalingGroup's member PodCliques. OnDelete updates
 // existing PodCliques in place with createOrUpdatePCLQs. RollingRecreate and Coherent only create missing
 // PodCliques with createExpectedPCLQs, since their rolls replace whole replicas rather than mutate a
-// PodClique in place.
+// PodClique in place. They move a member whose pod template is unchanged to UpdateRevision first.
 func (r _resource) reconcileExpectedPodCliques(ctx context.Context, logger logr.Logger, ss *syncSnapshot) error {
 	if !componentutils.IsRollingUpdateStrategy(ss.pcs) {
 		return r.createOrUpdatePCLQs(ctx, logger, ss)
+	}
+	if err := r.relabelUnchangedPCLQs(ctx, logger, ss); err != nil {
+		return err
 	}
 	return r.createExpectedPCLQs(ctx, logger, ss)
 }
@@ -293,7 +434,7 @@ func getPCSGPodIndexOffset(ss *syncSnapshot, pcsgReplicaIndex int, cliqueName st
 			return pclq.Name == pclqName
 		}); ok {
 			replicas = existingPCLQ.Spec.Replicas
-		} else if template := componentutils.FindPodCliqueTemplateSpecByName(ss.pcs, memberCliqueName); template != nil {
+		} else if template := componentutils.FindPodCliqueTemplateSpecByName(&ss.pcs.Spec.Template, memberCliqueName); template != nil {
 			replicas = template.Spec.Replicas
 		} else {
 			return 0, fmt.Errorf("PodClique template %q not found in PodCliqueSet %q", memberCliqueName, ss.pcs.Name)
@@ -494,27 +635,6 @@ func (r _resource) getExistingPCLQs(ctx context.Context, pcsg *grovecorev1beta1.
 		)
 	}
 	return existingPCLQs, nil
-}
-
-// getExpectedPCLQPodTemplateHashMap computes the expected pod template hash for each PodClique in the PCSG
-func getExpectedPCLQPodTemplateHashMap(pcs *grovecorev1beta1.PodCliqueSet, pcsg *grovecorev1beta1.PodCliqueScalingGroup) map[string]string {
-	pclqFQNToHash := make(map[string]string)
-	pcsgPCLQNames := pcsg.Spec.CliqueNames
-	for _, pcsgCliqueName := range pcsgPCLQNames {
-		pclqTemplateSpec := componentutils.FindPodCliqueTemplateSpecByName(pcs, pcsgCliqueName)
-		if pclqTemplateSpec == nil {
-			continue
-		}
-		podTemplateHash := componentutils.ComputePCLQPodTemplateHash(pclqTemplateSpec, pcs.Spec.Template.PriorityClassName)
-		for pcsgReplicaIndex := range int(pcsg.Spec.Replicas) {
-			cliqueFQN := apicommon.GeneratePodCliqueName(apicommon.ResourceNameReplica{
-				Name:    pcsg.Name,
-				Replica: pcsgReplicaIndex,
-			}, pcsgCliqueName)
-			pclqFQNToHash[cliqueFQN] = podTemplateHash
-		}
-	}
-	return pclqFQNToHash
 }
 
 // refreshExistingPCLQs removes all the excess PCLQs that belong to any PCSG replica > expectedPCSGReplicas.

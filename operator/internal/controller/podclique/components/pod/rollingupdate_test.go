@@ -323,6 +323,33 @@ func TestProcessPendingUpdates(t *testing.T) {
 	})
 }
 
+func TestMarkRollingUpdateEndAtomicallyAdvancesCurrentRevision(t *testing.T) {
+	pclq := &grovecorev1beta1.PodClique{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-pcs-0-worker", Namespace: testNamespace},
+		Status: grovecorev1beta1.PodCliqueStatus{
+			CurrentRevision: "pcs-rev-old",
+			UpdateRevision:  "pcs-rev-new",
+			UpdateProgress: &grovecorev1beta1.PodCliqueUpdateProgress{
+				UpdateStartedAt:            metav1.Now(),
+				PodCliqueSetGenerationHash: "gen-new",
+				PodTemplateHash:            testNewHash,
+			},
+		},
+	}
+	cl := testutils.SetupFakeClient(pclq)
+	r := _resource{client: cl}
+
+	require.NoError(t, r.markRollingUpdateEnd(t.Context(), logr.Discard(), pclq))
+
+	updated := &grovecorev1beta1.PodClique{}
+	require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(pclq), updated))
+	require.NotNil(t, updated.Status.UpdateProgress.UpdateEndedAt)
+	assert.Equal(t, "pcs-rev-new", updated.Status.CurrentRevision)
+	assert.Equal(t, "pcs-rev-new", updated.Status.UpdateRevision)
+	assert.Equal(t, ptr.To(testNewHash), updated.Status.CurrentPodTemplateHash)
+	assert.Equal(t, ptr.To("gen-new"), updated.Status.CurrentPodCliqueSetGenerationHash)
+}
+
 // newTestPod creates a pod with the given name, template hash label, and options applied.
 func newTestPod(name, templateHash string, opts ...func(*corev1.Pod)) *corev1.Pod {
 	pod := &corev1.Pod{

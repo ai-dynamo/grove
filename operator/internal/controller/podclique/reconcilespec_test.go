@@ -188,7 +188,7 @@ func TestProcessUpdateAfterLegacyPCSReconciliation(t *testing.T) {
 			for pass := range 3 {
 				freshPCS := &grovecorev1beta1.PodCliqueSet{}
 				require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(pcs), freshPCS))
-				require.True(t, generationExpectations.ClearIfSatisfied(freshPCS.ObjectMeta, freshPCS.Status.CurrentGenerationHash, freshPCS.Status.AppliedSchedulingConfigurationHash))
+				require.True(t, generationExpectations.ClearIfSatisfied(freshPCS.ObjectMeta, freshPCS.Status.CurrentGenerationHash, freshPCS.Status.AppliedSchedulingConfigurationHash, freshPCS.Status.UpdateRevision))
 
 				syncResult, err := replicaOperator.Sync(t.Context(), logr.Discard(), freshPCS, &pcssync.State{})
 
@@ -335,6 +335,46 @@ func TestShouldResetOrTriggerUpdate(t *testing.T) {
 				Status: grovecorev1beta1.PodCliqueStatus{
 					UpdateProgress:                    nil,
 					CurrentPodCliqueSetGenerationHash: ptr.To("old-hash"),
+				},
+			},
+			expected: false,
+		},
+		{
+			name: "carried_forward_hash_resets_an_update_of_the_same_generation",
+			pcs: &grovecorev1beta1.PodCliqueSet{
+				Status: grovecorev1beta1.PodCliqueSetStatus{CurrentGenerationHash: ptr.To("gen")},
+			},
+			pclq: &grovecorev1beta1.PodClique{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+					apicommon.LabelPodCliqueSetGenerationHash: "gen",
+					apicommon.LabelPodTemplateHash:            "carried-hash",
+				}},
+				Status: grovecorev1beta1.PodCliqueStatus{
+					UpdateProgress: &grovecorev1beta1.PodCliqueUpdateProgress{
+						UpdateStartedAt:            metav1.Now(),
+						PodCliqueSetGenerationHash: "gen",
+						PodTemplateHash:            "computed-hash",
+					},
+				},
+			},
+			expected: true,
+		},
+		{
+			name: "update_of_the_current_generation_and_hash_continues",
+			pcs: &grovecorev1beta1.PodCliqueSet{
+				Status: grovecorev1beta1.PodCliqueSetStatus{CurrentGenerationHash: ptr.To("gen")},
+			},
+			pclq: &grovecorev1beta1.PodClique{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+					apicommon.LabelPodCliqueSetGenerationHash: "gen",
+					apicommon.LabelPodTemplateHash:            "carried-hash",
+				}},
+				Status: grovecorev1beta1.PodCliqueStatus{
+					UpdateProgress: &grovecorev1beta1.PodCliqueUpdateProgress{
+						UpdateStartedAt:            metav1.Now(),
+						PodCliqueSetGenerationHash: "gen",
+						PodTemplateHash:            "carried-hash",
+					},
 				},
 			},
 			expected: false,
@@ -702,6 +742,29 @@ func TestInitOrResetUpdate(t *testing.T) {
 			assert.Equal(t, int32(0), updatedPCLQ.Status.UpdatedReplicas, "UpdatedReplicas should be reset to 0")
 		})
 	}
+
+	t.Run("sets UpdateRevision from revision label without changing CurrentRevision", func(t *testing.T) {
+		pcsUID := uuid.NewUUID()
+		pcs := testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, pcsUID).
+			WithReplicas(1).
+			WithStandaloneClique("worker").
+			WithPodCliqueSetGenerationHash(ptr.To("gen-b")).
+			Build()
+		pclq := testutils.NewPodCliqueBuilder(testPCSName, pcsUID, "worker", testNamespace, 0).
+			WithLabels(map[string]string{apicommon.LabelPodCliqueSetRevision: "pcs-rev-b"}).
+			Build()
+		pclq.Status.CurrentRevision = "pcs-rev-a"
+		pclq.Status.UpdateRevision = "pcs-rev-a"
+
+		fakeClient := testutils.SetupFakeClient(pcs, pclq)
+		reconciler := &Reconciler{client: fakeClient}
+		require.NoError(t, reconciler.initOrResetUpdate(t.Context(), pcs, pclq))
+
+		updatedPCLQ := &grovecorev1beta1.PodClique{}
+		require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(pclq), updatedPCLQ))
+		assert.Equal(t, "pcs-rev-b", updatedPCLQ.Status.UpdateRevision)
+		assert.Equal(t, "pcs-rev-a", updatedPCLQ.Status.CurrentRevision)
+	})
 }
 
 // TestUpdateObservedGeneration tests the updateObservedGeneration function for PodClique
