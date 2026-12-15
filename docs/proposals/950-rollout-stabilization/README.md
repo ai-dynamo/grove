@@ -68,12 +68,26 @@ The policy requires sufficient remaining capacity. A 1P1D deployment without spa
 
 ### Component API
 
-Add an optional `minReadyDuration` field of type `*metav1.Duration` to `RollingUpdateConfiguration`, alongside `maxUnavailable` and `progressDeadline`. It specifies how long the replacement readiness criteria must remain satisfied continuously before Grove can advance the rollout or mark the update complete. A readiness loss before advancement resets the interval.
+```go
+type RollingUpdateConfiguration struct {
+	// MaxUnavailable limits how many Pods or PCSG replicas may be unavailable
+	// during the component update.
+	// +optional
+	MaxUnavailable *int32 `json:"maxUnavailable,omitempty"`
 
-| Component | Configuration path | Replacement unit |
-| --- | --- | --- |
-| Standalone PodClique | `spec.template.cliques[].rollingUpdate.minReadyDuration` | One Pod |
-| PodCliqueScalingGroup (PCSG) | `spec.template.podCliqueScalingGroupConfigs[].rollingUpdate.minReadyDuration` | One PCSG replica |
+	// ProgressDeadline is how long the component can go without observable
+	// progress before Grove reports ProgressDeadlineExceeded.
+	// +optional
+	ProgressDeadline *metav1.Duration `json:"progressDeadline,omitempty"`
+
+	// MinReadyDuration is how long replacement readiness must remain continuously
+	// satisfied before the rollout may advance or complete. Nil and zero disable the wait.
+	// +optional
+	MinReadyDuration *metav1.Duration `json:"minReadyDuration,omitempty"`
+}
+```
+
+Set `spec.template.cliques[].rollingUpdate.minReadyDuration` for a standalone PodClique. Each replacement Pod has its own interval. Set `spec.template.podCliqueScalingGroupConfigs[].rollingUpdate.minReadyDuration` for a PodCliqueScalingGroup (PCSG). Each replacement PCSG replica has its own interval in RollingRecreate.
 
 Each component defaults independently to zero. A Coherent batch uses one interval that starts once all its replacement units meet their readiness criteria. Its duration is the maximum `minReadyDuration` among the participating components. Coherent adds no wait for an all-zero batch. Previously completed batches do not repeat the interval.
 
@@ -85,49 +99,241 @@ Each component defaults independently to zero. A Coherent batch uses one interva
 
 #### Rollout tracking API
 
-The fields below are controller-owned. Field names are JSON names and types are Go types. A field marked optional may be omitted. All fields inside a present entry are required unless marked optional.
+The declarations show the fields relevant to this proposal. Unrelated existing fields are omitted. The controller owns all new tracking fields.
 
-| Resource and strategy | New field | Type | Writer |
-| --- | --- | --- | --- |
-| PodCliqueScalingGroup, RollingRecreate | `status.updateProgress.replicaStabilization` | Optional `[]PCSGReplicaStabilization`, keyed by `replicaIndex` | PCSG controller |
-| PodCliqueSet, Coherent | `status.updateProgress.currentlyUpdating[].batchStabilization` | Optional `*CoherentBatchStabilization` on the active replica entry | PCS controller |
-| PodGangMap, Coherent | `spec.coherentReplacementBatch` | Optional `*CoherentReplacementBatch` | PCS controller |
+**RollingRecreate**
 
-RollingRecreate adds no PodClique status field. The PodClique controller uses the existing Pod UID, target template hash, and Pod `Ready` condition. A PCSG rollout reuses `status.updateProgress.podCliqueSetGenerationHash` as its target revision and the UID of the enclosing PCSG object. A Coherent rollout reuses the enclosing PCS UID and the existing `currentlyUpdating[].replicaIndex`.
+Standalone RollingRecreate reuses the existing Pod UID, target template hash, and Pod `Ready` condition. It adds no PodClique status field. The PCSG controller writes one entry for each tracked PCSG replica and reuses the enclosing PCSG UID and the existing `podCliqueSetGenerationHash`.
 
-**`PCSGReplicaStabilization`**
+```go
+type PodCliqueScalingGroupStatus struct {
+	// Other existing fields omitted.
 
-| Field | Type | Meaning |
-| --- | --- | --- |
-| `replicaIndex` | `int32` | PCSG replica index within the enclosing PCSG. |
-| `memberPodCliqueUIDs` | `map[string]types.UID` | Expected member PodClique names and their observed UIDs. |
-| `minReadyDuration` | `metav1.Duration` | Effective duration for this replica. |
-| `readySince` | Optional `*metav1.Time` | When the PCSG controller first observed the criteria for the current interval being satisfied. |
+	// UpdateProgress describes the ongoing update.
+	// +optional
+	UpdateProgress *PodCliqueScalingGroupUpdateProgress `json:"updateProgress,omitempty"`
+}
 
-**`CoherentReplacementBatch`**
+type PodCliqueScalingGroupUpdateProgress struct {
+	// Other existing fields omitted.
 
-| Field | Type | Meaning |
-| --- | --- | --- |
-| `id` | `string` | A unique ID generated for this committed sub-step within the PodGangMap. Each new sub-step gets a new ID, even when it reuses an anchor epoch. |
-| `podCliqueSetGenerationHash` | `string` | Target PCS generation hash for this batch. |
-| `standalonePods` | Optional `[]CoherentStandalonePodSlot` | Standalone Pod slots added to the target revision by this sub-step. |
-| `pcsgReplicas` | Optional `[]CoherentPCSGReplicaSlot` | PCSG replica slots moved to the target revision by this sub-step. |
+	// PodCliqueSetGenerationHash identifies the target revision for the update.
+	// +required
+	PodCliqueSetGenerationHash string `json:"podCliqueSetGenerationHash"`
 
-A `CoherentStandalonePodSlot` has `podCliqueName string`, `epoch string`, and `podIndex int32`. A `CoherentPCSGReplicaSlot` has `scalingGroupName string` (the PCSG configuration name), `epoch string`, and `replicaIndex int32`. Both slot types reuse the epoch of the target PodGangMap entry to locate the PodGang. A standalone slot reserves its `podIndex` across all PodGangs for that PodClique while the batch is active.
+	// ReplicaStabilization tracks the readiness interval for each replacement replica.
+	// +optional
+	// +listType=map
+	// +listMapKey=replicaIndex
+	ReplicaStabilization []PCSGReplicaStabilization `json:"replicaStabilization,omitempty"`
+}
 
-**`CoherentBatchStabilization`**
+// PCSGReplicaStabilization tracks the readiness interval for one PCSG replica.
+type PCSGReplicaStabilization struct {
+	// ReplicaIndex identifies the replica within the enclosing PCSG.
+	// +required
+	ReplicaIndex int32 `json:"replicaIndex"`
 
-| Field | Type | Meaning |
-| --- | --- | --- |
-| `id` | `string` | ID of the committed sub-step in `PodGangMap.spec.coherentReplacementBatch`. |
-| `podGangMapUID` | `types.UID` | UID of the PodGangMap holding that sub-step. |
-| `podCliqueSetGenerationHash` | `string` | Target PCS generation hash copied from the committed batch. |
-| `standalonePods` | Optional `[]CoherentStandalonePodIdentity` | Observed standalone Pod identity for each committed standalone slot. |
-| `pcsgReplicas` | Optional `[]CoherentPCSGReplicaIdentity` | Observed PCSG and expected member PodClique identities for each committed PCSG slot. |
-| `minReadyDuration` | `metav1.Duration` | Maximum effective duration across the components in this batch. |
-| `readySince` | Optional `*metav1.Time` | One shared timestamp, set when the PCS controller first observes every replacement in this batch meeting its criteria for the current interval. |
+	// Members identifies the expected member PodCliques by name and observed UID.
+	// +required
+	// +listType=map
+	// +listMapKey=name
+	Members []PodCliqueMemberIdentity `json:"members"`
 
-A `CoherentStandalonePodIdentity` has `slot CoherentStandalonePodSlot` and `podUID types.UID`. A `CoherentPCSGReplicaIdentity` has `slot CoherentPCSGReplicaSlot`, `pcsgUID types.UID`, and `memberPodCliqueUIDs map[string]types.UID` keyed by expected member PodClique name. An omitted slot list represents an empty set. Compare membership by slot key, independent of list order.
+	// MinReadyDuration is the effective readiness duration for this replica.
+	// +required
+	MinReadyDuration metav1.Duration `json:"minReadyDuration"`
+
+	// ReadySince is when the PCSG controller first observed all member readiness
+	// thresholds satisfied for the current interval. It is unset while continuity is unverified.
+	// +optional
+	ReadySince *metav1.Time `json:"readySince,omitempty"`
+}
+
+// PodCliqueMemberIdentity identifies an expected member PodClique.
+type PodCliqueMemberIdentity struct {
+	// Name is the name of the expected member PodClique.
+	// +required
+	Name string `json:"name"`
+
+	// UID is the UID of the observed member PodClique.
+	// +required
+	UID types.UID `json:"uid"`
+}
+```
+
+**Coherent committed batch**
+
+The PCS controller commits the batch on the PodGangMap for the active PCS replica.
+
+```go
+type PodGangMapSpec struct {
+	// PodCliqueSetReplicaIndex identifies the PCS replica that owns this map.
+	// +required
+	PodCliqueSetReplicaIndex int32 `json:"podCliqueSetReplicaIndex"`
+
+	// Entries is the ordered list of desired PodGang entries for this PCS replica.
+	// +required
+	// +listType=map
+	// +listMapKey=epoch
+	Entries []PodGangEntry `json:"entries"`
+
+	// CoherentReplacementBatch identifies the committed sub-step and its replacement slots.
+	// +optional
+	CoherentReplacementBatch *CoherentReplacementBatch `json:"coherentReplacementBatch,omitempty"`
+}
+
+// CoherentReplacementBatch describes the replacement capacity committed in one sub-step.
+type CoherentReplacementBatch struct {
+	// ID identifies the committed sub-step within the PodGangMap. Each sub-step
+	// gets a new ID, including when it reuses an anchor epoch.
+	// +required
+	ID string `json:"id"`
+
+	// PodCliqueSetGenerationHash is the target PCS generation hash.
+	// +required
+	PodCliqueSetGenerationHash string `json:"podCliqueSetGenerationHash"`
+
+	// StandalonePods lists the standalone Pod slots moved to the target revision by this sub-step.
+	// +optional
+	// +listType=atomic
+	StandalonePods []CoherentStandalonePodSlot `json:"standalonePods,omitempty"`
+
+	// PCSGReplicas lists the PCSG replica slots moved to the target revision by this sub-step.
+	// +optional
+	// +listType=atomic
+	PCSGReplicas []CoherentPCSGReplicaSlot `json:"pcsgReplicas,omitempty"`
+}
+
+// CoherentStandalonePodSlot identifies a standalone replacement Pod slot.
+type CoherentStandalonePodSlot struct {
+	// PodCliqueName is the name of the standalone PodClique.
+	// +required
+	PodCliqueName string `json:"podCliqueName"`
+
+	// Epoch identifies the PodGangMap entry for the target PodGang.
+	// +required
+	Epoch string `json:"epoch"`
+
+	// PodIndex is the index reserved across all PodGangs for this PodClique.
+	// +required
+	PodIndex int32 `json:"podIndex"`
+}
+
+// CoherentPCSGReplicaSlot identifies a replacement PCSG replica slot.
+type CoherentPCSGReplicaSlot struct {
+	// ScalingGroupName is the name of the PCSG configuration.
+	// +required
+	ScalingGroupName string `json:"scalingGroupName"`
+
+	// Epoch identifies the PodGangMap entry for the target PodGang.
+	// +required
+	Epoch string `json:"epoch"`
+
+	// ReplicaIndex identifies the replica within the PCSG.
+	// +required
+	ReplicaIndex int32 `json:"replicaIndex"`
+}
+```
+
+**Coherent batch status**
+
+The PCS controller writes the observed identities and the shared interval on the active PCS replica's progress entry. The entry reuses the enclosing PCS UID and the existing replica index.
+
+```go
+type PodCliqueSetStatus struct {
+	// Other existing fields omitted.
+
+	// UpdateProgress describes the ongoing update.
+	// +optional
+	UpdateProgress *PodCliqueSetUpdateProgress `json:"updateProgress,omitempty"`
+}
+
+type PodCliqueSetUpdateProgress struct {
+	// Other existing fields omitted.
+
+	// CurrentlyUpdating lists the PCS replicas currently being updated.
+	// +optional
+	CurrentlyUpdating []PodCliqueSetReplicaUpdateProgress `json:"currentlyUpdating,omitempty"`
+}
+
+type PodCliqueSetReplicaUpdateProgress struct {
+	// Other existing fields omitted.
+
+	// ReplicaIndex identifies the PCS replica being updated.
+	// +required
+	ReplicaIndex int32 `json:"replicaIndex"`
+
+	// BatchStabilization tracks the active Coherent batch for this replica.
+	// +optional
+	BatchStabilization *CoherentBatchStabilization `json:"batchStabilization,omitempty"`
+}
+
+// CoherentBatchStabilization tracks the shared readiness interval for one committed batch.
+type CoherentBatchStabilization struct {
+	// ID matches the committed sub-step ID in PodGangMap.spec.coherentReplacementBatch.
+	// +required
+	ID string `json:"id"`
+
+	// PodGangMapUID is the UID of the PodGangMap that holds the committed sub-step.
+	// +required
+	PodGangMapUID types.UID `json:"podGangMapUID"`
+
+	// PodCliqueSetGenerationHash is the target revision of the committed sub-step.
+	// +required
+	PodCliqueSetGenerationHash string `json:"podCliqueSetGenerationHash"`
+
+	// StandalonePods lists the observed Pod identities for committed standalone slots.
+	// +optional
+	// +listType=atomic
+	StandalonePods []CoherentStandalonePodIdentity `json:"standalonePods,omitempty"`
+
+	// PCSGReplicas lists the observed PCSG and member PodClique identities for committed PCSG slots.
+	// +optional
+	// +listType=atomic
+	PCSGReplicas []CoherentPCSGReplicaIdentity `json:"pcsgReplicas,omitempty"`
+
+	// MinReadyDuration is the longest effective duration among the components in this batch.
+	// +required
+	MinReadyDuration metav1.Duration `json:"minReadyDuration"`
+
+	// ReadySince is when the PCS controller first observed every replacement in
+	// the current batch meeting its readiness criteria for this interval.
+	// It is unset while continuity is unverified.
+	// +optional
+	ReadySince *metav1.Time `json:"readySince,omitempty"`
+}
+
+// CoherentStandalonePodIdentity binds a committed slot to its observed Pod.
+type CoherentStandalonePodIdentity struct {
+	// Slot is the committed standalone Pod slot.
+	// +required
+	Slot CoherentStandalonePodSlot `json:"slot"`
+
+	// PodUID is the UID of the Pod currently occupying the slot.
+	// +required
+	PodUID types.UID `json:"podUID"`
+}
+
+// CoherentPCSGReplicaIdentity binds a committed replica slot to its observed objects.
+type CoherentPCSGReplicaIdentity struct {
+	// Slot is the committed PCSG replica slot.
+	// +required
+	Slot CoherentPCSGReplicaSlot `json:"slot"`
+
+	// PCSGUID is the UID of the observed PodCliqueScalingGroup.
+	// +required
+	PCSGUID types.UID `json:"pcsgUID"`
+
+	// Members identifies the expected member PodCliques by name and observed UID.
+	// +required
+	// +listType=map
+	// +listMapKey=name
+	Members []PodCliqueMemberIdentity `json:"members"`
+}
+```
+
+The PCS controller replaces each Coherent slot or identity list as a whole. An omitted list represents an empty set. Within a list, each standalone slot is unique by `(podCliqueName, epoch, podIndex)` and each PCSG replica slot by `(scalingGroupName, epoch, replicaIndex)`. Compare membership by these keys, independently of order. The `members` lists are keyed by PodClique name. A new UID for an expected name is an identity change. Missing identities for committed slots cannot establish readiness.
 
 ### Scope
 
