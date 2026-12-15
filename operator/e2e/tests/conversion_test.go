@@ -39,9 +39,14 @@ import (
 // operator's conversion webhook.
 const convertedCRDName = "podcliquesets.grove.io"
 
-// Test_CONV1_GroveCRDVersions verifies that every grove.io CRD serves the deprecated v1alpha1 and stores
-// v1beta1, that no object is stored at v1alpha1 any more, and that only PodCliqueSets use the conversion
-// webhook.
+// v1beta1OnlyCRDNames lists grove.io CRDs introduced in v1beta1 that never existed in v1alpha1.
+var v1beta1OnlyCRDNames = []string{
+	"podcliquesetruntimeinfoshards.grove.io",
+}
+
+// Test_CONV1_GroveCRDVersions verifies that every grove.io CRD serves and stores v1beta1, that legacy CRDs
+// continue serving the deprecated v1alpha1 while v1beta1-only CRDs do not, that no object is stored at
+// v1alpha1 any more, and that only PodCliqueSets use the conversion webhook.
 func Test_CONV1_GroveCRDVersions(t *testing.T) {
 	ctx := context.Background()
 	k8sClient := setup.SharedCluster(Logger).GetClient()
@@ -61,8 +66,12 @@ func Test_CONV1_GroveCRDVersions(t *testing.T) {
 			versions[v.Name] = v
 		}
 		alpha, ok := versions[corev1alpha1.SchemeGroupVersion.Version]
-		require.True(t, ok, "CRD %s must keep serving v1alpha1", name)
-		require.True(t, alpha.Served && alpha.Deprecated && !alpha.Storage, "CRD %s v1alpha1 must be served, deprecated and not stored", name)
+		if slices.Contains(v1beta1OnlyCRDNames, name) {
+			require.False(t, ok, "CRD %s is v1beta1-only and must not serve v1alpha1", name)
+		} else {
+			require.True(t, ok, "CRD %s must keep serving v1alpha1", name)
+			require.True(t, alpha.Served && alpha.Deprecated && !alpha.Storage, "CRD %s v1alpha1 must be served, deprecated and not stored", name)
+		}
 		beta, ok := versions[corev1beta1.SchemeGroupVersion.Version]
 		require.True(t, ok, "CRD %s must serve v1beta1", name)
 		require.True(t, beta.Served && beta.Storage, "CRD %s v1beta1 must be served and stored", name)
