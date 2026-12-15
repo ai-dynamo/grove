@@ -30,9 +30,9 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-// TestTriggerDeletionFlowClearsGenerationStatusExpectation verifies the deletion flow removes the PCS
-// generation-status expectation from the tracker.
-func TestTriggerDeletionFlowClearsGenerationStatusExpectation(t *testing.T) {
+// TestTriggerDeletionFlowClearsExpectations verifies the deletion flow removes the PCS
+// generation-status and controller-revision expectations from their trackers.
+func TestTriggerDeletionFlowClearsExpectations(t *testing.T) {
 	pcs := testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, "uid-del").Build()
 	pcs.Finalizers = []string{apiconstants.FinalizerPodCliqueSet}
 
@@ -45,8 +45,10 @@ func TestTriggerDeletionFlowClearsGenerationStatusExpectation(t *testing.T) {
 		currentlyUpdatingExpectations: &pcsexpectations.CurrentlyUpdating{},
 	}
 	r.pcsGenerationStatusExpectations.Record(pcs.ObjectMeta, "some-hash", nil)
+	r.controllerRevisionExpectations.Record(pcs.ObjectMeta, "pcs-rev", "rev-uid", 1)
 
 	r.triggerDeletionFlow(context.Background(), logr.Discard(), pcs)
 
 	assert.True(t, r.pcsGenerationStatusExpectations.ClearIfSatisfied(pcs.ObjectMeta, nil, nil), "generation-hash expectation should be cleared when the PCS is deleted")
+	assert.True(t, r.controllerRevisionExpectations.ClearIfSatisfied(pcs.ObjectMeta, nil), "controller-revision expectation should be cleared when the PCS is deleted")
 }

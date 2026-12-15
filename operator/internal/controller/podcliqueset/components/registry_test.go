@@ -57,12 +57,13 @@ func TestCreateOperatorRegistry(t *testing.T) {
 
 		registry := CreateOperatorRegistry(mgr, eventRecorder, groveconfigv1beta1.TopologyAwareSchedulingConfiguration{}, groveconfigv1beta1.NetworkAcceleration{
 			AutoMNNVLEnabled: false,
-		}, schedRegistry, &pcsexpectations.ScalingProgress{}, &pcsexpectations.CurrentlyUpdating{}, &pcsexpectations.GenerationHashes{})
+		}, schedRegistry, &pcsexpectations.ScalingProgress{}, &pcsexpectations.CurrentlyUpdating{}, &pcsexpectations.GenerationHashes{}, &pcsexpectations.ControllerRevisions{})
 
 		require.NotNil(t, registry)
 
 		// Verify all operators are registered.
 		expectedKinds := []component.Kind{
+			component.KindControllerRevision,
 			component.KindPodClique,
 			component.KindHeadlessService,
 			component.KindRole,
@@ -97,12 +98,13 @@ func TestCreateOperatorRegistry(t *testing.T) {
 
 		registry := CreateOperatorRegistry(mgr, eventRecorder, groveconfigv1beta1.TopologyAwareSchedulingConfiguration{}, groveconfigv1beta1.NetworkAcceleration{
 			AutoMNNVLEnabled: true,
-		}, schedRegistry, &pcsexpectations.ScalingProgress{}, &pcsexpectations.CurrentlyUpdating{}, &pcsexpectations.GenerationHashes{})
+		}, schedRegistry, &pcsexpectations.ScalingProgress{}, &pcsexpectations.CurrentlyUpdating{}, &pcsexpectations.GenerationHashes{}, &pcsexpectations.ControllerRevisions{})
 
 		require.NotNil(t, registry)
 
 		// Verify all operators including ComputeDomain are registered
 		expectedKinds := []component.Kind{
+			component.KindControllerRevision,
 			component.KindPodClique,
 			component.KindHeadlessService,
 			component.KindRole,
@@ -137,7 +139,7 @@ func TestCreateOperatorRegistry(t *testing.T) {
 
 		registry := CreateOperatorRegistry(mgr, eventRecorder, groveconfigv1beta1.TopologyAwareSchedulingConfiguration{}, groveconfigv1beta1.NetworkAcceleration{
 			AutoMNNVLEnabled: false,
-		}, schedRegistry, &pcsexpectations.ScalingProgress{}, &pcsexpectations.CurrentlyUpdating{}, &pcsexpectations.GenerationHashes{})
+		}, schedRegistry, &pcsexpectations.ScalingProgress{}, &pcsexpectations.CurrentlyUpdating{}, &pcsexpectations.GenerationHashes{}, &pcsexpectations.ControllerRevisions{})
 
 		// Verify PodClique operator
 		pclqOp, err := registry.GetOperator(component.KindPodClique)
@@ -179,6 +181,10 @@ type mockManager struct {
 }
 
 func (m *mockManager) GetClient() client.Client {
+	return m.client
+}
+
+func (m *mockManager) GetAPIReader() client.Reader {
 	return m.client
 }
 

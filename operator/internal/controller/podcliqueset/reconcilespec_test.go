@@ -1325,6 +1325,7 @@ func TestGetKindSyncGroups(t *testing.T) {
 	assert.NotEmpty(t, groups)
 
 	expectedKinds := []component.Kind{
+		component.KindControllerRevision,
 		component.KindServiceAccount,
 		component.KindRole,
 		component.KindRoleBinding,

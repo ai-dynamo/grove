@@ -29,6 +29,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -47,6 +48,7 @@ import (
 	"github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -94,12 +96,14 @@ func (s *podSurvivalUpgrade) deployWorkload(t *testing.T, tc *testctx.TestContex
 func (s *podSurvivalUpgrade) verifyPodsSurvive(t *testing.T, tc *testctx.TestContext) {
 	waitForStoredVersions(t, tc, withCurrentStorageVersion(s.storedVersionsBefore)...)
 	requirePCSReadableAtBothVersions(t, tc, types.NamespacedName{Namespace: s.workload.Namespace, Name: s.workload.Name})
+	waitForOwnedControllerRevisions(t, tc, []int64{1})
 	verifyPodUIDsUnchanged(t, tc, s.podsBeforeUpgrade)
 
 	tc.ScalePCSAndWait(s.workload.Name, 2, 4, 0)
 	initContainerImage := fmt.Sprintf("ghcr.io/ai-dynamo/grove/grove-initc:%s", s.fromVersion)
 	verifyInitContainerUpdate(t, tc, s.podsBeforeUpgrade, initContainerImage)
 	verifyPodUIDsUnchanged(t, tc, s.podsBeforeUpgrade)
+	waitForOwnedControllerRevisions(t, tc, []int64{1})
 }
 
 // Test_VUPG1_UpgradeFromLatestGitHubRelease verifies that a workload's pods created with the latest released
@@ -288,6 +292,7 @@ func Test_VUPG3_LegacyGenerationRetentionPreservesStandaloneScaling(t *testing.T
 						t.Log("verify baseline initialization without a new generation or update")
 						initialized := waitForSchedulingBaseline(t, tc)
 						assertLegacyPCSUnchanged(t, beforePCS, initialized)
+						waitForOwnedControllerRevisions(t, tc, []int64{1})
 						var frontend grovev1beta1.PodClique
 						frontendKey := client.ObjectKeyFromObject(&beforeFrontend)
 						require.NoError(t, tc.Client.Get(tc.Ctx, frontendKey, &frontend))
@@ -419,6 +424,7 @@ func Test_VUPG4_MinAvailableChangeAfterLegacyUpgrade(t *testing.T) {
 		postUpgrade: func(t *testing.T, tc *testctx.TestContext) {
 			initialized := waitForSchedulingBaseline(t, tc)
 			assertLegacyPCSUnchanged(t, beforePCS, initialized)
+			waitForOwnedControllerRevisions(t, tc, []int64{1})
 			var pclq grovev1beta1.PodClique
 			var pcsg grovev1beta1.PodCliqueScalingGroup
 			require.NoError(t, tc.Client.Get(tc.Ctx, client.ObjectKeyFromObject(&beforePCLQ), &pclq))
@@ -498,6 +504,7 @@ func Test_VUPG4_MinAvailableChangeAfterLegacyUpgrade(t *testing.T) {
 			updateutils.AssertReplicaPodGangMap(t, pgm.Spec.Entries, wantPodGangMap)
 			updateutils.AssertGenerationHashConverged(tc)
 			updateutils.AssertNoActiveChildUpdates(tc)
+			waitForOwnedControllerRevisions(t, tc, []int64{1, 2})
 		},
 	})
 }
@@ -632,6 +639,7 @@ func Test_VUPG5_UpgradeDuringLegacyUpdatePreservesGeneration(t *testing.T) {
 						assert.Equal(c, *pcs.Status.AppliedSchedulingConfigurationHash, ptr.Deref(pcs.Status.UpdateProgress.TargetSchedulingConfigurationHash, ""))
 					}, tc.Timeout, tc.Interval)
 					requirePCSLabelPropagation(t, tc, "while-held")
+					waitForOwnedControllerRevisions(t, tc, []int64{1})
 					resumed, err := updateutils.GetPCS(tc, tc.Workload.Name)
 					require.NoError(t, err)
 					assertLegacyUpdateIdentity(t, beforePCS, resumed)
@@ -687,12 +695,22 @@ func assertLegacyUpdateIdentity(t *testing.T, before, after *grovev1beta1.PodCli
 	t.Helper()
 	require.Equal(t, before.UID, after.UID)
 	require.Equal(t, before.Generation, after.Generation)
-	require.Equal(t, before.Spec, after.Spec)
+	require.Equal(t, expectedSpecAfterUpgrade(before.Spec), after.Spec)
 	require.Equal(t, before.Status.CurrentGenerationHash, after.Status.CurrentGenerationHash)
 	require.NotNil(t, after.Status.UpdateProgress)
 	require.Equal(t, before.Status.UpdateProgress.UpdateStartedAt, after.Status.UpdateProgress.UpdateStartedAt)
 	require.Equal(t, before.Status.UpdateProgress.PreviousGenerationHash, after.Status.UpdateProgress.PreviousGenerationHash)
 	require.False(t, ptr.Deref(after.Status.UpdateProgress.RequiresReplicaRecreation, false))
+}
+
+// expectedSpecAfterUpgrade returns before's spec with OpenAPI defaults that the upgraded CRD applies on read
+// for fields that did not exist in the pre-upgrade release.
+func expectedSpecAfterUpgrade(before grovev1beta1.PodCliqueSetSpec) grovev1beta1.PodCliqueSetSpec {
+	expected := *before.DeepCopy()
+	if expected.RevisionHistoryLimit == nil {
+		expected.RevisionHistoryLimit = ptr.To(int32(10))
+	}
+	return expected
 }
 
 // requirePCSLabelPropagation applies a label and waits until every PodGang carries it.
@@ -735,9 +753,36 @@ func assertLegacyPCSUnchanged(t *testing.T, before, after *grovev1beta1.PodCliqu
 	t.Helper()
 	assert.Equal(t, before.UID, after.UID)
 	assert.Equal(t, before.Generation, after.Generation)
-	assert.Equal(t, before.Spec, after.Spec)
+	assert.Equal(t, expectedSpecAfterUpgrade(before.Spec), after.Spec)
 	assert.Equal(t, before.Status.CurrentGenerationHash, after.Status.CurrentGenerationHash)
 	assert.Equal(t, before.Status.UpdateProgress, after.Status.UpdateProgress)
+}
+
+// waitForOwnedControllerRevisions waits until the workload's PodCliqueSet owns ControllerRevisions with
+// exactly the expected sorted revision numbers.
+func waitForOwnedControllerRevisions(t *testing.T, tc *testctx.TestContext, expectedRevisions []int64) {
+	t.Helper()
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		pcs, err := updateutils.GetPCS(tc, tc.Workload.Name)
+		require.NoError(c, err)
+		var list appsv1.ControllerRevisionList
+		require.NoError(c, tc.Client.List(tc.Ctx, &list,
+			client.InNamespace(tc.Workload.Namespace),
+			client.MatchingLabels(apicommon.GetDefaultLabelsForPodCliqueSetManagedResources(tc.Workload.Name)),
+		))
+		var owned []int64
+		for i := range list.Items {
+			controllerRevision := &list.Items[i]
+			if !metav1.IsControlledBy(controllerRevision, pcs) {
+				continue
+			}
+			assert.Equal(c, apicommon.LabelComponentNameControllerRevision, controllerRevision.Labels[apicommon.LabelComponentKey])
+			assert.NotEmpty(c, controllerRevision.Data.Raw)
+			owned = append(owned, controllerRevision.Revision)
+		}
+		slices.Sort(owned)
+		assert.Equal(c, expectedRevisions, owned)
+	}, tc.Timeout, tc.Interval)
 }
 
 // standaloneAnchorInventory returns the committed pod count and anchor epochs for a standalone clique.

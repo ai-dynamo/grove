@@ -2543,6 +2543,34 @@ func TestValidatePodNameConstraints(t *testing.T) {
 	}
 }
 
+func TestValidateRevisionHistoryLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		limit *int32
+		valid bool
+	}{
+		{name: "nil uses default", limit: nil, valid: true},
+		{name: "zero is valid", limit: new(int32(0)), valid: true},
+		{name: "positive is valid", limit: new(int32(10)), valid: true},
+		{name: "negative is rejected", limit: new(int32(-1)), valid: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pcs := createTestPodCliqueSet("test")
+			pcs.Spec.RevisionHistoryLimit = tc.limit
+			validator := newPCSValidator(pcs, admissionv1.Create, defaultTASConfig(),
+				groveconfigv1beta1.SchedulerConfiguration{}, nil, testutils.NewDefaultFakeRegistry())
+			_, errs := validator.validate()
+			if tc.valid {
+				require.Empty(t, errs)
+				return
+			}
+			require.Len(t, errs, 1)
+			assert.Equal(t, field.ErrorTypeInvalid, errs[0].Type)
+			assert.Equal(t, "spec.revisionHistoryLimit", errs[0].Field)
+		})
+	}
+}
+
 // ---------------------------- Helper Functions ----------------------------
 
 // defaultTASConfig returns a default TAS configuration with TAS disabled.
