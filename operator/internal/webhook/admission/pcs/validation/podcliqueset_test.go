@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	apiconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
 	groveconfigv1beta1 "github.com/ai-dynamo/grove/operator/api/config/v1beta1"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/internal/scheduler"
@@ -86,6 +87,31 @@ func TestResourceNamingValidation(t *testing.T) {
 			cliqueNames: []string{"prefill_worker"},
 			errorMatchers: []testutils.ErrorMatcher{
 				{ErrorType: field.ErrorTypeInvalid, Field: "spec.template.cliques[0].name"},
+			},
+		},
+		{
+			description: "PodCliqueSet name with a dot, invalid in a Pod hostname",
+			pcsName:     "demo.v1",
+			cliqueNames: []string{"test"},
+			errorMatchers: []testutils.ErrorMatcher{
+				{ErrorType: field.ErrorTypeInvalid, Field: "metadata.name"},
+			},
+		},
+		{
+			description: "PodClique template name with a dot, invalid in a Pod hostname",
+			pcsName:     "demo",
+			cliqueNames: []string{"worker.v1"},
+			errorMatchers: []testutils.ErrorMatcher{
+				{ErrorType: field.ErrorTypeInvalid, Field: "spec.template.cliques[0].name"},
+			},
+		},
+		{
+			description:   "Scaling group name with a dot, invalid in a Pod hostname",
+			pcsName:       "demo",
+			cliqueNames:   []string{"test"},
+			scalingGroups: []grovecorev1beta1.PodCliqueScalingGroupConfig{createScalingGroupConfig("model.v1", []string{"test"})},
+			errorMatchers: []testutils.ErrorMatcher{
+				{ErrorType: field.ErrorTypeInvalid, Field: "spec.template.podCliqueScalingGroups[0].name"},
 			},
 		},
 		{
@@ -157,6 +183,45 @@ func TestResourceNamingValidation(t *testing.T) {
 			assert.Empty(t, warnings, "No warnings expected for these test cases")
 		})
 	}
+}
+
+// TestUpdateKeepsObjectsWithDottedNames checks that a PodCliqueSet created before
+// its names had to be DNS labels can still be updated: its names are immutable,
+// so refusing them on update would also block the controller's finalizer removal.
+func TestUpdateKeepsObjectsWithDottedNames(t *testing.T) {
+	build := func() *grovecorev1beta1.PodCliqueSet {
+		clique := testutils.NewPodCliqueTemplateSpecBuilder("worker.v1").
+			WithReplicas(1).
+			WithRoleName("dummy-worker-role").
+			WithMinAvailable(1).
+			Build()
+		return testutils.NewPodCliqueSetBuilder("demo.v1", "default", uuid.NewUUID()).
+			WithReplicas(1).
+			WithTerminationDelay(4 * time.Hour).
+			WithCliqueStartupType(ptr.To(grovecorev1beta1.CliqueStartupTypeAnyOrder)).
+			WithPodCliqueTemplateSpec(clique).
+			WithPodCliqueScalingGroupConfig(createScalingGroupConfig("model.v1", []string{"worker.v1"})).
+			Build()
+	}
+	schedulerConfig := groveconfigv1beta1.SchedulerConfiguration{
+		Profiles:           []groveconfigv1beta1.SchedulerProfile{{Name: groveconfigv1beta1.SchedulerNameKube}},
+		DefaultProfileName: string(groveconfigv1beta1.SchedulerNameKube),
+	}
+
+	_, createErrs := newPCSValidator(build(), admissionv1.Create, defaultTASConfig(), schedulerConfig, nil, testutils.NewDefaultFakeRegistry()).validate()
+	testutils.AssertErrorMatches(t, createErrs, []testutils.ErrorMatcher{
+		{ErrorType: field.ErrorTypeInvalid, Field: "metadata.name"},
+		{ErrorType: field.ErrorTypeInvalid, Field: "spec.template.cliques[0].name"},
+		{ErrorType: field.ErrorTypeInvalid, Field: "spec.template.podCliqueScalingGroups[0].name"},
+	})
+
+	oldPCS, newPCS := build(), build()
+	oldPCS.Finalizers = []string{apiconstants.FinalizerPodCliqueSet}
+	newPCS.Finalizers = nil
+	v := newPCSValidator(newPCS, admissionv1.Update, defaultTASConfig(), schedulerConfig, nil, testutils.NewDefaultFakeRegistry())
+	_, updateErrs := v.validate()
+	assert.NoError(t, updateErrs.ToAggregate())
+	assert.NoError(t, v.validateUpdate(oldPCS))
 }
 
 func TestValidatePriorityClassName(t *testing.T) {
