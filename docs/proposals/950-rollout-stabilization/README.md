@@ -13,7 +13,6 @@
   - [Replacement readiness](#replacement-readiness)
   - [PCSG readiness status and recovery](#pcsg-readiness-status-and-recovery)
   - [Rollout progression](#rollout-progression)
-    - [Open question: PCS replica completion](#open-question-pcs-replica-completion)
   - [Scope](#scope)
   - [Interaction with progressDeadline](#interaction-with-progressdeadline)
   - [Monitoring](#monitoring)
@@ -163,13 +162,13 @@ RollingRecreate and Coherent both count target-revision replacements with an unm
 
 In Coherent, the next sub-step still goes through the existing scheduling checks and the budget checks for the components it would disrupt. For example, with a budget of one and one replacement still stabilizing, that component has no budget for taking down another running old unit. With a budget of two and only one unavailable unit, one unit of capacity remains for another disruption, provided the other checks pass. Existing rules for reclaiming an already missing old Pod slot still apply.
 
-#### Open question: PCS replica completion
-
-Should Grove require the last replacements to satisfy their individual durations before marking the current PCS replica updated and selecting the next one? The proposed preference is to wait at that boundary so a new PCS replica does not start taking down old capacity while the previous replica's replacement capacity is still stabilizing. This completion rule is open for review. The per-component budget rules above apply within the current PCS replica independently of that decision.
-
 ### Scope
 
 The setting applies to Pod-template rolling updates under RollingRecreate and Coherent. Scheduling-configuration changes that recreate a PCS replica ([#1017](https://github.com/ai-dynamo/grove/pull/1017)) are outside this scope.
+
+The duration applies to the disruption budget within a component. Grove still marks the current PCS replica complete and selects the next one using the existing rules. A replacement still within its component's readiness interval does not add a PCS-level wait at that handoff.
+
+If Grove adds a PCS-level disruption budget and readiness duration, the same budget semantics can apply at that level. A replacement PCS replica could replenish that budget after satisfying its own duration. Grove could start another PCS replica while there is spare PCS-level budget and the other progression checks pass. This proposal leaves the PCS-level API and readiness criteria to that follow-up.
 
 ### Interaction with progressDeadline
 
@@ -185,7 +184,8 @@ Report which replacements are still charged against a component's budget and the
 - Verify that a Ready replacement with unfinished timing consumes its component's budget. With no remaining budget, taking down another running old unit waits. With spare budget and scheduling checks satisfied, Coherent can advance while a previous replacement still stabilizes.
 - Verify that PCSG Ready Pod turnover preserves the interval while the aggregate threshold remains satisfied. Verify that threshold loss and member recreation reset it. Verify that a recreated standalone Pod uses its own Ready transition.
 - Exercise controller restart with provable continuity, an unverifiable interval despite a currently Ready aggregate, and aggregate readiness loss during downtime.
-- Verify that a deadline breach reports stalled progress while budget eligibility still follows the readiness rules. Cover the PCS replica completion boundary once that rule is decided.
+- Verify that a deadline breach reports stalled progress while budget eligibility still follows the readiness rules.
+- Verify that a component readiness interval still running at PCS replica completion does not delay selection of the next PCS replica once the existing completion criteria are met.
 - Validate with continuous Dynamo traffic in aggregated and disaggregated rollouts. Measure request errors and rollout duration with the setting disabled and enabled.
 
 ### Graduation Criteria
