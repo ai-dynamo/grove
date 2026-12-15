@@ -40,6 +40,7 @@ func SetupFakeClient(objects ...client.Object) client.WithWatch {
 		WithStatusSubresource(&grovecorev1beta1.PodCliqueSet{}).
 		WithStatusSubresource(&grovecorev1beta1.PodCliqueScalingGroup{}).
 		WithStatusSubresource(&grovecorev1beta1.PodClique{}).
+		WithStatusSubresource(&grovecorev1beta1.PodCliqueSetRuntimeInfoShard{}).
 		WithStatusSubresource(&v1.Pod{}).
 		WithIndex(&v1.Pod{}, ".metadata.controller.uid", func(obj client.Object) []string {
 			controllerRef := metav1.GetControllerOfNoCopy(obj)

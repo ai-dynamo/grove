@@ -201,6 +201,8 @@ const (
 	KindPodCliqueScalingGroup = "PodCliqueScalingGroup"
 	// KindPodGangMap is the kind for a PodGangMap resource.
 	KindPodGangMap = "PodGangMap"
+	// KindPodCliqueSetRuntimeInfoShard is the kind for a PodCliqueSetRuntimeInfoShard resource.
+	KindPodCliqueSetRuntimeInfoShard = "PodCliqueSetRuntimeInfoShard"
 	// KindClusterTopology is the kind for a ClusterTopologyBinding resource.
 	KindClusterTopology = "ClusterTopologyBinding"
 )

@@ -81,7 +81,7 @@ func TestRegisterServesConvertedKinds(t *testing.T) {
 		_, ok := mgr.GetConverterRegistry().GetConverter(groupKind)
 		assert.True(t, ok, "expected a converter for %s", groupKind)
 	}
-	for _, kind := range []string{"PodClique", "PodCliqueScalingGroup", "PodGangMap", "ClusterTopologyBinding"} {
+	for _, kind := range []string{"PodClique", "PodCliqueScalingGroup", "PodGangMap", "PodCliqueSetRuntimeInfoShard", "ClusterTopologyBinding"} {
 		_, ok := mgr.GetConverterRegistry().GetConverter(grovecorev1beta1.Kind(kind))
 		assert.False(t, ok, "%s uses the None conversion strategy and must not have a converter", kind)
 	}

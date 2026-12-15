@@ -74,6 +74,8 @@ func (f *sharedInformerFactory) ForResource(resource schema.GroupVersionResource
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Grove().V1beta1().PodCliqueScalingGroups().Informer()}, nil
 	case v1beta1.SchemeGroupVersion.WithResource("podcliquesets"):
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Grove().V1beta1().PodCliqueSets().Informer()}, nil
+	case v1beta1.SchemeGroupVersion.WithResource("podcliquesetruntimeinfoshards"):
+		return &genericInformer{resource: resource.GroupResource(), informer: f.Grove().V1beta1().PodCliqueSetRuntimeInfoShards().Informer()}, nil
 	case v1beta1.SchemeGroupVersion.WithResource("podgangmaps"):
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Grove().V1beta1().PodGangMaps().Informer()}, nil
 

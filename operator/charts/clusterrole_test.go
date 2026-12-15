@@ -70,6 +70,29 @@ func TestComputeDomainRBAC(t *testing.T) {
 	}
 }
 
+func TestPodCliqueSetRuntimeInfoShardRBAC(t *testing.T) {
+	manifests := renderChart(t, map[string]interface{}{})
+	clusterRoleYAML, ok := manifests["grove-charts/templates/clusterrole.yaml"]
+	require.True(t, ok)
+
+	clusterRole := &rbacv1.ClusterRole{}
+	require.NoError(t, yaml.UnmarshalStrict([]byte(clusterRoleYAML), clusterRole))
+
+	wantVerbs := []string{"create", "delete", "deletecollection", "get", "list", "patch", "update", "watch"}
+	for _, resource := range []string{"podcliquesetruntimeinfoshards", "podcliquesetruntimeinfoshards/status"} {
+		verbs := make(map[string]struct{})
+		for _, rule := range clusterRole.Rules {
+			if !contains(rule.APIGroups, "grove.io") || !contains(rule.Resources, resource) {
+				continue
+			}
+			for _, verb := range rule.Verbs {
+				verbs[verb] = struct{}{}
+			}
+		}
+		assert.ElementsMatch(t, wantVerbs, mapKeys(verbs), "unexpected verbs for %s", resource)
+	}
+}
+
 func contains(values []string, target string) bool {
 	for _, value := range values {
 		if value == target {

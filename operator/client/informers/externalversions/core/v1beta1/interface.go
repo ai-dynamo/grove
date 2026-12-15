@@ -32,6 +32,8 @@ type Interface interface {
 	PodCliqueScalingGroups() PodCliqueScalingGroupInformer
 	// PodCliqueSets returns a PodCliqueSetInformer.
 	PodCliqueSets() PodCliqueSetInformer
+	// PodCliqueSetRuntimeInfoShards returns a PodCliqueSetRuntimeInfoShardInformer.
+	PodCliqueSetRuntimeInfoShards() PodCliqueSetRuntimeInfoShardInformer
 	// PodGangMaps returns a PodGangMapInformer.
 	PodGangMaps() PodGangMapInformer
 }
@@ -65,6 +67,11 @@ func (v *version) PodCliqueScalingGroups() PodCliqueScalingGroupInformer {
 // PodCliqueSets returns a PodCliqueSetInformer.
 func (v *version) PodCliqueSets() PodCliqueSetInformer {
 	return &podCliqueSetInformer{factory: v.factory, namespace: v.namespace, tweakListOptions: v.tweakListOptions}
+}
+
+// PodCliqueSetRuntimeInfoShards returns a PodCliqueSetRuntimeInfoShardInformer.
+func (v *version) PodCliqueSetRuntimeInfoShards() PodCliqueSetRuntimeInfoShardInformer {
+	return &podCliqueSetRuntimeInfoShardInformer{factory: v.factory, namespace: v.namespace, tweakListOptions: v.tweakListOptions}
 }
 
 // PodGangMaps returns a PodGangMapInformer.

@@ -120,6 +120,8 @@ const (
 	KindPodGang Kind = "PodGang"
 	// KindPodGangMap indicates that the resource is a PodGangMap.
 	KindPodGangMap Kind = "PodGangMap"
+	// KindPodCliqueSetRuntimeInfoShard indicates that the resource is a PodCliqueSetRuntimeInfoShard.
+	KindPodCliqueSetRuntimeInfoShard Kind = "PodCliqueSetRuntimeInfoShard"
 	// KindPodCliqueSetReplica indicates that the resource is a PodCliqueSet replica.
 	KindPodCliqueSetReplica Kind = "PodCliqueSetReplica"
 	// KindComputeDomain indicates that the resource is a ComputeDomain.

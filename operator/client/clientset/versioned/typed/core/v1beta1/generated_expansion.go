@@ -26,4 +26,6 @@ type PodCliqueScalingGroupExpansion interface{}
 
 type PodCliqueSetExpansion interface{}
 
+type PodCliqueSetRuntimeInfoShardExpansion interface{}
+
 type PodGangMapExpansion interface{}

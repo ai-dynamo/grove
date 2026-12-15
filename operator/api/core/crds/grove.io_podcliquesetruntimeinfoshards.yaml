@@ -1,0 +1,108 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.17.3
+  name: podcliquesetruntimeinfoshards.grove.io
+spec:
+  group: grove.io
+  names:
+    kind: PodCliqueSetRuntimeInfoShard
+    listKind: PodCliqueSetRuntimeInfoShardList
+    plural: podcliquesetruntimeinfoshards
+    shortNames:
+    - pcsris
+    singular: podcliquesetruntimeinfoshard
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .metadata.ownerReferences[0].name
+      name: Owner
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1beta1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          PodCliqueSetRuntimeInfoShard stores sharded per-replica desired metadata and
+          controller-maintained runtime state for a contiguous range of PodCliqueSet replica indices.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              Spec holds desired per-replica runtime metadata (extensible for future fields such as
+              revision pinning and deletion cost).
+            properties:
+              replicaRuntimeInfos:
+                description: ReplicaRuntimeInfos is a sparse list of per-replica metadata
+                  keyed by replica index.
+                items:
+                  description: PodCliqueSetReplicaRuntimeInfo holds desired runtime
+                    metadata for a single PodCliqueSet replica.
+                  properties:
+                    index:
+                      description: Index is the zero-based replica index within the
+                        owning PodCliqueSet.
+                      format: int32
+                      minimum: 0
+                      type: integer
+                  required:
+                  - index
+                  type: object
+                maxItems: 1000
+                type: array
+                x-kubernetes-list-map-keys:
+                - index
+                x-kubernetes-list-type: map
+            type: object
+          status:
+            description: |-
+              Status holds controller-maintained per-replica runtime state (extensible by downstream
+              features such as GREP-0877 in v1beta2).
+            properties:
+              replicaStates:
+                description: ReplicaStates is a sparse list of per-replica runtime
+                  state keyed by replica index.
+                items:
+                  description: ReplicaRuntimeState holds controller-maintained runtime
+                    state for a single replica index.
+                  properties:
+                    index:
+                      description: Index is the zero-based replica index within the
+                        owning PodCliqueSet.
+                      format: int32
+                      minimum: 0
+                      type: integer
+                  required:
+                  - index
+                  type: object
+                maxItems: 1000
+                type: array
+                x-kubernetes-list-map-keys:
+                - index
+                x-kubernetes-list-type: map
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

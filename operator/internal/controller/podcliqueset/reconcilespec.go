@@ -467,6 +467,7 @@ func getKindSyncGroups() [][]component.Kind {
 			component.KindComputeDomain,
 			component.KindResourceClaim,
 			component.KindPodGangMap,
+			component.KindPodCliqueSetRuntimeInfoShard,
 		},
 		// G3: migrate a legacy PodCliqueSet to the epoch-based PodGang scheme, using the PodGangMap from G2.
 		// This runs before PodClique (G4) and PodGang (G5) so those see a consistent new-scheme world.

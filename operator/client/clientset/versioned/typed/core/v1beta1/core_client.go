@@ -32,6 +32,7 @@ type GroveV1beta1Interface interface {
 	PodCliquesGetter
 	PodCliqueScalingGroupsGetter
 	PodCliqueSetsGetter
+	PodCliqueSetRuntimeInfoShardsGetter
 	PodGangMapsGetter
 }
 
@@ -54,6 +55,10 @@ func (c *GroveV1beta1Client) PodCliqueScalingGroups(namespace string) PodCliqueS
 
 func (c *GroveV1beta1Client) PodCliqueSets(namespace string) PodCliqueSetInterface {
 	return newPodCliqueSets(c, namespace)
+}
+
+func (c *GroveV1beta1Client) PodCliqueSetRuntimeInfoShards(namespace string) PodCliqueSetRuntimeInfoShardInterface {
+	return newPodCliqueSetRuntimeInfoShards(c, namespace)
 }
 
 func (c *GroveV1beta1Client) PodGangMaps(namespace string) PodGangMapInterface {

@@ -52,6 +52,7 @@ func (r *Reconciler) RegisterWithManager(mgr manager.Manager) error {
 		}).
 		For(&grovecorev1beta1.PodCliqueSet{}, builder.WithPredicates(podCliqueSetPredicate())).
 		Owns(&grovecorev1beta1.PodGangMap{}, builder.WithPredicates(deleteOnlyPredicate())).
+		Owns(&grovecorev1beta1.PodCliqueSetRuntimeInfoShard{}, builder.WithPredicates(deleteOnlyPredicate())).
 		Owns(&groveschedulerv1alpha1.PodGang{}, builder.WithPredicates(deleteOnlyPredicate())).
 		Watches(
 			&grovecorev1beta1.ClusterTopologyBinding{},

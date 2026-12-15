@@ -132,6 +132,7 @@ func allCRDs() []string {
 		operatorcrds.PodCliqueScalingGroupCRD(),
 		operatorcrds.ClusterTopologyCRD(),
 		operatorcrds.PodGangMapCRD(),
+		operatorcrds.PodCliqueSetRuntimeInfoShardCRD(),
 		schedulercrds.PodGangCRD(),
 	}
 }

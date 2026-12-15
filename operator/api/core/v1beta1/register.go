@@ -53,6 +53,8 @@ func addKnownTypes(scheme *runtime.Scheme) error {
 		&ClusterTopologyBindingList{},
 		&PodGangMap{},
 		&PodGangMapList{},
+		&PodCliqueSetRuntimeInfoShard{},
+		&PodCliqueSetRuntimeInfoShardList{},
 	)
 	metav1.AddToGroupVersion(scheme, SchemeGroupVersion)
 	return nil

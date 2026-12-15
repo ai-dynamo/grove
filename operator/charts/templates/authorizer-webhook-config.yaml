@@ -87,6 +87,7 @@ webhooks:
           - podcliques
           - podcliquescalinggroups
           - podgangmaps
+          - podcliquesetruntimeinfoshards
         scope: "Namespaced"
       - apiGroups:
           - "scheduler.grove.io"

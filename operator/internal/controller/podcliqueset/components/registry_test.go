@@ -74,6 +74,7 @@ func TestCreateOperatorRegistry(t *testing.T) {
 			component.KindHorizontalPodAutoscaler,
 			component.KindPodGang,
 			component.KindPodGangMap,
+			component.KindPodCliqueSetRuntimeInfoShard,
 			component.KindPodGangMigrator,
 			component.KindPodCliqueSetReplica,
 			component.KindComputeDomain,
@@ -87,6 +88,7 @@ func TestCreateOperatorRegistry(t *testing.T) {
 			require.NoError(t, err, "operator for kind %s should be registered", kind)
 			assert.NotNil(t, op, "operator for kind %s should not be nil", kind)
 		}
+		assert.True(t, registry.ReplicaScopedKinds().Has(component.KindPodCliqueSetRuntimeInfoShard))
 	})
 
 	// Test registry creation with MNNVL enabled.
@@ -114,6 +116,7 @@ func TestCreateOperatorRegistry(t *testing.T) {
 			component.KindHorizontalPodAutoscaler,
 			component.KindPodGang,
 			component.KindPodGangMap,
+			component.KindPodCliqueSetRuntimeInfoShard,
 			component.KindPodGangMigrator,
 			component.KindPodCliqueSetReplica,
 			component.KindComputeDomain,
@@ -127,6 +130,7 @@ func TestCreateOperatorRegistry(t *testing.T) {
 			require.NoError(t, err, "operator for kind %s should be registered", kind)
 			assert.NotNil(t, op, "operator for kind %s should not be nil", kind)
 		}
+		assert.True(t, registry.ReplicaScopedKinds().Has(component.KindPodCliqueSetRuntimeInfoShard))
 	})
 
 	// Test verifying specific operator registrations

@@ -77,7 +77,7 @@ func TestClusterRoleConversionCRDAccess(t *testing.T) {
 	require.NoError(t, yaml.UnmarshalStrict([]byte(clusterRoleYAML), clusterRole))
 
 	for _, crd := range []string{"podcliquesets.grove.io", "podcliques.grove.io", "podcliquescalinggroups.grove.io",
-		"clustertopologybindings.grove.io", "podgangmaps.grove.io", "podgangs.scheduler.grove.io"} {
+		"clustertopologybindings.grove.io", "podgangmaps.grove.io", "podcliquesetruntimeinfoshards.grove.io", "podgangs.scheduler.grove.io"} {
 		for _, verb := range []string{"get", "create", "update", "patch", "delete"} {
 			assert.True(t, allowsCRD(clusterRole, "customresourcedefinitions", crd, verb),
 				"%s on %s", verb, crd)
