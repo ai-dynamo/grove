@@ -73,9 +73,12 @@ type RollingUpdateConfiguration struct {
 	// +optional
 	ProgressDeadline *metav1.Duration `json:"progressDeadline,omitempty"`
 
-	// MinReadyDuration is how long a replacement unit must continuously meet
-	// its readiness criteria before it replenishes the component's disruption
-	// budget. Nil and zero use the existing budget behavior.
+	// MinReadyDuration is the minimum continuous readiness duration required
+	// before a replacement contributes to its component's rollout availability
+	// budget. For a standalone PodClique, readiness is evaluated per Pod. For a
+	// PodCliqueScalingGroup, readiness is evaluated per replica across all
+	// expected member PodCliques. An omitted value or zero disables the
+	// additional wait. Negative durations are invalid.
 	// +optional
 	MinReadyDuration *metav1.Duration `json:"minReadyDuration,omitempty"`
 }
@@ -91,70 +94,72 @@ Use `spec.template.cliques[].rollingUpdate.minReadyDuration` for a standalone Po
 
 ### Replacement readiness
 
-A standalone replacement Pod must be at the target revision, non-terminating, and `Ready=True`. Use the current Pod's Ready condition transition time as the start of the interval. A recreated Pod has a new UID and uses its own Ready transition.
+A standalone replacement Pod must be at the target revision, non-terminating, and `Ready=True`. Use the current Pod's existing Ready condition and its LastTransitionTime to start the interval. A recreated Pod has a new UID and uses its own Ready transition.
 
 A PCSG replica is Ready when every expected member PodClique has at least its own `MinAvailable` live, non-terminating, target-revision Ready Pods. The PCSG controller owns this aggregate signal for both update strategies.
 
 - When the aggregate condition changes from false to true, start a new interval.
 - While the condition remains true and the controller can account for the relevant transitions, keep the start time even if the set of Ready Pods changes.
-- When the condition becomes false, clear the start time. If an expected member PodClique is recreated or the update target changes, evaluate a new interval for the new identity.
+- When the condition becomes false, the replacement loses its budget eligibility. If an expected member PodClique is recreated or the update target changes, evaluate a new interval for the new identity.
 
 Coherent uses the existing PodGangMap entries to identify replacements in the target PodGangs. The planner consumes the same PCSG aggregate signal as RollingRecreate. The PodGangMap continues to represent placement through Pod counts and PCSG replica indices.
 
 ### PCSG readiness status and recovery
 
-The PCSG controller writes the following status for replacement replicas with a nonzero duration during an active update. Both strategies read the same entries. Unrelated existing status fields are omitted.
+The PCSG controller records aggregate readiness once per replacement replica. RollingRecreate and Coherent both read these entries. The existing `status.updateProgress.podCliqueSetGenerationHash` identifies the target for all entries. Unrelated existing fields are omitted.
 
 ```go
 type PodCliqueScalingGroupStatus struct {
 	// Other existing fields omitted.
 
-	// ReplicaReadiness tracks aggregate readiness for replacement replicas.
+	// UpdateProgress describes the ongoing update.
 	// +optional
-	// +listType=map
-	// +listMapKey=replicaIndex
-	ReplicaReadiness []PCSGReplicaReadiness `json:"replicaReadiness,omitempty"`
+	UpdateProgress *PodCliqueScalingGroupUpdateProgress `json:"updateProgress,omitempty"`
 }
 
-// PCSGReplicaReadiness records one replacement replica's current readiness interval.
-type PCSGReplicaReadiness struct {
-	// ReplicaIndex identifies the replica within the enclosing PCSG.
-	// +required
-	ReplicaIndex int32 `json:"replicaIndex"`
+type PodCliqueScalingGroupUpdateProgress struct {
+	// Other existing fields omitted.
 
-	// PodCliqueSetGenerationHash identifies the rollout target revision.
+	// PodCliqueSetGenerationHash identifies the target revision of this update.
 	// +required
 	PodCliqueSetGenerationHash string `json:"podCliqueSetGenerationHash"`
 
-	// Members identifies the expected member PodCliques for this observation.
-	// +required
-	// +listType=map
-	// +listMapKey=name
-	Members []PodCliqueMemberIdentity `json:"members"`
-
-	// ReadySince is the start of the current verified aggregate Ready interval.
-	// It is unset when aggregate readiness is not established.
+	// ReplicaReadiness records aggregate readiness for replacement replicas
+	// participating in this update. Entries belong to the enclosing target.
+	// An absent entry provides no readiness-duration evidence.
 	// +optional
-	ReadySince *metav1.Time `json:"readySince,omitempty"`
+	// +listType=map
+	// +listMapKey=replicaIndex
+	ReplicaReadiness []PodCliqueScalingGroupReplicaReadiness `json:"replicaReadiness,omitempty"`
 }
 
-// PodCliqueMemberIdentity identifies an expected member PodClique.
-type PodCliqueMemberIdentity struct {
-	// Name is the name of the expected member PodClique.
+// PodCliqueScalingGroupReplicaReadiness records aggregate readiness for one replica.
+type PodCliqueScalingGroupReplicaReadiness struct {
+	// ReplicaIndex identifies the replica within the enclosing PodCliqueScalingGroup.
 	// +required
-	Name string `json:"name"`
+	// +kubebuilder:validation:Minimum=0
+	ReplicaIndex int32 `json:"replicaIndex"`
 
-	// UID distinguishes this member from a recreated PodClique of the same name.
-	// +required
-	UID types.UID `json:"uid"`
+	// Conditions contains the replica's aggregate readiness observations.
+	// Ready is True when every expected member PodClique meets its threshold
+	// with qualifying Pods in the target revision and placement. LastTransitionTime
+	// marks the beginning of the verified Ready interval for this observation.
+	// Ready is False when a required criterion fails and Unknown when readiness
+	// cannot be established.
+	// +optional
+	// +listType=map
+	// +listMapKey=type
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 ```
 
-The enclosing PCSG UID, target revision, replica index, and expected member names and UIDs identify the observation. The member list contains PodClique identities. Changes to the Pods that meet a member's threshold do not change that list. Remove entries when their replicas leave the active update or the policy is disabled.
+For a nonzero duration, the budget consumer requires a validated `Ready=True` condition for the current target and replica. An absent entry, a missing Ready condition, or a False or Unknown condition earns no budget. The consumer checks current readiness and elapsed duration before counting the replacement. A steady True observation keeps its `LastTransitionTime` even when different Pods satisfy the thresholds.
 
-After a restart or a gap in observation, reuse a saved timestamp only if the identity still matches and there is evidence that the condition stayed true. One sufficient check is that each member currently has at least `MinAvailable` qualifying Pods whose uninterrupted Ready intervals cover the saved start. If available evidence cannot prove the interval but the aggregate is currently Ready, start again from the fresh observation. If aggregate readiness is false, leave `readySince` unset. Before counting a replacement toward the budget, recheck the revision, identities, current readiness, and elapsed duration.
+After a restart or a gap in observation, the previously persisted condition can only supply an elapsed interval after its continuity has been verified for the current target, placement, and member identities. For example, each member might still have at least `MinAvailable` Pods with uninterrupted Ready intervals that cover the saved start and that qualified for that member throughout the interval. Current Ready counts alone cannot establish this. When continuity cannot be verified, invalidate the old observation before it can replenish the budget. If the current aggregate is known to be Ready, record a fresh True observation with a new `LastTransitionTime`. If current readiness cannot be established, record Unknown until it can. Re-observing True after a gap starts a new interval when the old start cannot be established, even if the stored status was also True. A member PodClique recreated under the same name also invalidates the previous observation.
 
-For example, `MinAvailable` is two. Pod-0 and Pod-1 are Ready at second 0, Pod-2 becomes Ready at second 5, and Pod-0 becomes NotReady at second 6. If the controller observes those transitions, it keeps the start at second 0 because the count never drops below two. If the controller was down during the turnover, the current Ready intervals of Pod-1 and Pod-2 cannot establish continuity from second 0. The controller starts a new interval when it next observes that the aggregate is Ready.
+For example, `MinAvailable` is two. Pod-0 and Pod-1 are Ready at second 0, Pod-2 becomes Ready at second 5, and Pod-0 becomes NotReady at second 6. If the controller observes those transitions, it keeps the start at second 0 because the count never drops below two. If the controller was down during the turnover, Pod-1 and Pod-2 cannot prove continuity from second 0. The controller starts a new interval when it next observes that the aggregate is Ready.
+
+Keep each entry while an active rollout can still use it to calculate the component's budget. Passing the readiness duration or marking the component update complete is insufficient to remove it if the active PCS replica can still use it in a later sub-step. Remove the entries when the PCS replica's rollout ends, the target is replaced, or the policy is disabled. A scaled-in replica's entry can be removed once the replica is out of the plan and the budget no longer counts it. A later replica reusing that index starts with a fresh observation.
 
 ### Rollout progression
 
@@ -183,7 +188,8 @@ Report which replacements are still charged against a component's budget and the
 - Verify that omitted and zero durations preserve existing behavior, and that negative durations and the existing OnDelete and PCSG-member constraints are enforced.
 - Verify that a Ready replacement with unfinished timing consumes its component's budget. With no remaining budget, taking down another running old unit waits. With spare budget and scheduling checks satisfied, Coherent can advance while a previous replacement still stabilizes.
 - Verify that PCSG Ready Pod turnover preserves the interval while the aggregate threshold remains satisfied. Verify that threshold loss and member recreation reset it. Verify that a recreated standalone Pod uses its own Ready transition.
-- Exercise controller restart with provable continuity, an unverifiable interval despite a currently Ready aggregate, and aggregate readiness loss during downtime.
+- Exercise controller restart with provable continuity, a persisted Ready=True condition whose interval cannot be verified even though the current aggregate is Ready, and aggregate readiness loss during downtime. Verify that a fresh True observation has a new transition time when continuity cannot be verified.
+- Verify that a replacement still contributes to later budget checks after its duration elapses. Verify safe entry cleanup at PCS replica completion, on target supersession, and on scale-in followed by reuse of the replica index.
 - Verify that a deadline breach reports stalled progress while budget eligibility still follows the readiness rules.
 - Verify that a component readiness interval still running at PCS replica completion does not delay selection of the next PCS replica once the existing completion criteria are met.
 - Validate with continuous Dynamo traffic in aggregated and disaggregated rollouts. Measure request errors and rollout duration with the setting disabled and enabled.
