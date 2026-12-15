@@ -427,6 +427,111 @@ func TestReplicaIndicesWithRemainingResources(t *testing.T) {
 	assert.Len(t, gotUnlabeled.Spec.ReplicaRuntimeInfos, 1)
 }
 
+func TestSyncAndObserverRetainActiveSameIndexReplacement(t *testing.T) {
+	t.Parallel()
+	scheme := newTestScheme(t)
+
+	t.Run("active same-index replacement retains entries and does not block observer", func(t *testing.T) {
+		t.Parallel()
+		pcs := newTestPCS(testPCSName, "pcs-uid-1")
+		pcs.Status.UpdateProgress = &grovecorev1beta1.PodCliqueSetUpdateProgress{
+			RequiresReplicaRecreation: new(true),
+			CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{
+				{
+					ReplicaIndex: 0,
+					Replacement: &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{
+						TargetReplicaIndex:          0,
+						RetiredSourceReplicaIndices: []int32{3},
+					},
+				},
+				{
+					ReplicaIndex: 2,
+					Replacement: &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{
+						TargetReplicaIndex: 1,
+					},
+				},
+			},
+		}
+
+		// Index 0: active same-index replacement (must be retained & not block observer).
+		// Index 1: active different-index target (expected, must be retained).
+		// Index 2: active different-index source (leaving permanently, must be pruned & observed).
+		// Index 3: retired source (leaving permanently, must be pruned & observed).
+		shard0 := newShard(t, scheme, pcs, 0, []int32{0, 1, 2, 3}, []int32{0, 1, 2, 3})
+		cl := newFakeClient(t, scheme, interceptor.Funcs{}, shard0)
+		op := New(cl)
+		observer := op.(component.PCSReplicaResourceObserver)
+
+		// Before Sync: observer ignores index 0 (retained) and reports 2 and 3 (permanently leaving).
+		remaining, err := observer.ReplicaIndicesWithRemainingResources(t.Context(), pcs, []int{0, 2, 3})
+		require.NoError(t, err)
+		assert.Equal(t, []int{2, 3}, remaining)
+
+		// Sync runs with index 0 absent from ExpectedReplicaIndices during its cleanup barrier.
+		res, err := op.Sync(t.Context(), logr.Discard(), pcs, &pcssync.State{
+			ExpectedReplicaIndices: []int{1},
+			ScaleInReplicaIndices:  []int{0, 2, 3},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, pcssync.Result{}, res)
+
+		gotShard, err := componentutils.GetPodCliqueSetRuntimeInfoShard(t.Context(), cl, client.ObjectKeyFromObject(pcs), 0)
+		require.NoError(t, err)
+		assert.Equal(t, []grovecorev1beta1.PodCliqueSetReplicaRuntimeInfo{{Index: 0}, {Index: 1}}, gotShard.Spec.ReplicaRuntimeInfos)
+		assert.Equal(t, []grovecorev1beta1.ReplicaRuntimeState{{Index: 0}, {Index: 1}}, gotShard.Status.ReplicaStates)
+
+		// After Sync: observer confirms all cleanup indices (including retained index 0) are clear.
+		remaining, err = observer.ReplicaIndicesWithRemainingResources(t.Context(), pcs, []int{0, 2, 3})
+		require.NoError(t, err)
+		assert.Empty(t, remaining)
+	})
+
+	t.Run("canceled same-index replacement and scale-in supersede retention", func(t *testing.T) {
+		t.Parallel()
+		now := metav1.Now()
+		pcs := newTestPCS(testPCSName, "pcs-uid-1")
+		pcs.Status.ScalingProgress = &grovecorev1beta1.PodCliqueSetScalingProgress{
+			ScaleInReplicaIndices: []int32{1},
+		}
+		pcs.Status.UpdateProgress = &grovecorev1beta1.PodCliqueSetUpdateProgress{
+			RequiresReplicaRecreation: new(true),
+			CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{
+				{
+					ReplicaIndex: 0,
+					Replacement: &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{
+						TargetReplicaIndex: 0,
+						CanceledAt:         &now,
+					},
+				},
+				{
+					ReplicaIndex: 1,
+					Replacement: &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{
+						TargetReplicaIndex: 1,
+					},
+				},
+			},
+		}
+
+		shard0 := newShard(t, scheme, pcs, 0, []int32{0, 1}, []int32{0, 1})
+		cl := newFakeClient(t, scheme, interceptor.Funcs{}, shard0)
+		op := New(cl)
+		observer := op.(component.PCSReplicaResourceObserver)
+
+		// Both 0 (canceled) and 1 (ordinary scale-in precedence) must block cleanup before Sync.
+		remaining, err := observer.ReplicaIndicesWithRemainingResources(t.Context(), pcs, []int{0, 1})
+		require.NoError(t, err)
+		assert.Equal(t, []int{0, 1}, remaining)
+
+		_, err = op.Sync(t.Context(), logr.Discard(), pcs, &pcssync.State{
+			ScaleInReplicaIndices: []int{0, 1},
+		})
+		require.NoError(t, err)
+
+		_, err = componentutils.GetPodCliqueSetRuntimeInfoShard(t.Context(), cl, client.ObjectKeyFromObject(pcs), 0)
+		assert.True(t, apierrors.IsNotFound(err), "shard0 must be deleted once canceled and scaled-in entries are pruned")
+	})
+}
+
 func TestReplicaIndicesWithRemainingResourcesErrors(t *testing.T) {
 	t.Parallel()
 	scheme := newTestScheme(t)

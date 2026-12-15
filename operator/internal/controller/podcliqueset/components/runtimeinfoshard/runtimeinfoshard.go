@@ -80,9 +80,10 @@ func (r _resource) GetExistingResourceNames(ctx context.Context, _ logr.Logger, 
 	return names, nil
 }
 
-// Sync converges all PodCliqueSetRuntimeInfoShards controlled by pcs against state.ExpectedReplicaIndices:
-// it prunes any Spec.ReplicaRuntimeInfos and Status.ReplicaStates entries whose replica index is not
-// expected (covering scale-in, replacement cleanup, and orphaned entries), and deletes any shard that
+// Sync converges all PodCliqueSetRuntimeInfoShards controlled by pcs against retained replica indices
+// (state.ExpectedReplicaIndices plus any active same-index replacement indices): it prunes Spec.ReplicaRuntimeInfos
+// and Status.ReplicaStates entries for indices that are permanently leaving (ordinary scale-in, different-index
+// replacement sources, canceled replacements, retired sources, and orphaned entries), and deletes any shard that
 // is empty. Shard creation remains strictly lazy: Sync never creates empty shards.
 func (r _resource) Sync(
 	ctx context.Context,
@@ -108,10 +109,10 @@ func (r _resource) Sync(
 		return pcssync.Result{}, nil
 	}
 
-	expectedIndices := sets.New(state.ExpectedReplicaIndices...)
+	retainedIndices := sets.New(state.ExpectedReplicaIndices...).Union(activeSameIndexReplacementIndices(pcs))
 	anyConflicted := false
 	for i := range shards {
-		conflicted, err := r.reconcileShard(ctx, logger, &shards[i], expectedIndices)
+		conflicted, err := r.reconcileShard(ctx, logger, &shards[i], retainedIndices)
 		if err != nil {
 			return pcssync.Result{}, err
 		}
@@ -128,7 +129,8 @@ func (r _resource) Sync(
 // ReplicaIndicesWithRemainingResources returns the subset of pcsReplicaIndices that still have
 // an entry in Spec.ReplicaRuntimeInfos or Status.ReplicaStates of their owning shard, or whose
 // owning shard is currently terminating. Only shards matching both the controller OwnerReference
-// and PodCliqueSetRuntimeInfoShardLabels are in scope, matching Sync.
+// and PodCliqueSetRuntimeInfoShardLabels are in scope, matching Sync. Active same-index replacement
+// indices are intentionally retained across in-place recreation and do not block replica cleanup.
 func (r _resource) ReplicaIndicesWithRemainingResources(
 	ctx context.Context,
 	pcs *grovecorev1beta1.PodCliqueSet,
@@ -138,7 +140,18 @@ func (r _resource) ReplicaIndicesWithRemainingResources(
 		return nil, nil
 	}
 
-	indicesByShard, shardNos, err := groupReplicaIndicesByShard(pcsReplicaIndices, component.OperationObservePCSReplicaResources)
+	retainedSameIndex := activeSameIndexReplacementIndices(pcs)
+	eligibleIndices := make([]int, 0, len(pcsReplicaIndices))
+	for _, idx := range pcsReplicaIndices {
+		if !retainedSameIndex.Has(idx) {
+			eligibleIndices = append(eligibleIndices, idx)
+		}
+	}
+	if len(eligibleIndices) == 0 {
+		return nil, nil
+	}
+
+	indicesByShard, shardNos, err := groupReplicaIndicesByShard(eligibleIndices, component.OperationObservePCSReplicaResources)
 	if err != nil {
 		return nil, err
 	}
@@ -306,6 +319,46 @@ func unexpectedStatusIndices(entries []grovecorev1beta1.ReplicaRuntimeState, exp
 		}
 	}
 	return toRemove
+}
+
+// activeSameIndexReplacementIndices returns replica indices undergoing an active same-index
+// replacement (source == target, unfinished, not canceled), excluding any index that also has
+// a superseding permanent cleanup obligation (ordinary scale-in, canceled replacement, or
+// retired source). RuntimeInfoShard entries for these indices are intentionally retained
+// across in-place recreation rather than pruned or treated as a cleanup barrier.
+func activeSameIndexReplacementIndices(pcs *grovecorev1beta1.PodCliqueSet) sets.Set[int] {
+	retained := sets.New[int]()
+	if !componentutils.IsPCSReplicaRecreationInProgress(pcs) {
+		return retained
+	}
+	for _, replicaProgress := range pcs.Status.UpdateProgress.CurrentlyUpdating {
+		replacement := replicaProgress.Replacement
+		if replicaProgress.UpdateEndedAt != nil || replacement == nil || replacement.CanceledAt != nil {
+			continue
+		}
+		if replicaProgress.ReplicaIndex == replacement.TargetReplicaIndex {
+			retained.Insert(int(replicaProgress.ReplicaIndex))
+		}
+	}
+	// Permanent cleanup obligations take precedence over same-index retention.
+	if pcs.Status.ScalingProgress != nil {
+		for _, idx := range pcs.Status.ScalingProgress.ScaleInReplicaIndices {
+			retained.Delete(int(idx))
+		}
+	}
+	for _, replicaProgress := range pcs.Status.UpdateProgress.CurrentlyUpdating {
+		replacement := replicaProgress.Replacement
+		if replicaProgress.UpdateEndedAt != nil || replacement == nil {
+			continue
+		}
+		if replacement.CanceledAt != nil {
+			retained.Delete(int(replicaProgress.ReplicaIndex), int(replacement.TargetReplicaIndex))
+		}
+		for _, retiredSource := range replacement.RetiredSourceReplicaIndices {
+			retained.Delete(int(retiredSource))
+		}
+	}
+	return retained
 }
 
 func groupReplicaIndicesByShard(replicaIndices []int, operation string) (map[int32][]int32, []int32, error) {

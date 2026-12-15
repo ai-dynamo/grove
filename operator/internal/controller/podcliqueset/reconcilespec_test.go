@@ -2188,3 +2188,74 @@ func TestSyncPodCliqueSetResourcesTerminatingRuntimeInfoShardBlocksReplacementCl
 	require.NotNil(t, persistedPCS.Status.UpdateProgress.CurrentlyUpdating[0].Replacement.SourceCleanupCompletedAt,
 		"source cleanup must confirm once the terminating shard disappears")
 }
+
+// TestSyncPodCliqueSetResourcesRetainsRuntimeInfoShardOnSameIndexReplacement verifies
+// that during an active same-index replacement, Sync preserves the replica's Spec and
+// Status entries in its PodCliqueSetRuntimeInfoShard and the observer does not block
+// SourceCleanupCompletedAt.
+func TestSyncPodCliqueSetResourcesRetainsRuntimeInfoShardOnSameIndexReplacement(t *testing.T) {
+	t.Parallel()
+	pcs := testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, "pcs-uid").
+		WithReplicas(1).
+		WithUpdateProgress(&grovecorev1beta1.PodCliqueSetUpdateProgress{
+			RequiresReplicaRecreation: new(true),
+			CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{
+				ReplicaIndex: 0,
+				Replacement:  &grovecorev1beta1.PodCliqueSetReplicaReplacementProgress{TargetReplicaIndex: 0},
+			}},
+		}).Build()
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, grovecorev1beta1.AddToScheme(scheme))
+
+	shard0, err := componentutils.NewPodCliqueSetRuntimeInfoShard(pcs, 0, scheme)
+	require.NoError(t, err)
+	require.NoError(t, componentutils.UpsertReplicaRuntimeInfo(shard0, 0, grovecorev1beta1.PodCliqueSetReplicaRuntimeInfo{Index: 0}))
+	require.NoError(t, componentutils.UpsertReplicaRuntimeState(shard0, 0, grovecorev1beta1.ReplicaRuntimeState{Index: 0}))
+
+	cl := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(pcs, shard0).
+		WithStatusSubresource(pcs, &grovecorev1beta1.PodCliqueSetRuntimeInfoShard{}).
+		Build()
+
+	reg := component.NewOperatorRegistry[grovecorev1beta1.PodCliqueSet, pcssync.State, pcssync.Result]()
+	reg.Register(component.KindPodCliqueSetReplica, componentSyncTestOperator{
+		sync: func(_ context.Context, _ logr.Logger, _ *grovecorev1beta1.PodCliqueSet, state *pcssync.State) (pcssync.Result, error) {
+			state.ExpectedReplicaIndices = nil
+			state.ScaleInReplicaIndices = []int{0}
+			return pcssync.Result{}, nil
+		},
+	})
+	reg.Register(component.KindPodCliqueSetRuntimeInfoShard, runtimeinfoshardcomponent.New(cl), component.AsReplicaScoped())
+
+	emptyObserver := pcsReplicaResourceObserverFunc(func(context.Context, *grovecorev1beta1.PodCliqueSet, []int) ([]int, error) {
+		return nil, nil
+	})
+	reconciler := &Reconciler{
+		client:                        cl,
+		eventRecorder:                 record.NewFakeRecorder(10),
+		operatorRegistry:              reg,
+		scalingProgressExpectations:   &pcsexpectations.ScalingProgress{},
+		currentlyUpdatingExpectations: &pcsexpectations.CurrentlyUpdating{},
+		pcsgResourceObserver:          emptyObserver,
+		pclqResourceObserver:          emptyObserver,
+	}
+
+	stepResult := reconciler.syncPodCliqueSetResources(t.Context(), logr.Discard(), pcs, &pcssync.State{})
+	result, err := stepResult.Result()
+	require.NoError(t, err)
+	assert.Equal(t, constants.InformerCacheSyncRetryInterval, result.RequeueAfter)
+
+	// Replica 0's runtime info shard entries must survive same-index replacement untouched.
+	gotShard0, err := componentutils.GetPodCliqueSetRuntimeInfoShard(t.Context(), cl, client.ObjectKeyFromObject(pcs), 0)
+	require.NoError(t, err)
+	assert.Equal(t, []grovecorev1beta1.PodCliqueSetReplicaRuntimeInfo{{Index: 0}}, gotShard0.Spec.ReplicaRuntimeInfos)
+	assert.Equal(t, []grovecorev1beta1.ReplicaRuntimeState{{Index: 0}}, gotShard0.Status.ReplicaStates)
+
+	// SourceCleanupCompletedAt must still be stamped without waiting on retained shard entries.
+	persistedPCS := &grovecorev1beta1.PodCliqueSet{}
+	require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(pcs), persistedPCS))
+	require.NotNil(t, persistedPCS.Status.UpdateProgress.CurrentlyUpdating[0].Replacement.SourceCleanupCompletedAt,
+		"retained runtime info shard entries must not block same-index replacement cleanup")
+}

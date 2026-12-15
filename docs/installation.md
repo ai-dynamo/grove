@@ -104,7 +104,7 @@ This make target leverages Grove [Helm](https://helm.sh/) charts and [Skaffold](
 
 - [CRDs](../operator/charts):
   - Grove operator CRDs - `podcliquesets.grove.io`, `podcliques.grove.io`, `podcliquescalinggroups.grove.io`,
-    `clustertopologybindings.grove.io`, and `podgangmaps.grove.io`.
+    `clustertopologybindings.grove.io`, `podgangmaps.grove.io`, and `podcliquesetruntimeinfoshards.grove.io`.
   - Grove scheduler CRD - `podgangs.scheduler.grove.io`.
 - All Grove operator resources defined as a part of [Grove Helm chart templates](../operator/charts/templates).
 
