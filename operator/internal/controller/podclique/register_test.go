@@ -102,6 +102,10 @@ func TestPodPredicateUpdate(t *testing.T) {
 		}
 		return b.Build()
 	}
+	withPhase := func(pod *corev1.Pod, phase corev1.PodPhase) *corev1.Pod {
+		pod.Status.Phase = phase
+		return pod
+	}
 	scheduled := corev1.PodCondition{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}
 	notScheduled := corev1.PodCondition{Type: corev1.PodScheduled, Status: corev1.ConditionFalse}
 	ready := corev1.PodCondition{Type: corev1.PodReady, Status: corev1.ConditionTrue}
@@ -129,6 +133,14 @@ func TestPodPredicateUpdate(t *testing.T) {
 			name:     "Ready False to True enqueues",
 			oldPod:   managedPod(scheduled, notReady),
 			newPod:   managedPod(scheduled, ready),
+			wantFire: true,
+		},
+		{
+			// The kubelet fails a Pod whose containers are still waiting, e.g. evicted mid image pull:
+			// no condition or container status changes, only the phase.
+			name:     "phase Pending to Failed enqueues",
+			oldPod:   withPhase(managedPod(scheduled), corev1.PodPending),
+			newPod:   withPhase(managedPod(scheduled), corev1.PodFailed),
 			wantFire: true,
 		},
 		{
@@ -168,13 +180,16 @@ func TestMapPodCliqueSetToPCLQs(t *testing.T) {
 			CliqueNames: []string{"member"},
 		}).
 		WithUpdateProgress(&grovecorev1beta1.PodCliqueSetUpdateProgress{
-			CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{ReplicaIndex: 4}},
+			CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{ReplicaIndex: 1}, {ReplicaIndex: 4}},
 		}).
 		Build()
 
 	requests := mapPodCliqueSetToPCLQs()(context.Background(), pcs)
 
-	assert.Equal(t, []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: "default", Name: "test-pcs-4-worker"}}}, requests)
+	assert.Equal(t, []reconcile.Request{
+		{NamespacedName: types.NamespacedName{Namespace: "default", Name: "test-pcs-1-worker"}},
+		{NamespacedName: types.NamespacedName{Namespace: "default", Name: "test-pcs-4-worker"}},
+	}, requests)
 }
 
 // TestPodCliqueSetPredicateSelectedReplicaChanges verifies that the PodCliqueSet watch predicate
@@ -211,6 +226,16 @@ func TestPodCliqueSetPredicateSelectedReplicaChanges(t *testing.T) {
 			},
 			newProgress: &grovecorev1beta1.PodCliqueSetUpdateProgress{
 				CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{ReplicaIndex: 1}},
+			},
+			want: true,
+		},
+		{
+			name: "currently updating adds a replica",
+			oldProgress: &grovecorev1beta1.PodCliqueSetUpdateProgress{
+				CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{ReplicaIndex: 0}},
+			},
+			newProgress: &grovecorev1beta1.PodCliqueSetUpdateProgress{
+				CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{ReplicaIndex: 0}, {ReplicaIndex: 2}},
 			},
 			want: true,
 		},

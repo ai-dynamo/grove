@@ -142,6 +142,14 @@ func (b *PodGangMapBuilder) WithEntries(entries ...grovecorev1beta1.PodGangEntry
 	return b
 }
 
+// WithOptions applies option functions to customize the PodGangMap.
+func (b *PodGangMapBuilder) WithOptions(opts ...func(*grovecorev1beta1.PodGangMap)) *PodGangMapBuilder {
+	for _, opt := range opts {
+		opt(b.pgm)
+	}
+	return b
+}
+
 // Build returns the constructed PodGangMap.
 func (b *PodGangMapBuilder) Build() *grovecorev1beta1.PodGangMap {
 	return b.pgm

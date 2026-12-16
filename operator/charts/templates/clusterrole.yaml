@@ -6,6 +6,17 @@ metadata:
 {{- include "operator.clusterrole.labels" . | nindent 4 }}
 rules:
 - apiGroups:
+  - apps
+  resources:
+  - controllerrevisions
+  verbs:
+  - create
+  - get
+  - list
+  - watch
+  - update
+  - delete
+- apiGroups:
   - scheduler.grove.io
   resources:
   - podgangs
@@ -137,6 +148,14 @@ rules:
   - patch
   - update
   - delete
+- apiGroups:
+  - kueue.x-k8s.io
+  resources:
+  - workloadpriorityclasses
+  verbs:
+  - get
+  - list
+  - watch
 {{- end }}
 # DRA (Dynamic Resource Allocation) integration for resource sharing
 - apiGroups:

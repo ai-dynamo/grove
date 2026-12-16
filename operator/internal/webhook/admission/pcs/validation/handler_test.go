@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-dynamo/grove/operator/api/common/constants"
 	groveconfigv1beta1 "github.com/ai-dynamo/grove/operator/api/config/v1beta1"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/internal/scheduler"
@@ -259,12 +260,44 @@ func TestValidatePodCliqueSetWithLPXBackend(t *testing.T) {
 		).
 		Build()
 
-	require.NoError(t, handler.validatePodCliqueSetWithBackend(context.Background(), pcs))
+	_, err := handler.validatePodCliqueSetWithBackend(context.Background(), pcs)
+	require.NoError(t, err)
 
 	pcs.Spec.Template.TopologyConstraint = &grovecorev1beta1.TopologyConstraint{}
-	err := handler.validatePodCliqueSetWithBackend(context.Background(), pcs)
+	_, err = handler.validatePodCliqueSetWithBackend(context.Background(), pcs)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "does not support Grove topology constraints")
+}
+
+// warningBackend is a scheduler backend that returns fixed admission warnings and records the old PodCliqueSet it saw.
+type warningBackend struct {
+	scheduler.Backend
+	warnings []string
+	gotOld   *grovecorev1beta1.PodCliqueSet
+}
+
+func (b *warningBackend) WarnPodCliqueSet(_ context.Context, _ *grovecorev1beta1.PodCliqueSet, opts ...scheduler.ValidateOption) []string {
+	b.gotOld = scheduler.NewValidateOptions(opts...).OldPCS
+	return b.warnings
+}
+
+// TestValidatePodCliqueSetWithBackendReturnsWarnings tests that the warnings of a backend implementing
+// scheduler.PodCliqueSetWarner are returned with the backend's options, alongside its validation result.
+func TestValidatePodCliqueSetWithBackendReturnsWarnings(t *testing.T) {
+	backend := &warningBackend{Backend: testutils.NewFakeSchedulerBackend("warner"), warnings: []string{"placed independently"}}
+	handler := &Handler{schedRegistry: &testutils.FakeSchedulerRegistry{
+		Backends:       map[string]scheduler.Backend{"warner": backend},
+		DefaultBackend: "warner",
+	}}
+	pcs := testutils.NewPodCliqueSetBuilder("test-pcs", "default", uuid.NewUUID()).
+		WithPodCliqueTemplateSpec(testutils.NewPodCliqueTemplateSpecBuilder("worker").WithReplicas(1).Build()).
+		Build()
+	oldPCS := pcs.DeepCopy()
+
+	warnings, err := handler.validatePodCliqueSetWithBackend(context.Background(), pcs, scheduler.WithOldPodCliqueSet(oldPCS))
+	require.NoError(t, err)
+	assert.Equal(t, admission.Warnings{"placed independently"}, warnings)
+	assert.Same(t, oldPCS, backend.gotOld)
 }
 
 // TestValidateUpdatePassesOldPodCliqueSetToBackend tests that the scheduler backend sees the PodCliqueSet before an update.
@@ -477,6 +510,58 @@ func TestValidateDelete(t *testing.T) {
 	warnings, err := handler.ValidateDelete(ctx, pcs)
 	assert.NoError(t, err)
 	assert.Empty(t, warnings)
+}
+
+// TestDeletingPodCliqueSetWithHPANameCollision tests that a PodCliqueSet admitted before the HPA name collision check,
+// which has an autoscaled PodClique and an autoscaled PodCliqueScalingGroup with the same name, can still be deleted:
+// the delete is admitted, and so is the operator's update that removes the finalizer. Rejecting every collision on
+// update instead of only new ones would leave such a PodCliqueSet stuck on its finalizer.
+func TestDeletingPodCliqueSetWithHPANameCollision(t *testing.T) {
+	cl := testutils.NewTestClientBuilder().Build()
+	mgr := &testutils.FakeManager{
+		Client: cl,
+		Scheme: cl.Scheme(),
+		Logger: logr.Discard(),
+	}
+	cfg := groveconfigv1beta1.OperatorConfiguration{
+		TopologyAwareScheduling: getDefaultTASConfig(),
+		Network:                 getDefaultNetworkConfig(),
+		Scheduler:               groveconfigv1beta1.SchedulerConfiguration{Profiles: []groveconfigv1beta1.SchedulerProfile{{Name: groveconfigv1beta1.SchedulerNameKube}}, DefaultProfileName: string(groveconfigv1beta1.SchedulerNameKube)},
+	}
+	handler := NewHandler(mgr, &cfg, testutils.NewDefaultFakeRegistry())
+	ctx := context.Background()
+
+	scaleConfig := func() *grovecorev1beta1.AutoScalingConfig {
+		return &grovecorev1beta1.AutoScalingConfig{MinReplicas: ptr.To(int32(1)), MaxReplicas: 3}
+	}
+	colliding := createTestPodCliqueSet("inference")
+	prefill := createPodCliqueTemplate("prefill")
+	prefill.Spec.ScaleConfig = scaleConfig()
+	colliding.Spec.Template.Cliques = append(colliding.Spec.Template.Cliques, prefill, createPodCliqueTemplate("pworker"))
+	colliding.Spec.Template.PodCliqueScalingGroupConfigs = []grovecorev1beta1.PodCliqueScalingGroupConfig{{
+		Name:         "prefill",
+		CliqueNames:  []string{"pworker"},
+		Replicas:     ptr.To(int32(1)),
+		MinAvailable: ptr.To(int32(1)),
+		ScaleConfig:  scaleConfig(),
+	}}
+	colliding.Finalizers = []string{constants.FinalizerPodCliqueSet}
+
+	// The check itself still rejects creating this PodCliqueSet.
+	_, err := handler.ValidateCreate(ctx, colliding)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "HorizontalPodAutoscaler inference-<replica>-prefill")
+
+	warnings, err := handler.ValidateDelete(ctx, colliding)
+	assert.NoError(t, err)
+	assert.Empty(t, warnings)
+
+	deleting := colliding.DeepCopy()
+	deleting.DeletionTimestamp = ptr.To(metav1.Now())
+	finalizerRemoved := deleting.DeepCopy()
+	finalizerRemoved.Finalizers = nil
+	_, err = handler.ValidateUpdate(ctx, deleting, finalizerRemoved)
+	assert.NoError(t, err)
 }
 
 // TestCastToPodCliqueSet tests casting runtime.Object to PodCliqueSet.

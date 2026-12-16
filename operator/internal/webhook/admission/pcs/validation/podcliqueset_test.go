@@ -35,6 +35,7 @@ import (
 	resourcev1 "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/uuid"
+	k8svalidation "k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -154,6 +155,40 @@ func TestResourceNamingValidation(t *testing.T) {
 			}
 
 			assert.Empty(t, warnings, "No warnings expected for these test cases")
+		})
+	}
+}
+
+func TestValidatePriorityClassName(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value string
+		valid bool
+	}{
+		{name: "empty", valid: true},
+		{name: "hyphenated", value: "high-priority", valid: true},
+		{name: "dotted", value: "high.priority", valid: true},
+		{name: "system node", value: "system-node-critical", valid: true},
+		{name: "system cluster", value: "system-cluster-critical", valid: true},
+		{name: "maximum length", value: strings.Repeat("a.", 126) + "a", valid: true},
+		{name: "uppercase and space", value: "High Priority"},
+		{name: "too long", value: strings.Repeat("a.", 126) + "aa"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pcs := createTestPodCliqueSet("test")
+			pcs.Spec.Template.PriorityClassName = tc.value
+			validator := newPCSValidator(pcs, admissionv1.Create, defaultTASConfig(),
+				groveconfigv1beta1.SchedulerConfiguration{}, nil, testutils.NewDefaultFakeRegistry())
+			_, errs := validator.validate()
+			if tc.valid {
+				require.Empty(t, errs)
+				return
+			}
+			require.Len(t, errs, 1)
+			assert.Equal(t, field.ErrorTypeInvalid, errs[0].Type)
+			assert.Equal(t, "spec.template.priorityClassName", errs[0].Field)
+			assert.Equal(t, tc.value, errs[0].BadValue)
+			assert.NotEmpty(t, errs[0].Detail)
 		})
 	}
 }
@@ -479,6 +514,43 @@ func TestPodCliqueScalingGroupConfigValidation(t *testing.T) {
 			},
 		},
 		{
+			description: "Valid ScaleConfig.MaxReplicas == Replicas with MinReplicas below Replicas",
+			pcsName:     "inference",
+			scalingGroups: []grovecorev1beta1.PodCliqueScalingGroupConfig{
+				{
+					Name:         "workers",
+					CliqueNames:  []string{"prefill"},
+					Replicas:     ptr.To(int32(4)),
+					MinAvailable: ptr.To(int32(1)),
+					ScaleConfig: &grovecorev1beta1.AutoScalingConfig{
+						MinReplicas: ptr.To(int32(2)),
+						MaxReplicas: 4,
+					},
+				},
+			},
+			cliqueTemplates: []string{"prefill"},
+		},
+		{
+			description: "Invalid ScaleConfig.MaxReplicas < Replicas",
+			pcsName:     "inference",
+			scalingGroups: []grovecorev1beta1.PodCliqueScalingGroupConfig{
+				{
+					Name:         "workers",
+					CliqueNames:  []string{"prefill"},
+					Replicas:     ptr.To(int32(4)),
+					MinAvailable: ptr.To(int32(1)),
+					ScaleConfig: &grovecorev1beta1.AutoScalingConfig{
+						MinReplicas: ptr.To(int32(2)),
+						MaxReplicas: 3,
+					},
+				},
+			},
+			cliqueTemplates: []string{"prefill"},
+			errorMatchers: []testutils.ErrorMatcher{
+				{ErrorType: field.ErrorTypeInvalid, Field: "spec.template.podCliqueScalingGroups[0].scaleConfig.maxReplicas"},
+			},
+		},
+		{
 			description: "Valid with partial configuration",
 			pcsName:     "inference",
 			scalingGroups: []grovecorev1beta1.PodCliqueScalingGroupConfig{
@@ -521,6 +593,100 @@ func TestPodCliqueScalingGroupConfigValidation(t *testing.T) {
 			assert.Empty(t, warnings, "No warnings expected for these test cases")
 		})
 	}
+}
+
+// TestHPANameCollisionValidation tests that an autoscaled PodClique and an autoscaled PodCliqueScalingGroup cannot
+// share a name, since the operator would give both the same HorizontalPodAutoscaler.
+func TestHPANameCollisionValidation(t *testing.T) {
+	scaleConfig := func() *grovecorev1beta1.AutoScalingConfig {
+		return &grovecorev1beta1.AutoScalingConfig{MinReplicas: ptr.To(int32(1)), MaxReplicas: 3}
+	}
+	// newPCS returns a PodCliqueSet with a standalone clique "prefill" and a scaling group "prefill" made of the
+	// clique "pworker", each autoscaled when asked.
+	newPCS := func(cliqueAutoscaled, scalingGroupAutoscaled bool) *grovecorev1beta1.PodCliqueSet {
+		pcs := createTestPodCliqueSet("inference")
+		prefill := createPodCliqueTemplate("prefill")
+		if cliqueAutoscaled {
+			prefill.Spec.ScaleConfig = scaleConfig()
+		}
+		pcs.Spec.Template.Cliques = append(pcs.Spec.Template.Cliques, prefill, createPodCliqueTemplate("pworker"))
+		scalingGroup := grovecorev1beta1.PodCliqueScalingGroupConfig{
+			Name:         "prefill",
+			CliqueNames:  []string{"pworker"},
+			Replicas:     ptr.To(int32(1)),
+			MinAvailable: ptr.To(int32(1)),
+		}
+		if scalingGroupAutoscaled {
+			scalingGroup.ScaleConfig = scaleConfig()
+		}
+		pcs.Spec.Template.PodCliqueScalingGroupConfigs = []grovecorev1beta1.PodCliqueScalingGroupConfig{scalingGroup}
+		return pcs
+	}
+	newValidator := func(pcs *grovecorev1beta1.PodCliqueSet, operation admissionv1.Operation) *pcsValidator {
+		return newPCSValidator(pcs, operation, defaultTASConfig(),
+			groveconfigv1beta1.SchedulerConfiguration{
+				Profiles:           []groveconfigv1beta1.SchedulerProfile{{Name: groveconfigv1beta1.SchedulerNameKube}},
+				DefaultProfileName: string(groveconfigv1beta1.SchedulerNameKube),
+			}, nil, testutils.NewDefaultFakeRegistry())
+	}
+	collisionError := []testutils.ErrorMatcher{
+		{ErrorType: field.ErrorTypeInvalid, Field: "spec.template.podCliqueScalingGroups[0].name"},
+	}
+
+	t.Run("create", func(t *testing.T) {
+		testCases := []struct {
+			description            string
+			cliqueAutoscaled       bool
+			scalingGroupAutoscaled bool
+			errorMatchers          []testutils.ErrorMatcher
+		}{
+			{description: "both autoscaled is rejected", cliqueAutoscaled: true, scalingGroupAutoscaled: true, errorMatchers: collisionError},
+			{description: "only the clique autoscaled is allowed", cliqueAutoscaled: true},
+			{description: "only the scaling group autoscaled is allowed", scalingGroupAutoscaled: true},
+			{description: "neither autoscaled is allowed"},
+		}
+		for _, tc := range testCases {
+			t.Run(tc.description, func(t *testing.T) {
+				_, errs := newValidator(newPCS(tc.cliqueAutoscaled, tc.scalingGroupAutoscaled), admissionv1.Create).validate()
+				if tc.errorMatchers != nil {
+					testutils.AssertErrorMatches(t, errs, tc.errorMatchers)
+				} else {
+					assert.NoError(t, errs.ToAggregate())
+				}
+			})
+		}
+	})
+
+	t.Run("create with different names is allowed", func(t *testing.T) {
+		pcs := newPCS(true, true)
+		pcs.Spec.Template.PodCliqueScalingGroupConfigs[0].Name = "prefill-group"
+		_, errs := newValidator(pcs, admissionv1.Create).validate()
+		assert.NoError(t, errs.ToAggregate())
+	})
+
+	t.Run("update that adds the second scaleConfig is rejected", func(t *testing.T) {
+		v := newValidator(newPCS(true, true), admissionv1.Update)
+		_, errs := v.validate()
+		require.NoError(t, errs.ToAggregate())
+		err := v.validateUpdate(newPCS(true, false))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "spec.template.podCliqueScalingGroups[0].name")
+		assert.Contains(t, err.Error(), "HorizontalPodAutoscaler inference-<replica>-prefill")
+	})
+
+	t.Run("update of a PodCliqueSet that already had the collision is allowed", func(t *testing.T) {
+		v := newValidator(newPCS(true, true), admissionv1.Update)
+		_, errs := v.validate()
+		require.NoError(t, errs.ToAggregate())
+		assert.NoError(t, v.validateUpdate(newPCS(true, true)))
+	})
+
+	t.Run("update that removes one scaleConfig is allowed", func(t *testing.T) {
+		v := newValidator(newPCS(true, false), admissionv1.Update)
+		_, errs := v.validate()
+		require.NoError(t, errs.ToAggregate())
+		assert.NoError(t, v.validateUpdate(newPCS(true, true)))
+	})
 }
 
 func TestPodCliqueUpdateValidation(t *testing.T) {
@@ -635,7 +801,7 @@ func TestPodCliqueUpdateValidation(t *testing.T) {
 			// Create validator and validate update
 			validator := newPCSValidator(newPCS, admissionv1.Update, defaultTASConfig(), groveconfigv1beta1.SchedulerConfiguration{Profiles: []groveconfigv1beta1.SchedulerProfile{{Name: groveconfigv1beta1.SchedulerNameKube}}, DefaultProfileName: string(groveconfigv1beta1.SchedulerNameKube)}, nil, testutils.NewDefaultFakeRegistry())
 			fldPath := field.NewPath("spec").Child("template").Child("cliques")
-			validationErrors := validator.validatePodCliqueUpdate(oldPCS.Spec.Template.Cliques, fldPath)
+			validationErrors := validator.validatePodCliqueUpdate(oldPCS, fldPath)
 
 			if tc.expectError {
 				assert.NotEmpty(t, validationErrors, "Expected validation errors for test case: %s", tc.name)
@@ -690,9 +856,10 @@ func TestImmutableFieldsValidation(t *testing.T) {
 			expectedErrMsg: "field is immutable",
 		},
 		{
-			name: "Invalid: MinAvailable is immutable",
+			name: "Valid: MinAvailable can be updated",
 			setupOldPCS: func() *grovecorev1beta1.PodCliqueSet {
 				pcs := createTestPodCliqueSet("test")
+				pcs.Status.AppliedSchedulingConfigurationHash = new("initialized")
 				pcs.Spec.Template.Cliques[0].Spec.MinAvailable = ptr.To(int32(1))
 				return pcs
 			},
@@ -701,8 +868,7 @@ func TestImmutableFieldsValidation(t *testing.T) {
 				pcs.Spec.Template.Cliques[0].Spec.MinAvailable = ptr.To(int32(2))
 				return pcs
 			},
-			expectError:    true,
-			expectedErrMsg: "field is immutable",
+			expectError: false,
 		},
 		{
 			name: "Invalid: StartsAfter is immutable",
@@ -854,6 +1020,102 @@ func TestImmutableFieldsValidation(t *testing.T) {
 	}
 }
 
+// TestMinAvailableUpdatesRequireSchedulingBaseline verifies admission uses the old PCS's applied baseline.
+// Effective defaults are compared by value, and scheduling changes remain allowed after initialization even
+// when ObservedGeneration is nil. The guard must not block unrelated template changes.
+func TestMinAvailableUpdatesRequireSchedulingBaseline(t *testing.T) {
+	t.Parallel()
+	components := []struct {
+		name                string
+		cliqueName          string
+		scalingGroupName    string
+		defaultMinAvailable int32
+		fieldPath           string
+	}{
+		{name: "standalone clique", cliqueName: "frontend", defaultMinAvailable: 3, fieldPath: "spec.template.cliques[0].spec.minAvailable"},
+		{name: "scaling-group member clique", cliqueName: "worker", defaultMinAvailable: 3, fieldPath: "spec.template.cliques[1].spec.minAvailable"},
+		{name: "scaling group", scalingGroupName: "sg-y", defaultMinAvailable: 1, fieldPath: "spec.template.podCliqueScalingGroups[1].minAvailable"},
+	}
+	for _, component := range components {
+		t.Run(component.name, func(t *testing.T) {
+			t.Parallel()
+			buildPCS := func(appliedHash *string, minAvailable *int32) *grovecorev1beta1.PodCliqueSet {
+				builder := testutils.NewPodCliqueSetBuilder("test-pcs", "default", "pcs-uid").
+					WithPodCliqueSetGenerationHash(new("legacy")).
+					WithAppliedSchedulingConfigurationHash(appliedHash)
+				for _, name := range []string{"frontend", "worker", "peer"} {
+					cliqueMinAvailable := new(int32(1))
+					if name == component.cliqueName {
+						cliqueMinAvailable = minAvailable
+					}
+					clique := testutils.NewPodCliqueTemplateSpecBuilder(name).WithReplicas(3)
+					if cliqueMinAvailable != nil {
+						clique.WithMinAvailable(*cliqueMinAvailable)
+					}
+					builder.WithPodCliqueTemplateSpec(clique.Build())
+				}
+				for _, config := range []grovecorev1beta1.PodCliqueScalingGroupConfig{
+					{Name: "sg-x", CliqueNames: []string{"worker"}, Replicas: new(int32(2)), MinAvailable: new(int32(1))},
+					{Name: "sg-y", CliqueNames: []string{"peer"}, Replicas: new(int32(2)), MinAvailable: new(int32(1))},
+				} {
+					if config.Name == component.scalingGroupName {
+						config.MinAvailable = minAvailable
+					}
+					builder.WithPodCliqueScalingGroupConfig(config)
+				}
+				return builder.Build()
+			}
+			tests := []struct {
+				name              string
+				oldAppliedHash    *string
+				newAppliedHash    *string
+				oldMinAvailable   *int32
+				newMinAvailable   *int32
+				changeAnnotations bool
+				wantForbidden     bool
+			}{
+				{name: "missing baseline rejects an increase", oldMinAvailable: new(int32(1)), newMinAvailable: new(int32(2)), wantForbidden: true},
+				{name: "missing baseline rejects a decrease", oldMinAvailable: new(int32(2)), newMinAvailable: new(int32(1)), wantForbidden: true},
+				{name: "initialized baseline permits a change", oldAppliedHash: new("initialized"), newMinAvailable: new(int32(2)), oldMinAvailable: new(int32(1))},
+				{name: "unchanged value needs no baseline", oldMinAvailable: new(int32(1)), newMinAvailable: new(int32(1))},
+				{name: "new status cannot claim initialization", newAppliedHash: new("claimed"), oldMinAvailable: new(int32(1)), newMinAvailable: new(int32(2)), wantForbidden: true},
+				{name: "old initialized status permits a change even when new status omits it", oldAppliedHash: new("initialized"), oldMinAvailable: new(int32(1)), newMinAvailable: new(int32(2))},
+				{name: "nil and explicit default are equivalent", newMinAvailable: new(component.defaultMinAvailable)},
+				{name: "explicit default and nil are equivalent", oldMinAvailable: new(component.defaultMinAvailable)},
+				{name: "nil defaults are unchanged"},
+				{name: "changed effective default needs a baseline", newMinAvailable: new(component.defaultMinAvailable + 1), wantForbidden: true},
+				{name: "unrelated annotations need no baseline", oldMinAvailable: new(int32(1)), newMinAvailable: new(int32(1)), changeAnnotations: true},
+			}
+			for _, tc := range tests {
+				t.Run(tc.name, func(t *testing.T) {
+					t.Parallel()
+					oldPCS := buildPCS(tc.oldAppliedHash, tc.oldMinAvailable)
+					newPCS := buildPCS(tc.newAppliedHash, tc.newMinAvailable)
+					if tc.changeAnnotations {
+						newPCS.Spec.Template.Cliques[0].Annotations = map[string]string{"revision": "new"}
+					}
+					beforeOld, beforeNew := oldPCS.DeepCopy(), newPCS.DeepCopy()
+					validator := newPCSValidator(newPCS, admissionv1.Update, defaultTASConfig(),
+						groveconfigv1beta1.SchedulerConfiguration{}, nil, testutils.NewDefaultFakeRegistry())
+
+					errs := validator.validatePodCliqueSetTemplateSpecUpdate(oldPCS, field.NewPath("spec", "template"))
+
+					if tc.wantForbidden {
+						require.Len(t, errs, 1)
+						assert.Equal(t, field.ErrorTypeForbidden, errs[0].Type)
+						assert.Equal(t, component.fieldPath, errs[0].Field)
+						assert.Equal(t, "scheduling configuration is not initialized yet. Retry after Grove initializes it", errs[0].Detail)
+					} else {
+						assert.Empty(t, errs, "unchanged or initialized scheduling must be admitted")
+					}
+					assert.Equal(t, beforeOld, oldPCS, "admission must not mutate the old object")
+					assert.Equal(t, beforeNew, newPCS, "admission must not mutate the new object")
+				})
+			}
+		})
+	}
+}
+
 func TestPodCliqueScalingGroupConfigsUpdateValidation(t *testing.T) {
 	tests := []struct {
 		name           string
@@ -896,7 +1158,7 @@ func TestPodCliqueScalingGroupConfigsUpdateValidation(t *testing.T) {
 			expectedErrMsg: "field is immutable",
 		},
 		{
-			name: "different min available - should fail",
+			name: "different min available - should pass",
 			oldConfigs: []grovecorev1beta1.PodCliqueScalingGroupConfig{
 				{
 					CliqueNames:  []string{"clique1", "clique2"},
@@ -909,8 +1171,7 @@ func TestPodCliqueScalingGroupConfigsUpdateValidation(t *testing.T) {
 					MinAvailable: ptr.To(int32(2)),
 				},
 			},
-			expectedErrors: true,
-			expectedErrMsg: "field is immutable",
+			expectedErrors: false,
 		},
 		{
 			name: "adding new config - should fail",
@@ -983,7 +1244,7 @@ func TestPodCliqueScalingGroupConfigsUpdateValidation(t *testing.T) {
 			expectedErrors: false,
 		},
 		{
-			name: "nil to non-nil min available - should fail",
+			name: "nil to non-nil min available - should pass",
 			oldConfigs: []grovecorev1beta1.PodCliqueScalingGroupConfig{
 				{
 					CliqueNames:  []string{"clique1"},
@@ -996,8 +1257,7 @@ func TestPodCliqueScalingGroupConfigsUpdateValidation(t *testing.T) {
 					MinAvailable: ptr.To(int32(1)),
 				},
 			},
-			expectedErrors: true,
-			expectedErrMsg: "field is immutable",
+			expectedErrors: false,
 		},
 		{
 			name: "same resourceSharing - should pass",
@@ -1055,6 +1315,7 @@ func TestPodCliqueScalingGroupConfigsUpdateValidation(t *testing.T) {
 			// Create old and new PCS objects
 			oldPCS := createTestPodCliqueSet("test")
 			oldPCS.Spec.Template.PodCliqueScalingGroupConfigs = tc.oldConfigs
+			oldPCS.Status.AppliedSchedulingConfigurationHash = new("initialized")
 
 			newPCS := createTestPodCliqueSet("test")
 			newPCS.Spec.Template.PodCliqueScalingGroupConfigs = tc.newConfigs
@@ -1062,7 +1323,7 @@ func TestPodCliqueScalingGroupConfigsUpdateValidation(t *testing.T) {
 			// Create validator and validate update
 			validator := newPCSValidator(newPCS, admissionv1.Update, defaultTASConfig(), groveconfigv1beta1.SchedulerConfiguration{Profiles: []groveconfigv1beta1.SchedulerProfile{{Name: groveconfigv1beta1.SchedulerNameKube}}, DefaultProfileName: string(groveconfigv1beta1.SchedulerNameKube)}, nil, testutils.NewDefaultFakeRegistry())
 			fldPath := field.NewPath("spec", "template", "podCliqueScalingGroupConfigs")
-			validationErrors := validator.validatePodCliqueScalingGroupConfigsUpdate(tc.oldConfigs, fldPath)
+			validationErrors := validator.validatePodCliqueScalingGroupConfigsUpdate(oldPCS, fldPath)
 
 			if tc.expectedErrors {
 				assert.NotEmpty(t, validationErrors, "Expected validation errors for test case: %s", tc.name)
@@ -1254,6 +1515,18 @@ func TestValidateScaleConfig(t *testing.T) {
 			},
 			minAvailable: 1,
 			expectError:  false,
+		},
+		{
+			// The CRD marks scaleConfig.minReplicas optional with no schema default, so the
+			// validating webhook can observe it unset whenever defaulting did not run. Validation
+			// must report the missing field instead of panicking on the nil dereference.
+			name: "nil minReplicas reports field required without panicking",
+			scaleConfig: &grovecorev1beta1.AutoScalingConfig{
+				MaxReplicas: 5,
+			},
+			minAvailable:  1,
+			expectError:   true,
+			errorContains: "field is required",
 		},
 	}
 
@@ -1935,59 +2208,136 @@ func TestValidateTopologyConstraintsPCSTopologyName(t *testing.T) {
 	}
 }
 
-// ---------------------------- Helper Functions ----------------------------
-
-// defaultTASConfig returns a default TAS configuration with TAS disabled.
-// This is used for all podcliqueset validation tests since topology constraint
-// validation is tested separately in topologyconstraints_v1_test.go.
-func defaultTASConfig() groveconfigv1beta1.TopologyAwareSchedulingConfiguration {
-	return groveconfigv1beta1.TopologyAwareSchedulingConfiguration{
-		Enabled: false,
-	}
-}
-
-// createTestPodCliqueSet creates a basic PodCliqueSet for testing.
-func createTestPodCliqueSet(name string) *grovecorev1beta1.PodCliqueSet {
-	return testutils.NewPodCliqueSetBuilder(name, "default", uuid.NewUUID()).
-		WithReplicas(1).
-		WithTerminationDelay(4 * time.Hour).
-		WithCliqueStartupType(ptr.To(grovecorev1beta1.CliqueStartupTypeAnyOrder)).
-		WithPodCliqueTemplateSpec(
-			testutils.NewPodCliqueTemplateSpecBuilder("test").
-				WithReplicas(1).
-				WithRoleName("dummy-role").
-				WithMinAvailable(1).
-				Build()).
-		Build()
-}
-
-// createPodCliqueTemplate creates a basic PodCliqueTemplateSpec for testing.
-func createPodCliqueTemplate(name string) *grovecorev1beta1.PodCliqueTemplateSpec {
-	return testutils.NewPodCliqueTemplateSpecBuilder(name).
-		WithReplicas(1).
-		WithRoleName(fmt.Sprintf("dummy-%s-role", name)).
-		WithMinAvailable(1).
-		Build()
-}
-
-// createScalingGroupConfig creates a basic PodCliqueScalingGroupConfig for testing.
-func createScalingGroupConfig(name string, cliqueNames []string) grovecorev1beta1.PodCliqueScalingGroupConfig {
-	return grovecorev1beta1.PodCliqueScalingGroupConfig{
-		Name:        name,
-		CliqueNames: cliqueNames,
-	}
-}
-
-func createTestClusterTopology() *grovecorev1beta1.ClusterTopologyBinding {
-	return &grovecorev1beta1.ClusterTopologyBinding{
-		ObjectMeta: metav1.ObjectMeta{Name: "topo-a"},
-		Spec: grovecorev1beta1.ClusterTopologyBindingSpec{
-			Levels: []grovecorev1beta1.TopologyLevel{
-				{Domain: grovecorev1beta1.TopologyDomainZone, Key: "topology.kubernetes.io/zone"},
-				{Domain: grovecorev1beta1.TopologyDomainRack, Key: "topology.grove.io/rack"},
-				{Domain: grovecorev1beta1.TopologyDomainHost, Key: "kubernetes.io/hostname"},
+// TestPodTemplateUpdatesDuringReplicaRecreation verifies admission permits supported template changes during
+// recreation.
+func TestPodTemplateUpdatesDuringReplicaRecreation(t *testing.T) {
+	activeRecreation := &grovecorev1beta1.PodCliqueSetUpdateProgress{RequiresReplicaRecreation: new(true)}
+	completedRecreation := activeRecreation.DeepCopy()
+	completedRecreation.UpdateEndedAt = ptr.To(metav1.Now())
+	tests := []struct {
+		name       string
+		progress   *grovecorev1beta1.PodCliqueSetUpdateProgress
+		mutate     func(*grovecorev1beta1.PodCliqueSet)
+		wantFields []string
+	}{
+		{name: "standalone image change rejected", progress: activeRecreation,
+			mutate: func(pcs *grovecorev1beta1.PodCliqueSet) {
+				pcs.Spec.Template.Cliques[0].Spec.PodSpec.Containers[0].Image = "s2"
 			},
-		},
+			wantFields: []string{"spec.template.cliques[0].spec.podSpec"}},
+		{name: "PCSG member image change rejected", progress: activeRecreation,
+			mutate: func(pcs *grovecorev1beta1.PodCliqueSet) {
+				pcs.Spec.Template.Cliques[1].Spec.PodSpec.Containers[0].Image = "s2"
+			},
+			wantFields: []string{"spec.template.cliques[1].spec.podSpec"}},
+		{name: "init container change rejected", progress: activeRecreation,
+			mutate: func(pcs *grovecorev1beta1.PodCliqueSet) {
+				pcs.Spec.Template.Cliques[1].Spec.PodSpec.InitContainers = []corev1.Container{{Name: "init", Image: "s2"}}
+			},
+			wantFields: []string{"spec.template.cliques[1].spec.podSpec"}},
+		{name: "pod volume change rejected", progress: activeRecreation,
+			mutate: func(pcs *grovecorev1beta1.PodCliqueSet) {
+				pcs.Spec.Template.Cliques[0].Spec.PodSpec.Volumes = []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
+			},
+			wantFields: []string{"spec.template.cliques[0].spec.podSpec"}},
+		{name: "pod template labels change rejected", progress: activeRecreation,
+			mutate: func(pcs *grovecorev1beta1.PodCliqueSet) {
+				pcs.Spec.Template.Cliques[0].Labels = map[string]string{"version": "s2"}
+			},
+			wantFields: []string{"spec.template.cliques[0].labels"}},
+		{name: "pod template annotations change rejected", progress: activeRecreation,
+			mutate: func(pcs *grovecorev1beta1.PodCliqueSet) {
+				pcs.Spec.Template.Cliques[1].Annotations = map[string]string{"version": "s2"}
+			},
+			wantFields: []string{"spec.template.cliques[1].annotations"}},
+		{name: "PCS priority change rejected", progress: activeRecreation,
+			mutate:     func(pcs *grovecorev1beta1.PodCliqueSet) { pcs.Spec.Template.PriorityClassName = "s2" },
+			wantFields: []string{"spec.template.priorityClassName"}},
+		{name: "template change combined with MinAvailable rejected", progress: activeRecreation,
+			mutate: func(pcs *grovecorev1beta1.PodCliqueSet) {
+				pcs.Spec.Template.Cliques[1].Spec.PodSpec.Containers[0].Image = "s2"
+				pcs.Spec.Template.PodCliqueScalingGroupConfigs[0].MinAvailable = ptr.To[int32](2)
+			}, wantFields: []string{"spec.template.cliques[1].spec.podSpec"}},
+		{name: "submitted status cannot bypass rejection", progress: activeRecreation,
+			mutate: func(pcs *grovecorev1beta1.PodCliqueSet) {
+				pcs.Spec.Template.Cliques[0].Spec.PodSpec.Containers[0].Image = "s2"
+				pcs.Status.UpdateProgress = nil
+			}, wantFields: []string{"spec.template.cliques[0].spec.podSpec"}},
+		{name: "all changed clique templates rejected", progress: activeRecreation,
+			mutate: func(pcs *grovecorev1beta1.PodCliqueSet) {
+				for _, clique := range pcs.Spec.Template.Cliques {
+					clique.Spec.PodSpec.Containers[0].Image = "s2"
+				}
+			}, wantFields: []string{"spec.template.cliques[0].spec.podSpec", "spec.template.cliques[1].spec.podSpec"}},
+		{name: "unchanged templates accepted", progress: activeRecreation, mutate: func(*grovecorev1beta1.PodCliqueSet) {}},
+		{name: "PCS scaling accepted", progress: activeRecreation,
+			mutate: func(pcs *grovecorev1beta1.PodCliqueSet) { pcs.Spec.Replicas++ }},
+		{name: "standalone scaling accepted", progress: activeRecreation,
+			mutate: func(pcs *grovecorev1beta1.PodCliqueSet) { pcs.Spec.Template.Cliques[0].Spec.Replicas++ }},
+		{name: "PCSG scaling accepted", progress: activeRecreation,
+			mutate: func(pcs *grovecorev1beta1.PodCliqueSet) {
+				pcs.Spec.Template.PodCliqueScalingGroupConfigs[0].Replicas = ptr.To[int32](3)
+			}},
+		{name: "standalone MinAvailable change accepted", progress: activeRecreation,
+			mutate: func(pcs *grovecorev1beta1.PodCliqueSet) {
+				pcs.Spec.Template.Cliques[0].Spec.MinAvailable = ptr.To[int32](2)
+			}},
+		{name: "PCSG MinAvailable change accepted", progress: activeRecreation,
+			mutate: func(pcs *grovecorev1beta1.PodCliqueSet) {
+				pcs.Spec.Template.PodCliqueScalingGroupConfigs[0].MinAvailable = ptr.To[int32](2)
+			}},
+		{name: "clique reorder accepted by name", progress: activeRecreation,
+			mutate: func(pcs *grovecorev1beta1.PodCliqueSet) {
+				pcs.Spec.Template.Cliques[0], pcs.Spec.Template.Cliques[1] = pcs.Spec.Template.Cliques[1], pcs.Spec.Template.Cliques[0]
+			}},
+		{name: "empty and nil metadata accepted", progress: activeRecreation,
+			mutate: func(pcs *grovecorev1beta1.PodCliqueSet) {
+				pcs.Spec.Template.Cliques[0].Labels = map[string]string{}
+				pcs.Spec.Template.Cliques[1].Annotations = map[string]string{}
+			}},
+		{name: "overridden clique priority accepted", progress: activeRecreation,
+			mutate: func(pcs *grovecorev1beta1.PodCliqueSet) {
+				pcs.Spec.Template.Cliques[0].Spec.PodSpec.PriorityClassName = "ignored"
+			}},
+		{name: "template change accepted before any update",
+			mutate: func(pcs *grovecorev1beta1.PodCliqueSet) {
+				pcs.Spec.Template.Cliques[0].Spec.PodSpec.Containers[0].Image = "s2"
+			}},
+		{name: "template supersession accepted during ordinary update", progress: &grovecorev1beta1.PodCliqueSetUpdateProgress{},
+			mutate: func(pcs *grovecorev1beta1.PodCliqueSet) {
+				pcs.Spec.Template.Cliques[0].Spec.PodSpec.Containers[0].Image = "s2"
+			}},
+		{name: "template change accepted after recreation completes", progress: completedRecreation,
+			mutate: func(pcs *grovecorev1beta1.PodCliqueSet) {
+				pcs.Spec.Template.Cliques[1].Spec.PodSpec.Containers[0].Image = "s2"
+			}},
+	}
+	for _, strategy := range []grovecorev1beta1.UpdateStrategyType{grovecorev1beta1.CoherentStrategy, grovecorev1beta1.RollingRecreateStrategy, grovecorev1beta1.OnDeleteStrategy} {
+		t.Run(string(strategy), func(t *testing.T) {
+			for _, tc := range tests {
+				t.Run(tc.name, func(t *testing.T) {
+					t.Parallel()
+					oldPCS := testutils.NewPodCliqueSetBuilder("workload", "default", uuid.NewUUID()).
+						WithPodCliqueTemplateSpec(&grovecorev1beta1.PodCliqueTemplateSpec{Name: "standalone", Spec: grovecorev1beta1.PodCliqueSpec{Replicas: 2, MinAvailable: ptr.To[int32](1), PodSpec: corev1.PodSpec{Containers: []corev1.Container{{Name: "workload", Image: "s1"}}}}}).
+						WithPodCliqueTemplateSpec(&grovecorev1beta1.PodCliqueTemplateSpec{Name: "member", Spec: grovecorev1beta1.PodCliqueSpec{Replicas: 2, MinAvailable: ptr.To[int32](1), PodSpec: corev1.PodSpec{Containers: []corev1.Container{{Name: "workload", Image: "s1-member"}}}}}).
+						WithPodCliqueScalingGroupConfig(grovecorev1beta1.PodCliqueScalingGroupConfig{Name: "group", CliqueNames: []string{"member"}, Replicas: ptr.To[int32](2), MinAvailable: ptr.To[int32](1)}).
+						WithUpdateStrategy(&grovecorev1beta1.PodCliqueSetUpdateStrategy{Type: strategy}).
+						WithAppliedSchedulingConfigurationHash(new("initialized")).
+						WithUpdateProgress(tc.progress.DeepCopy()).Build()
+					newPCS := oldPCS.DeepCopy()
+					tc.mutate(newPCS)
+					validator := &pcsValidator{pcs: newPCS}
+					errs := validator.validatePodCliqueSetTemplateSpecUpdate(oldPCS, field.NewPath("spec", "template"))
+					gotFields := make([]string, 0, len(errs))
+					for _, err := range errs {
+						assert.Equal(t, field.ErrorTypeForbidden, err.Type)
+						assert.Contains(t, err.Detail, "Retry after recreation completes")
+						gotFields = append(gotFields, err.Field)
+					}
+					assert.ElementsMatch(t, tc.wantFields, gotFields)
+				})
+			}
+		})
 	}
 }
 
@@ -2129,4 +2479,150 @@ func TestValidateRollingUpdateOnPCSGMemberRejected(t *testing.T) {
 		}
 	}
 	assert.True(t, found, "expected a Forbidden error on a PCSG-member clique's rollingUpdate, got: %v", errs)
+}
+
+func TestValidatePodNameConstraints(t *testing.T) {
+	// name returns a valid name of exactly n characters.
+	name := func(n int) string { return strings.Repeat("a", n) }
+	testCases := []struct {
+		description string
+		pcsName     string
+		pcsgName    string
+		pclqName    string
+		wantErr     bool
+	}{
+		{
+			description: "standalone PodClique at the 54-character limit",
+			pcsName:     name(50),
+			pclqName:    name(4),
+		},
+		{
+			description: "standalone PodClique one character over the limit",
+			pcsName:     name(50),
+			pclqName:    name(5),
+			wantErr:     true,
+		},
+		{
+			description: "PodClique in a PodCliqueScalingGroup at the 49-character limit",
+			pcsName:     name(45),
+			pcsgName:    name(2),
+			pclqName:    name(2),
+		},
+		{
+			description: "PodClique in a PodCliqueScalingGroup one character over the limit",
+			pcsName:     name(45),
+			pcsgName:    name(2),
+			pclqName:    name(3),
+			wantErr:     true,
+		},
+		{
+			description: "generated 45-character <prefix>-<uuid>-<n> PodCliqueSet name with one-character scaling group and clique names",
+			pcsName:     "deploy-836ff669-1616-4f05-ac06-a0b1702a612a-0",
+			pcsgName:    "w",
+			pclqName:    "w",
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.description, func(t *testing.T) {
+			err := validatePodNameConstraints(tc.pcsName, tc.pcsgName, tc.pclqName)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+
+			// The hostname of the pod with the highest index the budget reserves room for must be a valid DNS label.
+			maxIndex := strings.Repeat("9", reservedReplicaIndexDigits)
+			parts := []string{tc.pcsName, maxIndex}
+			if tc.pcsgName != "" {
+				parts = append(parts, tc.pcsgName, maxIndex)
+			}
+			hostname := strings.Join(append(parts, tc.pclqName, maxIndex), "-")
+			assert.Empty(t, k8svalidation.IsDNS1123Label(hostname), "hostname %q", hostname)
+		})
+	}
+}
+
+func TestValidateRevisionHistoryLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		limit *int32
+		valid bool
+	}{
+		{name: "nil uses default", limit: nil, valid: true},
+		{name: "zero is valid", limit: new(int32(0)), valid: true},
+		{name: "positive is valid", limit: new(int32(10)), valid: true},
+		{name: "negative is rejected", limit: new(int32(-1)), valid: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pcs := createTestPodCliqueSet("test")
+			pcs.Spec.RevisionHistoryLimit = tc.limit
+			validator := newPCSValidator(pcs, admissionv1.Create, defaultTASConfig(),
+				groveconfigv1beta1.SchedulerConfiguration{}, nil, testutils.NewDefaultFakeRegistry())
+			_, errs := validator.validate()
+			if tc.valid {
+				require.Empty(t, errs)
+				return
+			}
+			require.Len(t, errs, 1)
+			assert.Equal(t, field.ErrorTypeInvalid, errs[0].Type)
+			assert.Equal(t, "spec.revisionHistoryLimit", errs[0].Field)
+		})
+	}
+}
+
+// ---------------------------- Helper Functions ----------------------------
+
+// defaultTASConfig returns a default TAS configuration with TAS disabled.
+// This is used for all podcliqueset validation tests since topology constraint
+// validation is tested separately in topologyconstraints_v1_test.go.
+func defaultTASConfig() groveconfigv1beta1.TopologyAwareSchedulingConfiguration {
+	return groveconfigv1beta1.TopologyAwareSchedulingConfiguration{
+		Enabled: false,
+	}
+}
+
+// createTestPodCliqueSet creates a basic PodCliqueSet for testing.
+func createTestPodCliqueSet(name string) *grovecorev1beta1.PodCliqueSet {
+	return testutils.NewPodCliqueSetBuilder(name, "default", uuid.NewUUID()).
+		WithReplicas(1).
+		WithTerminationDelay(4 * time.Hour).
+		WithCliqueStartupType(ptr.To(grovecorev1beta1.CliqueStartupTypeAnyOrder)).
+		WithPodCliqueTemplateSpec(
+			testutils.NewPodCliqueTemplateSpecBuilder("test").
+				WithReplicas(1).
+				WithRoleName("dummy-role").
+				WithMinAvailable(1).
+				Build()).
+		Build()
+}
+
+// createPodCliqueTemplate creates a basic PodCliqueTemplateSpec for testing.
+func createPodCliqueTemplate(name string) *grovecorev1beta1.PodCliqueTemplateSpec {
+	return testutils.NewPodCliqueTemplateSpecBuilder(name).
+		WithReplicas(1).
+		WithRoleName(fmt.Sprintf("dummy-%s-role", name)).
+		WithMinAvailable(1).
+		Build()
+}
+
+// createScalingGroupConfig creates a basic PodCliqueScalingGroupConfig for testing.
+func createScalingGroupConfig(name string, cliqueNames []string) grovecorev1beta1.PodCliqueScalingGroupConfig {
+	return grovecorev1beta1.PodCliqueScalingGroupConfig{
+		Name:        name,
+		CliqueNames: cliqueNames,
+	}
+}
+
+func createTestClusterTopology() *grovecorev1beta1.ClusterTopologyBinding {
+	return &grovecorev1beta1.ClusterTopologyBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "topo-a"},
+		Spec: grovecorev1beta1.ClusterTopologyBindingSpec{
+			Levels: []grovecorev1beta1.TopologyLevel{
+				{Domain: grovecorev1beta1.TopologyDomainZone, Key: "topology.kubernetes.io/zone"},
+				{Domain: grovecorev1beta1.TopologyDomainRack, Key: "topology.grove.io/rack"},
+				{Domain: grovecorev1beta1.TopologyDomainHost, Key: "kubernetes.io/hostname"},
+			},
+		},
+	}
 }

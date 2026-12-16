@@ -16,6 +16,7 @@ package podcliqueset
 
 import (
 	"context"
+	"maps"
 	"reflect"
 
 	"github.com/ai-dynamo/grove/operator/api/common/constants"
@@ -25,6 +26,7 @@ import (
 	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
 
 	groveschedulerv1alpha1 "github.com/ai-dynamo/grove/scheduler/api/core/v1alpha1"
+	appsv1 "k8s.io/api/apps/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -52,6 +54,7 @@ func (r *Reconciler) RegisterWithManager(mgr manager.Manager) error {
 		For(&grovecorev1beta1.PodCliqueSet{}, builder.WithPredicates(podCliqueSetPredicate())).
 		Owns(&grovecorev1beta1.PodGangMap{}, builder.WithPredicates(deleteOnlyPredicate())).
 		Owns(&groveschedulerv1alpha1.PodGang{}, builder.WithPredicates(deleteOnlyPredicate())).
+		Owns(&appsv1.ControllerRevision{}, builder.WithPredicates(r.controllerRevisionPredicate())).
 		Watches(
 			&grovecorev1beta1.ClusterTopologyBinding{},
 			handler.EnqueueRequestsFromMapFunc(mapClusterTopologyToPodCliqueSets(r.client)),
@@ -69,7 +72,10 @@ func (r *Reconciler) RegisterWithManager(mgr manager.Manager) error {
 		Complete(r)
 }
 
-// podCliqueSetPredicate returns a predicate that allows spec changes and explicit no-op reconcile triggers.
+// podCliqueSetPredicate returns a predicate that allows spec changes, label changes and explicit no-op reconcile
+// triggers. Labels are included because they are mirrored onto the PodCliqueSet's PodGangs, where a scheduler
+// backend may act on them (the Kueue backend's priority class, for example); without a reconcile a label edit
+// would only reach them on the next unrelated reconcile.
 func podCliqueSetPredicate() predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc: func(_ event.CreateEvent) bool { return true },
@@ -79,6 +85,7 @@ func podCliqueSetPredicate() predicate.Predicate {
 				return false
 			}
 			return hasSpecChanged(updateEvent) ||
+				!maps.Equal(updateEvent.ObjectOld.GetLabels(), updateEvent.ObjectNew.GetLabels()) ||
 				hasAnnotationChanged(updateEvent.ObjectOld.GetAnnotations(), updateEvent.ObjectNew.GetAnnotations(), constants.AnnotationReconcileTrigger)
 		},
 		GenericFunc: func(_ event.GenericEvent) bool { return true },
@@ -86,12 +93,33 @@ func podCliqueSetPredicate() predicate.Predicate {
 }
 
 // deleteOnlyPredicate returns a predicate that triggers a reconcile only on a delete event, so an
-// externally deleted owned resource is reconstructed. Create and update events are the reconciler's own
-// writes and are ignored.
+// externally deleted owned resource is reconstructed when it can be. Create and update events are the
+// reconciler's own writes and are ignored.
 func deleteOnlyPredicate() predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc:  func(_ event.CreateEvent) bool { return false },
 		DeleteFunc:  func(_ event.DeleteEvent) bool { return true },
+		UpdateFunc:  func(_ event.UpdateEvent) bool { return false },
+		GenericFunc: func(_ event.GenericEvent) bool { return false },
+	}
+}
+
+// controllerRevisionPredicate triggers a reconcile only on delete events and clears any pending expectation
+// for the deleted ControllerRevision so an external deletion cannot block recreation.
+// If a ControllerRevision that is not the latest is deleted, it can not be recovered.
+func (r *Reconciler) controllerRevisionPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(_ event.CreateEvent) bool { return false },
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			if e.Object == nil {
+				return true
+			}
+			ownerRef := metav1.GetControllerOf(e.Object)
+			if ownerRef != nil && ownerRef.Kind == constants.KindPodCliqueSet {
+				r.controllerRevisionExpectations.ObserveDeletion(e.Object.GetNamespace(), ownerRef.Name, ownerRef.UID, e.Object.GetName(), e.Object.GetUID())
+			}
+			return true
+		},
 		UpdateFunc:  func(_ event.UpdateEvent) bool { return false },
 		GenericFunc: func(_ event.GenericEvent) bool { return false },
 	}
