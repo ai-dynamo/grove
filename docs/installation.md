@@ -2,8 +2,14 @@
 
 ## Kubernetes compatibility
 
-The minimum tested Kubernetes version is 1.34. See the
-[compatibility matrix](../README.md#kubernetes-compatibility).
+Grove validates the following Kubernetes minor release lines in CI. The minimum tested version is 1.34.
+
+| Kubernetes | K3s image | CI coverage |
+| :--- | :--- | :--- |
+| `1.34` | `rancher/k3s:v1.34.11-k3s1` | Compatibility smoke suite |
+| `1.35` | `rancher/k3s:v1.35.5-k3s1` | Regular E2E jobs |
+
+The compatibility smoke suite exercises representative installation, scheduling, deletion, update, topology, and resource-sharing paths on the minimum supported version. Full behavioral coverage runs through the regular E2E jobs on Kubernetes 1.35. Scale, AutoMNNVL, startup-ordering, and upgrade tests remain on their dedicated CI targets.
 
 To install Grove, you can choose one of the following options:
 - Install Grove from the published Helm charts under the [GitHub packages section](https://github.com/orgs/ai-dynamo/packages?repo_name=grove).
@@ -299,7 +305,17 @@ If you encounter issues not covered here:
 
 ## Supported Schedulers
 
-Currently the following schedulers support gang scheduling of `PodGang`s created by the Grove operator:
+Grove hands each `PodGang` to a scheduler backend. Enable a backend by listing its profile under `config.scheduler.profiles`
+in the Helm values, and choose the default with `config.scheduler.defaultProfileName`. Install the scheduler itself first.
+
+| Profile | Scheduler | Gang scheduling | Notes |
+| :--- | :--- | :--- | :--- |
+| `kai-scheduler` | [KAI Scheduler](https://github.com/kai-scheduler/kai-scheduler) | Yes | Enabled in the default Helm values. Details below. |
+| `volcano` | [Volcano](https://volcano.sh/) | Yes | Does not support `topologyConstraint`. See [GREP-376](proposals/376-volcano-scheduler-backend/README.md). |
+| `kueue` | [Kueue](https://kueue.sigs.k8s.io/) | Yes, through Kueue admission | Grove creates a prebuilt Kueue `Workload` per `PodGang`. Does not support `autoScalingConfig` on a PodClique; set it on a PodCliqueScalingGroup instead. See [GREP-704](proposals/704-kueue-tas-integration/README.md). |
+| `default-scheduler` | Kubernetes default scheduler | Not yet | Always available. Used when a PodCliqueSet sets no `schedulerName`, unless `defaultProfileName` names another profile. See [Default Kubernetes scheduler](#default-kubernetes-scheduler) below. |
+
+KAI Scheduler requirements:
 
 - [kai-scheduler/kai-scheduler](https://github.com/kai-scheduler/kai-scheduler)
   - Topology Aware Scheduling (TAS) requires [v0.15.2](https://github.com/kai-scheduler/kai-scheduler/releases/tag/v0.15.2)+
@@ -312,3 +328,17 @@ Currently the following schedulers support gang scheduling of `PodGang`s created
 - [Kueue](https://kueue.sigs.k8s.io/) v0.20.1
   - Kueue reserves quota for a whole PodGang at admission. The scheduler then binds each Pod on its own.
   - See the [Kueue integration user guide](user-guide/kueue-integration.md).
+
+### Default Kubernetes scheduler
+
+**Current behavior.** The `default-scheduler` backend creates no gang object and is not topology-aware. The scheduler places each pod on its own, so a gang can be partly placed, and `topologyConstraint` is not enforced. Grove still creates the cliques and scaling groups, applies startup order, scales each level, and terminates gangs that stay below their minimums.
+
+**Planned: gang scheduling through the Kubernetes Workload API.** [GREP-531](proposals/531-default-scheduler-hierarchical-scheduling/README.md) maps each PodGang onto the upstream workload-aware scheduling objects, including required topology constraints. It will be opt-in, and needs:
+
+- Kubernetes 1.37 or later.
+- The `GenericWorkload` feature gate on kube-apiserver, kube-scheduler, and kube-controller-manager. It is beta and disabled by default in Kubernetes 1.37.
+- The `CompositePodGroup` and `TopologyAwareWorkloadScheduling` feature gates on kube-apiserver and kube-scheduler. Both are alpha and disabled by default in Kubernetes 1.37.
+
+Per GREP-531, gang scheduling for `default-scheduler` is off by default, and the Grove operator fails at startup if it is enabled without these prerequisites. Managed Kubernetes services often do not allow alpha feature gates.
+
+Tracking: epic [#854](https://github.com/ai-dynamo/grove/issues/854), implementation [#893](https://github.com/ai-dynamo/grove/pull/893), and the Kubernetes 1.37 dependency upgrade [#855](https://github.com/ai-dynamo/grove/pull/855). Upstream: [Kubernetes v1.37 workload-aware scheduling](https://kubernetes.io/blog/2026/09/08/kubernetes-v1-37-advancing-workload-aware-scheduling/).
