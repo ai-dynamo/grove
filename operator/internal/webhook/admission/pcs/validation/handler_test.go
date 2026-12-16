@@ -16,6 +16,7 @@ package validation
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -335,6 +336,56 @@ func TestValidateUpdatePassesOldPodCliqueSetToBackend(t *testing.T) {
 	require.NoError(t, err)
 	_, err = handler.ValidateUpdate(context.Background(), newPCS("a"), newPCS("b"))
 	require.ErrorContains(t, err, `does not support changing label "kueue.x-k8s.io/queue-name" ("a" -> "b")`)
+}
+
+type rejectingBackend struct {
+	scheduler.Backend
+	err error
+}
+
+func (b *rejectingBackend) ValidatePodCliqueSet(_ context.Context, _ *grovecorev1beta1.PodCliqueSet, _ ...scheduler.ValidateOption) error {
+	return b.err
+}
+
+// TestBackendRejectionReportsOnlyTheReason tests that a scheduler backend's rejection is reported with its reason
+// alone, on create and on update, and that the PodCliqueSet spec is not printed as the rejected value.
+func TestBackendRejectionReportsOnlyTheReason(t *testing.T) {
+	const reason = `PodCliqueSet default/test-pcs must set label "kueue.x-k8s.io/queue-name" for Kueue queue selection`
+	cl := testutils.NewTestClientBuilder().Build()
+	mgr := &testutils.FakeManager{Client: cl, Scheme: cl.Scheme(), Logger: logr.Discard()}
+	cfg := groveconfigv1beta1.OperatorConfiguration{
+		TopologyAwareScheduling: getDefaultTASConfig(),
+		Network:                 getDefaultNetworkConfig(),
+	}
+	handler := NewHandler(mgr, &cfg, &testutils.FakeSchedulerRegistry{
+		Backends:       map[string]scheduler.Backend{"rejecter": &rejectingBackend{Backend: testutils.NewFakeSchedulerBackend("rejecter"), err: errors.New(reason)}},
+		DefaultBackend: "rejecter",
+	})
+	newPCS := func() *grovecorev1beta1.PodCliqueSet {
+		return testutils.NewPodCliqueSetBuilder("test-pcs", "default", uuid.NewUUID()).
+			WithReplicas(1).
+			WithTerminationDelay(4 * time.Hour).
+			WithCliqueStartupType(ptr.To(grovecorev1beta1.CliqueStartupTypeAnyOrder)).
+			WithPodCliqueTemplateSpec(
+				testutils.NewPodCliqueTemplateSpecBuilder("test").
+					WithReplicas(1).
+					WithRoleName("test-role").
+					WithMinAvailable(1).
+					Build()).
+			Build()
+	}
+
+	_, createErr := handler.ValidateCreate(context.Background(), newPCS())
+	_, updateErr := handler.ValidateUpdate(context.Background(), newPCS(), newPCS())
+
+	for name, err := range map[string]error{"create": createErr, "update": updateErr} {
+		t.Run(name, func(t *testing.T) {
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "spec: Invalid value: "+reason)
+			assert.NotContains(t, err.Error(), `"cliques"`)
+			assert.NotContains(t, err.Error(), `"replicas"`)
+		})
+	}
 }
 
 // TestValidateUpdate tests validation of PodCliqueSet update requests.
