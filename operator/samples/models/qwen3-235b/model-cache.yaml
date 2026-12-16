@@ -1,0 +1,61 @@
+# Example: Model cache for the Qwen3-235B-A22B-FP8 sample
+# Documentation: operator/samples/models/qwen3-235b/README.md
+#
+# Creates the `qwen3-235b-model-cache` PVC and a Job that downloads the public
+# Hugging Face repository Qwen/Qwen3-235B-A22B-FP8 (~239 GB, no token needed)
+# into /models/Qwen3-235B-A22B-FP8.
+#
+# Set storageClassName before you apply this file. The class must support
+# ReadWriteMany (or ReadOnlyMany for the serving pods), because every engine
+# pod mounts the same volume. Wait for the Job to complete before you apply
+# the serving manifest.
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: qwen3-235b-model-cache
+spec:
+  accessModes:
+  - ReadWriteMany
+  resources:
+    requests:
+      storage: 400Gi
+  storageClassName: "your-rwx-storage-class" # EDIT ME
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: qwen3-235b-model-download
+spec:
+  backoffLimit: 3
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: download
+        image: python:3.12-slim
+        command: ["/bin/bash", "-c"]
+        args:
+        - |
+          set -euo pipefail
+          pip install --no-cache-dir "huggingface_hub[hf_xet]"
+          # hf download resumes a partial download in place. The .complete
+          # marker is written only after the repository finished downloading.
+          dest=/models/Qwen3-235B-A22B-FP8
+          if [ -f "$dest/.complete" ]; then echo "$dest already complete"; exit 0; fi
+          hf download Qwen/Qwen3-235B-A22B-FP8 --local-dir "$dest"
+          touch "$dest/.complete"
+        env:
+        - name: HF_XET_HIGH_PERFORMANCE
+          value: "1"
+        resources:
+          requests:
+            cpu: "8"
+            memory: 16Gi
+        volumeMounts:
+        - name: models
+          mountPath: /models
+      volumes:
+      - name: models
+        persistentVolumeClaim:
+          claimName: qwen3-235b-model-cache
