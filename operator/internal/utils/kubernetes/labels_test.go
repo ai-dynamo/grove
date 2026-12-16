@@ -15,7 +15,6 @@
 package kubernetes
 
 import (
-	"errors"
 	"testing"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
@@ -119,8 +118,7 @@ func TestGetPodCliqueSetReplicaIndex(t *testing.T) {
 
 			if tc.expectedError != nil {
 				assert.Error(t, err)
-				assert.True(t, errors.Is(err, tc.expectedError),
-					"expected error %v to contain %v", err, tc.expectedError)
+				assert.ErrorIs(t, err, tc.expectedError)
 			} else {
 				assert.NoError(t, err)
 			}

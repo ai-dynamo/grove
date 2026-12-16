@@ -264,7 +264,7 @@ func TestDelete(t *testing.T) {
 		rb = &rbacv1.RoleBinding{}
 		err = cl.Get(context.Background(), client.ObjectKey{Name: apicommon.GeneratePodRoleBindingName("test-pcs"), Namespace: "default"}, rb)
 		assert.Error(t, err)
-		assert.True(t, client.IgnoreNotFound(err) == nil)
+		assert.NoError(t, client.IgnoreNotFound(err))
 	})
 
 	// Test deleting non-existent rolebinding

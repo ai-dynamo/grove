@@ -555,7 +555,7 @@ func TestReplicaIndicesWithRemainingResources(t *testing.T) {
 				require.ErrorAs(t, err, &observationError)
 				assert.Equal(t, tc.wantErrorCode, observationError.Code)
 				assert.Equal(t, component.OperationObservePCSReplicaResources, observationError.Operation)
-				assert.NotNil(t, observationError.Cause)
+				assert.Error(t, observationError.Cause)
 				assert.Nil(t, pcsReplicaIndicesWithRemainingResources)
 				return
 			}
@@ -621,7 +621,7 @@ func TestSyncReportsListAndGroupingErrors(t *testing.T) {
 			require.ErrorAs(t, err, &syncError)
 			assert.Equal(t, tc.wantErrorCode, syncError.Code)
 			assert.Equal(t, component.OperationSync, syncError.Operation)
-			assert.NotNil(t, syncError.Cause)
+			assert.Error(t, syncError.Cause)
 			if tc.listError != nil {
 				assert.ErrorIs(t, syncError.Cause, tc.listError)
 			}
@@ -744,7 +744,7 @@ func TestSync(t *testing.T) {
 				pcsgList := &grovecorev1beta1.PodCliqueScalingGroupList{}
 				err := c.List(context.Background(), pcsgList, client.InNamespace("default"))
 				assert.NoError(t, err)
-				assert.Equal(t, 2, len(pcsgList.Items))
+				assert.Len(t, pcsgList.Items, 2)
 			},
 		},
 		{
@@ -1098,7 +1098,7 @@ func TestBuildResourceReportsControllerReferenceError(t *testing.T) {
 	require.ErrorAs(t, err, &referenceError)
 	assert.Equal(t, errCodeSetControllerReference, referenceError.Code)
 	assert.Equal(t, component.OperationSync, referenceError.Operation)
-	assert.NotNil(t, referenceError.Cause)
+	assert.Error(t, referenceError.Cause)
 	assert.Equal(t, originalPCSG, pcsg)
 }
 

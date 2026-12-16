@@ -311,7 +311,7 @@ func TestShouldCheckPendingUpdatesForPCLQ(t *testing.T) {
 // TestGetOrderedKindsForSync tests the getOrderedKindsForSync function
 func TestGetOrderedKindsForSync(t *testing.T) {
 	kinds := getOrderedKindsForSync()
-	assert.Equal(t, 2, len(kinds))
+	assert.Len(t, kinds, 2)
 	assert.Equal(t, component.KindResourceClaim, kinds[0], "ResourceClaim must be synced before Pod")
 	assert.Equal(t, component.KindPod, kinds[1])
 }

@@ -225,7 +225,7 @@ func TestBaseAnchorEpoch(t *testing.T) {
 		epoch, found, err := BaseAnchorEpoch(entries, ptr.To("v3"))
 		require.NoError(t, err)
 		assert.False(t, found)
-		assert.Equal(t, "", epoch)
+		assert.Empty(t, epoch)
 	})
 
 	t.Run("errors on a non-numeric anchor epoch", func(t *testing.T) {

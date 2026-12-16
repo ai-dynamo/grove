@@ -16,7 +16,6 @@ package satokensecret
 
 import (
 	"context"
-	"errors"
 	"strings"
 	"testing"
 
@@ -395,7 +394,7 @@ func TestSync(t *testing.T) {
 		require.Error(t, err)
 		assert.Equal(t, pcssync.Result{}, result)
 		var groveErr *groveerr.GroveError
-		require.True(t, errors.As(err, &groveErr))
+		require.ErrorAs(t, err, &groveErr)
 		assert.Equal(t, errCodeSecretConflict, groveErr.Code)
 		assert.Contains(t, err.Error(), "already exists but is not controlled")
 		assert.Contains(t, err.Error(), secretName)
@@ -617,12 +616,12 @@ func TestDelete(t *testing.T) {
 		secret = &corev1.Secret{}
 		err = cl.Get(context.Background(), client.ObjectKey{Name: apicommon.GenerateInitContainerSATokenSecretName("test-pcs"), Namespace: "default"}, secret)
 		assert.Error(t, err)
-		assert.True(t, client.IgnoreNotFound(err) == nil)
+		assert.NoError(t, client.IgnoreNotFound(err))
 
 		legacySecret = &corev1.Secret{}
 		err = cl.Get(context.Background(), client.ObjectKey{Name: apicommon.GenerateLegacyInitContainerSATokenSecretName("test-pcs"), Namespace: "default"}, legacySecret)
 		assert.Error(t, err)
-		assert.True(t, client.IgnoreNotFound(err) == nil)
+		assert.NoError(t, client.IgnoreNotFound(err))
 	})
 
 	// Test deleting non-existent secret

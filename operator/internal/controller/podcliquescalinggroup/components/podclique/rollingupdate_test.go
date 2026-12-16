@@ -15,7 +15,6 @@
 package podclique
 
 import (
-	"errors"
 	"fmt"
 	"testing"
 
@@ -73,7 +72,7 @@ func TestMarkUpdateEndReturnsRequeueAfterPatch(t *testing.T) {
 
 	require.Error(t, err)
 	var groveError *groveerr.GroveError
-	require.True(t, errors.As(err, &groveError))
+	require.ErrorAs(t, err, &groveError)
 	assert.True(t, groveerr.IsContinueReconcileAndRequeue(err))
 	assert.Equal(t, component.OperationSync, groveError.Operation)
 
@@ -102,7 +101,7 @@ func TestReconcileInProgressUpdateDoesNotCompleteStaleTarget(t *testing.T) {
 
 	require.Error(t, err)
 	var groveError *groveerr.GroveError
-	require.True(t, errors.As(err, &groveError))
+	require.ErrorAs(t, err, &groveError)
 	assert.True(t, groveerr.IsContinueReconcileAndRequeue(err))
 	assert.Nil(t, sc.pcsg.Status.UpdateProgress.UpdateEndedAt)
 	require.NotNil(t, sc.pcsg.Status.CurrentPodCliqueSetGenerationHash)

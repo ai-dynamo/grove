@@ -559,7 +559,7 @@ func TestReplicaIndicesWithRemainingResources(t *testing.T) {
 				require.ErrorAs(t, err, &observationError)
 				assert.Equal(t, tc.wantErrorCode, observationError.Code)
 				assert.Equal(t, component.OperationObservePCSReplicaResources, observationError.Operation)
-				assert.NotNil(t, observationError.Cause)
+				assert.Error(t, observationError.Cause)
 				assert.Nil(t, pcsReplicaIndicesWithRemainingResources)
 				return
 			}
@@ -898,7 +898,7 @@ func TestSyncWrapsComputeDomainCreationErrorsOnce(t *testing.T) {
 			assert.Equal(t, pcssync.Result{}, result)
 
 			var nestedGroveError *groveerr.GroveError
-			assert.False(t, errors.As(syncError.Cause, &nestedGroveError),
+			assert.NotErrorAs(t, syncError.Cause, &nestedGroveError,
 				"task errors must not contain nested GroveErrors")
 		})
 	}
@@ -1385,7 +1385,7 @@ func TestComputeDomainDeletionWrapsTaskErrorsOnce(t *testing.T) {
 			assert.ErrorIs(t, deletionError.Cause, secondTaskError)
 
 			var nestedGroveError *groveerr.GroveError
-			assert.False(t, errors.As(deletionError.Cause, &nestedGroveError),
+			assert.NotErrorAs(t, deletionError.Cause, &nestedGroveError,
 				"task errors must not contain nested GroveErrors")
 		})
 	}
