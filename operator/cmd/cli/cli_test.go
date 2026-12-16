@@ -15,7 +15,6 @@
 package cli
 
 import (
-	"errors"
 	"testing"
 
 	apicommonconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
@@ -80,8 +79,7 @@ func TestParseLaunchOptions(t *testing.T) {
 
 			if test.expectedError != nil {
 				require.Error(t, err)
-				assert.True(t, errors.Is(err, test.expectedError),
-					"expected error to wrap %v, got %v", test.expectedError, err)
+				assert.ErrorIs(t, err, test.expectedError)
 			} else {
 				require.NoError(t, err)
 				require.NotNil(t, opts)
@@ -100,7 +98,7 @@ func TestMapFlags(t *testing.T) {
 	// Verify the config-file flag was registered
 	flag := flagSet.Lookup("config")
 	require.NotNil(t, flag, "config flag should be registered")
-	assert.Equal(t, "", flag.DefValue, "config should have empty default value")
+	assert.Empty(t, flag.DefValue, "config should have empty default value")
 	assert.Equal(t, "string", flag.Value.Type(), "config should be a string flag")
 }
 
@@ -175,8 +173,7 @@ func TestLoadAndValidateOperatorConfig(t *testing.T) {
 			if test.expectedError != nil {
 				require.Error(t, err)
 				if test.expectedError != nil {
-					assert.True(t, errors.Is(err, test.expectedError),
-						"expected error to wrap %v, got %v", test.expectedError, err)
+					assert.ErrorIs(t, err, test.expectedError)
 				}
 				assert.Nil(t, config)
 			} else {
