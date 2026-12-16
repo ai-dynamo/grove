@@ -16,6 +16,7 @@ package webhook
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 
 	configv1beta1 "github.com/ai-dynamo/grove/operator/api/config/v1beta1"
@@ -190,13 +191,8 @@ func TestRegisterWebhooks_WithAuthorizerSuccess(t *testing.T) {
 	t.Setenv(constants.EnvVarServiceAccountName, "test-sa")
 
 	// Create a temporary namespace file
-	tmpFile, err := os.CreateTemp("", "namespace")
-	require.NoError(t, err)
-	defer os.Remove(tmpFile.Name())
-
-	_, err = tmpFile.WriteString("test-namespace")
-	require.NoError(t, err)
-	tmpFile.Close()
+	namespaceFile := filepath.Join(t.TempDir(), "namespace")
+	require.NoError(t, os.WriteFile(namespaceFile, []byte("test-namespace"), 0o600))
 
 	// Temporarily override the namespace file path
 	originalNamespaceFile := constants.OperatorNamespaceFile
@@ -216,7 +212,7 @@ func TestRegisterWebhooks_WithAuthorizerSuccess(t *testing.T) {
 		Network:                 configv1beta1.NetworkAcceleration{},
 		Scheduler:               configv1beta1.SchedulerConfiguration{Profiles: []configv1beta1.SchedulerProfile{{Name: configv1beta1.SchedulerNameKube}}, DefaultProfileName: string(configv1beta1.SchedulerNameKube)},
 	}
-	err = Register(mgr, &operatorCfg, &testutils.FakeSchedulerRegistry{})
+	err := Register(mgr, &operatorCfg, &testutils.FakeSchedulerRegistry{})
 	// Will error because it tries to read the hardcoded namespace file path
 	require.Error(t, err)
 }

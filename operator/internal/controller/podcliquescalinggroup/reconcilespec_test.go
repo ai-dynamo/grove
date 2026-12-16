@@ -232,7 +232,7 @@ func TestGetOrderedKindsForSyncPCSG(t *testing.T) {
 		component.KindPodClique,
 	}
 
-	assert.Equal(t, len(expectedKinds), len(kinds))
+	assert.Len(t, kinds, len(expectedKinds))
 	for i, expected := range expectedKinds {
 		assert.Equal(t, expected, kinds[i])
 	}

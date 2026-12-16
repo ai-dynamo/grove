@@ -294,10 +294,10 @@ func TestAll(t *testing.T) {
 		},
 	}
 	require.NotNil(t, reg.All())
-	assert.Equal(t, reg.All(), map[string]scheduler.Backend{
+	assert.Equal(t, map[string]scheduler.Backend{
 		"kube": kubeBackend,
 		"kai":  kaiBackend,
-	})
+	}, reg.All())
 }
 
 // TestGetOrDefault tests that empty name falls back to default and non-empty does a direct lookup.
