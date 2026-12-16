@@ -337,7 +337,7 @@ func TestBuildKAITopology(t *testing.T) {
 		},
 	}
 
-	kaiTopology, err := buildKAITopology(topologyName, ct, cl.Scheme())
+	kaiTopology, err := buildKAITopology(ct, cl.Scheme())
 	require.NoError(t, err)
 	assert.Equal(t, topologyName, kaiTopology.Name)
 	assert.Len(t, kaiTopology.Spec.Levels, 2)
