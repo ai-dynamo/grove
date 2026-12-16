@@ -573,7 +573,9 @@ func TestComputePCSReplicaStateRetiredSourceCleanup(t *testing.T) {
 
 			got := computePCSReplicaState(pcs, tc.scalingIndices, expected, groups)
 
-			assert.Equal(t, tc.want, got)
+			want := tc.want
+			want.ReplicasPlanned = true
+			assert.Equal(t, want, got)
 			assert.Equal(t, expectedBefore, expected, "projection must not mutate the caller's expected set")
 			assert.Equal(t, scaleInBefore, tc.scalingIndices.scaleIn, "projection must not mutate scaling selections")
 			assert.Equal(t, scaleOutBefore, tc.scalingIndices.scaleOut, "projection must not mutate scaling selections")
@@ -729,7 +731,9 @@ func TestComputePCSReplicaState(t *testing.T) {
 				return computePCSReplicaState(test.pcs, scalingIndices, expectedReplicaIndices, pcsReplicaReplacementGroups{})
 			}()
 
-			assert.Equal(t, test.want, got)
+			want := test.want
+			want.ReplicasPlanned = true
+			assert.Equal(t, want, got)
 			assert.Equal(t, scaleOutBefore, test.scaleOutReplicaIndices)
 			assert.Equal(t, scaleInBefore, test.scaleInReplicaIndices)
 			assert.Len(t, got.ExpectedReplicaIndices, int(test.pcs.Spec.Replicas))
