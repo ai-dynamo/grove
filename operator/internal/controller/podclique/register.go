@@ -17,7 +17,6 @@ package podclique
 import (
 	"context"
 	"maps"
-	"strings"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	"github.com/ai-dynamo/grove/operator/api/common/constants"
@@ -306,6 +305,9 @@ func stringPointersEqual(oldValue, newValue *string) bool {
 }
 
 // mapPodGangToPCLQs maps a PodGang to one or more reconcile.Request(s) for its constituent PodClique's.
+// Each PodGroup is named after the PodClique it represents. The PodClique name is not derived from the
+// Pod names: the API server keeps at most 58 characters of a GenerateName prefix, so the Pods of a
+// PodClique with a long name do not start with "<podclique-name>-".
 func mapPodGangToPCLQs() handler.MapFunc {
 	return func(_ context.Context, obj client.Object) []reconcile.Request {
 		podGang, ok := obj.(*groveschedulerv1alpha1.PodGang)
@@ -317,20 +319,12 @@ func mapPodGangToPCLQs() handler.MapFunc {
 			if len(podGroup.PodReferences) == 0 {
 				continue
 			}
-			podRefName := podGroup.PodReferences[0].Name
-			pclqFQN := extractPCLQNameFromPodName(podRefName)
 			requests = append(requests, reconcile.Request{
-				NamespacedName: types.NamespacedName{Name: pclqFQN, Namespace: podGang.Namespace},
+				NamespacedName: types.NamespacedName{Name: podGroup.Name, Namespace: podGang.Namespace},
 			})
 		}
 		return requests
 	}
-}
-
-// extractPCLQNameFromPodName extracts the PodClique name from a Pod name by removing the replica index suffix
-func extractPCLQNameFromPodName(podName string) string {
-	endIndex := strings.LastIndex(podName, "-")
-	return podName[:endIndex]
 }
 
 // podGangPredicate filters PodGang events to trigger on initialization and spec updates
