@@ -258,7 +258,7 @@ func TestDelete(t *testing.T) {
 		role = &rbacv1.Role{}
 		err = cl.Get(context.Background(), client.ObjectKey{Name: apicommon.GeneratePodRoleName("test-pcs"), Namespace: "default"}, role)
 		assert.Error(t, err)
-		assert.True(t, client.IgnoreNotFound(err) == nil)
+		assert.NoError(t, client.IgnoreNotFound(err))
 	})
 
 	// Test deleting non-existent role

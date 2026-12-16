@@ -62,10 +62,10 @@ func newTestOwnerReferenceSimple(name string, isController bool) metav1.OwnerRef
 
 func TestGetDefaultLabelsForPodCliqueSetManagedResources(t *testing.T) {
 	labels := apicommon.GetDefaultLabelsForPodCliqueSetManagedResources(testPCSName)
-	assert.Equal(t, labels, map[string]string{
+	assert.Equal(t, map[string]string{
 		"app.kubernetes.io/managed-by": "grove-operator",
 		"app.kubernetes.io/part-of":    testPCSName,
-	})
+	}, labels)
 }
 
 func TestFilterMapOwnedResourceNames(t *testing.T) {
