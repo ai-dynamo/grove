@@ -79,6 +79,8 @@ For PodCliques in a PCSG:
   - standalone PodClique: `len(pcs-name) + len(pclq-name) <= 54`
   - PodClique in a PCSG: `len(pcs-name) + len(pcsg-name) + len(pclq-name) <= 49`
 
+Each name must also be valid inside a hostname: for a new PodCliqueSet, the admission webhook requires the PodCliqueSet, PodClique and PCSG names to each be a DNS label, that is lowercase letters, digits and `-`, starting and ending with a letter or digit, with no dots.
+
 Pod names themselves may be longer than 63 characters (Kubernetes allows up to 253), since Grove sets the hostname explicitly rather than deriving it from the pod name.
 
 ### Naming Guidelines
