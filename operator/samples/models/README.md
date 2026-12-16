@@ -22,6 +22,15 @@ Grove creates a headless Service per replica for pod discovery. The samples add 
 
 ## Add a model
 
-Copy the folder of the closest sample, then change the model path, the engine flags and the GPU count. Keep the startup probe generous (large models take tens of minutes to load) and set `timeoutSeconds` on the probes. In the README, say which hardware and versions you tested on.
+Copy the folder of the closest sample, then change the model path, the engine flags and the GPU count. Keep the startup probe generous (large models take tens of minutes to load) and set `timeoutSeconds` on the probes. In the README, say which hardware and versions you tested on, and list only troubleshooting specific to that model; common problems go in [Troubleshooting](#troubleshooting) below.
 
 For deployments with KV-aware routing, disaggregated prefill/decode and autoscaling, use [Dynamo](https://github.com/ai-dynamo/dynamo). Its `DynamoGraphDeployment` runs on Grove, and its [recipes](https://github.com/ai-dynamo/dynamo/tree/main/recipes) include tuned and benchmarked configurations for many models.
+
+## Troubleshooting
+
+These problems apply to every sample. Each model README lists the ones specific to that model.
+
+- **Pods stay Pending.** No node (or set of nodes, for multi-node engines) has enough free GPUs. Check the scheduler name, and if your GPU nodes are tainted, add a toleration to `podSpec`.
+- **Pods are Running but never Ready, and the Service refuses connections.** SGLang's `/health` runs a one-token generation that can take about a second. Keep `timeoutSeconds: 10` on the probes; with the 1 s default, the probe fails and the Service has no endpoint. If that is not it, check the engine log.
+- **OOMKilled at startup.** Each pod reads hundreds of GB of weights through the page cache. The samples request a large amount of memory and set no memory limit on purpose; if you add a limit, keep it well above the request.
+- **The engine fails with "couldn't connect to huggingface.co".** `--model-path` must point at a directory that holds `config.json` and the weights. If your cache uses the Hugging Face hub layout (`models--<org>--<model>/snapshots/<revision>`), point at the snapshot directory, and mount the whole cache: snapshot files are symlinks into `blobs/`.

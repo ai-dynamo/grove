@@ -6,17 +6,25 @@
 # GROVE_PCSG_* variables give each pod its rank, the node count, and the
 # leader's address, so both cliques run the same command.
 #
-# Needs: Grove v0.2.0-beta1+ with auto-MNNVL on (or see "Without auto-MNNVL"
-# in the README), the PVC from model-cache.yaml, and a gang scheduler (README).
+# Needs: Grove v0.2.0-beta1+, the NVIDIA DRA driver (for the ComputeDomain
+# below), the PVC from model-cache.yaml, and a gang scheduler (README).
+---
+# Gives both pods of the engine one NVLink fabric. Every GPU pod in the
+# PodCliqueSet claims a channel from this ComputeDomain.
+apiVersion: resource.nvidia.com/v1beta1
+kind: ComputeDomain
+metadata:
+  name: ergo-compute-domain
+spec:
+  numNodes: 0
+  channel:
+    resourceClaimTemplate:
+      name: ergo-compute-domain-channel
 ---
 apiVersion: grove.io/v1beta1
 kind: PodCliqueSet
 metadata:
   name: ergo-multi-node
-  annotations:
-    # Grove creates one ComputeDomain per PodCliqueSet replica and attaches
-    # every GPU pod in it, so the two nodes share one NVLink fabric.
-    grove.io/mnnvl-group: ergo
 spec:
   replicas: 1
   template:
@@ -35,6 +43,9 @@ spec:
         replicas: 1
         podSpec:
           terminationGracePeriodSeconds: 60
+          resourceClaims:
+          - name: compute-domain-channel
+            resourceClaimTemplateName: ergo-compute-domain-channel
           containers:
           - name: sglang
             image: lmsysorg/sglang:ergo
@@ -53,7 +64,6 @@ spec:
                 --node-rank "${GROVE_PCSG_POD_INDEX}" \
                 --dist-init-addr "${LEADER}:20000" \
                 --moe-runner-backend flashinfer_mxfp4 \
-                --moe-a2a-backend none \
                 --enable-shared-experts-attn-tp \
                 --enable-fp32-lm-head \
                 --mem-fraction-static 0.85 \
@@ -104,6 +114,8 @@ spec:
                 nvidia.com/gpu: "4"
               limits:
                 nvidia.com/gpu: "4"
+              claims:
+              - name: compute-domain-channel
             securityContext:
               capabilities:
                 add: ["IPC_LOCK", "SYS_RESOURCE"]
@@ -133,6 +145,9 @@ spec:
         minAvailable: 1
         podSpec:
           terminationGracePeriodSeconds: 60
+          resourceClaims:
+          - name: compute-domain-channel
+            resourceClaimTemplateName: ergo-compute-domain-channel
           containers:
           - name: sglang
             image: lmsysorg/sglang:ergo
@@ -151,7 +166,6 @@ spec:
                 --node-rank "${GROVE_PCSG_POD_INDEX}" \
                 --dist-init-addr "${LEADER}:20000" \
                 --moe-runner-backend flashinfer_mxfp4 \
-                --moe-a2a-backend none \
                 --enable-shared-experts-attn-tp \
                 --enable-fp32-lm-head \
                 --mem-fraction-static 0.85 \
@@ -202,6 +216,8 @@ spec:
                 nvidia.com/gpu: "4"
               limits:
                 nvidia.com/gpu: "4"
+              claims:
+              - name: compute-domain-channel
             securityContext:
               capabilities:
                 add: ["IPC_LOCK", "SYS_RESOURCE"]
