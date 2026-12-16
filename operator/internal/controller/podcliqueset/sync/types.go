@@ -22,6 +22,10 @@ import "time"
 // Replica index slices are sorted, contain no duplicates, and must not be modified by
 // component operators.
 type State struct {
+	// ReplicasPlanned reports whether PodCliqueSetReplica completed replica planning in this reconciliation.
+	// When false (for example, after an early StopAndRequeue or error), replica index slices are not populated
+	// even when spec.replicas is zero.
+	ReplicasPlanned bool
 	// ExpectedReplicaIndices identifies the exact PCS replica indices whose managed resources should exist
 	// in this reconciliation. It is not the committed replica count. A same-index replacement target is
 	// temporarily excluded while its source cleanup is pending.

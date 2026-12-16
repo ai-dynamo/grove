@@ -7,7 +7,7 @@ metadata:
 spec:
   replicas: 5
   template:
-    terminationDelay: 10s
+    terminationDelay: 5m
     cliques:
       - name: worker
         spec:

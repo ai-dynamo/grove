@@ -142,6 +142,7 @@ func TestSyncPersistsScaleOutFromZeroAndPopulatesState(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, pcssync.Result{}, result)
 	assert.Equal(t, pcssync.State{
+		ReplicasPlanned:        true,
 		ExpectedReplicaIndices: []int{0, 1},
 		ScaleOutReplicaIndices: []int{0, 1},
 	}, *state)

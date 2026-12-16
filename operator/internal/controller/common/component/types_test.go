@@ -243,6 +243,7 @@ func TestKindConstants(t *testing.T) {
 	assert.Equal(t, Kind("Pod"), KindPod)
 	assert.Equal(t, Kind("PodCliqueScalingGroup"), KindPodCliqueScalingGroup)
 	assert.Equal(t, Kind("PodGang"), KindPodGang)
+	assert.Equal(t, Kind("ControllerRevision"), KindControllerRevision)
 	assert.Equal(t, Kind("PodCliqueSetReplica"), KindPodCliqueSetReplica)
 }
 

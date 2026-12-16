@@ -494,6 +494,7 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `replicas` _integer_ | Replicas is the number of desired replicas of the PodCliqueSet. | 0 |  |
 | `updateStrategy` _[PodCliqueSetUpdateStrategy](#podcliquesetupdatestrategy)_ | UpdateStrategy defines the strategy for updating replicas when<br />templates change. This applies to both standalone PodCliques and<br />PodCliqueScalingGroups. |  |  |
+| `revisionHistoryLimit` _integer_ | RevisionHistoryLimit is the maximum number of old ControllerRevisions to retain.<br />The revision matching spec.template does not count toward this limit and is not pruned.<br />Pruning pauses until all replicas are updated and available.<br />Defaults to 10. | 10 | Minimum: 0 <br /> |
 | `template` _[PodCliqueSetTemplateSpec](#podcliquesettemplatespec)_ | Template describes the template spec for PodGangs that will be created in the PodCliqueSet. |  |  |
 
 
@@ -1486,6 +1487,7 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `replicas` _integer_ | Replicas is the number of desired replicas of the PodCliqueSet. | 0 |  |
 | `updateStrategy` _[PodCliqueSetUpdateStrategy](#podcliquesetupdatestrategy)_ | UpdateStrategy defines the strategy for updating replicas when<br />templates change. This applies to both standalone PodCliques and<br />PodCliqueScalingGroups. |  |  |
+| `revisionHistoryLimit` _integer_ | RevisionHistoryLimit is the maximum number of old ControllerRevisions to retain.<br />The revision matching spec.template does not count toward this limit and is not pruned.<br />Pruning pauses until all replicas are updated and available.<br />Defaults to 10. | 10 | Minimum: 0 <br /> |
 | `template` _[PodCliqueSetTemplateSpec](#podcliquesettemplatespec)_ | Template describes the template spec for PodGangs that will be created in the PodCliqueSet. |  |  |
 
 
