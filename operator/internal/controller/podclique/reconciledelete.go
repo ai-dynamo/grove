@@ -18,7 +18,6 @@ import (
 	"context"
 	"fmt"
 
-	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	"github.com/ai-dynamo/grove/operator/api/common/constants"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	ctrlcommon "github.com/ai-dynamo/grove/operator/internal/controller/common"
@@ -70,7 +69,7 @@ func (r *Reconciler) removeSchedulerPodFinalizers(ctx context.Context, _ logr.Lo
 	if !ok {
 		return ctrlcommon.ContinueReconcile()
 	}
-	pods, err := componentutils.GetPCLQPods(ctx, r.client, pclq.Labels[apicommon.LabelPartOfKey], pclq)
+	pods, err := componentutils.GetPCLQPods(ctx, r.client, pclq)
 	if err != nil {
 		return ctrlcommon.ReconcileWithErrors("error listing Pods to remove scheduler finalizers", err)
 	}
