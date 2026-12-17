@@ -54,7 +54,7 @@ func (r *Reconciler) reconcileStatus(ctx context.Context, logger logr.Logger, pc
 		return ctrlcommon.ReconcileWithErrors("could not get PodCliqueSet for PodClique", err)
 	}
 
-	existingPods, err := componentutils.GetPCLQPods(ctx, r.client, pcsName, pclq)
+	existingPods, err := componentutils.GetPCLQPods(ctx, r.client, pclq)
 	if err != nil {
 		logger.Error(err, "failed to list pods for PodClique")
 		return ctrlcommon.ReconcileWithErrors(fmt.Sprintf("failed to list pods for PodClique: %q", pclqObjectKey), err)
