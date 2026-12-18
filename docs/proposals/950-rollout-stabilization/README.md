@@ -141,11 +141,13 @@ type PodCliqueScalingGroupReplicaReadiness struct {
 	ReplicaIndex int32 `json:"replicaIndex"`
 
 	// Conditions contains the replica's aggregate readiness observations.
+	// Ready is the only condition type currently defined.
+	//
 	// Ready is True when every expected member PodClique meets its threshold
-	// with qualifying Pods in the target revision and placement. LastTransitionTime
-	// marks the beginning of the verified Ready interval for this observation.
-	// Ready is False when a required criterion fails and Unknown when readiness
-	// cannot be established.
+	// with qualifying Pods in the target revision and placement. It is False when
+	// a required criterion fails and Unknown when readiness cannot be established.
+	// The Ready condition's LastTransitionTime marks the start of the current
+	// observed readiness interval.
 	// +optional
 	// +listType=map
 	// +listMapKey=type
@@ -155,9 +157,17 @@ type PodCliqueScalingGroupReplicaReadiness struct {
 
 For a nonzero duration, the budget consumer requires a validated `Ready=True` condition for the current target and replica. An absent entry, a missing Ready condition, or a False or Unknown condition earns no budget. The consumer checks current readiness and elapsed duration before counting the replacement. A steady True observation keeps its `LastTransitionTime` even when different Pods satisfy the thresholds.
 
-After a restart or a gap in observation, the previously persisted condition can only supply an elapsed interval after its continuity has been verified for the current target, placement, and member identities. For example, each member might still have at least `MinAvailable` Pods with uninterrupted Ready intervals that cover the saved start and that qualified for that member throughout the interval. Current Ready counts alone cannot establish this. When continuity cannot be verified, invalidate the old observation before it can replenish the budget. If the current aggregate is known to be Ready, record a fresh True observation with a new `LastTransitionTime`. If current readiness cannot be established, record Unknown until it can. Re-observing True after a gap starts a new interval when the old start cannot be established, even if the stored status was also True. A member PodClique recreated under the same name also invalidates the previous observation.
+An operator restart does not reset a replacement's readiness interval by itself. After a restart or a gap in observation, Grove uses current Pod conditions to recover as much of the interval as it can establish for the same rollout target, placement, and member identities.
 
-For example, `MinAvailable` is two. Pod-0 and Pod-1 are Ready at second 0, Pod-2 becomes Ready at second 5, and Pod-0 becomes NotReady at second 6. If the controller observes those transitions, it keeps the start at second 0 because the count never drops below two. If the controller was down during the turnover, Pod-1 and Pod-2 cannot prove continuity from second 0. The controller starts a new interval when it next observes that the aggregate is Ready.
+1. For each expected member PodClique, select the `MinAvailable` qualifying Pods with the longest supported continuous Ready intervals. For each Pod, use its Ready condition's `LastTransitionTime` and account for when it began meeting the other eligibility criteria, including target revision and placement. The latest start among the selected Pods is the start supported for that member.
+2. Take the latest supported start across the expected members. Keep the persisted aggregate start if the current evidence covers it. If the evidence supports only a shorter interval, use the later start. Never use a start that predates a known readiness loss or a change to the replacement's identity.
+3. If the aggregate is currently Ready and no prior interval can be established, start at the current observation. Report Unknown when current readiness cannot be established. A fresh observation can have a later `LastTransitionTime` than a stored True condition. Ready counts alone cannot recover the interval.
+
+PCS and PCSG reconciliation remain asynchronous. If Coherent reconciles before the PCSG controller has revalidated the persisted observation, it can use the same current Pod evidence to calculate budget eligibility. It can also use an observation the PCSG controller has already revalidated. If neither establishes an elapsed interval, the replacement continues to consume budget and Grove requeues. PCSG remains the writer of its aggregate condition.
+
+This policy uses observed readiness. During downtime or a gap in observation, Grove may be unable to reconstruct every aggregate transition. An observed loss of readiness or a replacement identity change ends the old interval. While observed aggregate readiness stays True, Pod turnover that leaves every member above or at its threshold preserves the interval.
+
+For example, with `minReadyDuration: 30s`, the PCSG controller records Ready at second 0 and the operator stops at second 10. A member falls below its threshold at second 15 and recovers at second 20. If Coherent reconciles first when the operator restarts at second 40, and the current Pods support readiness from second 20, the replacement can replenish the budget at second 50 as long as it stays Ready. If the current Pods instead support uninterrupted readiness from second 0, the replacement qualifies immediately at second 40.
 
 Keep each entry while an active rollout can still use it to calculate the component's budget. Passing the readiness duration or marking the component update complete is insufficient to remove it if the active PCS replica can still use it in a later sub-step. Remove the entries when the PCS replica's rollout ends, the target is replaced, or the policy is disabled. A scaled-in replica's entry can be removed once the replica is out of the plan and the budget no longer counts it. A later replica reusing that index starts with a fresh observation.
 
@@ -188,7 +198,8 @@ Report which replacements are still charged against a component's budget and the
 - Verify that omitted and zero durations preserve existing behavior, and that negative durations and the existing OnDelete and PCSG-member constraints are enforced.
 - Verify that a Ready replacement with unfinished timing consumes its component's budget. With no remaining budget, taking down another running old unit waits. With spare budget and scheduling checks satisfied, Coherent can advance while a previous replacement still stabilizes.
 - Verify that PCSG Ready Pod turnover preserves the interval while the aggregate threshold remains satisfied. Verify that threshold loss and member recreation reset it. Verify that a recreated standalone Pod uses its own Ready transition.
-- Exercise controller restart with provable continuity, a persisted Ready=True condition whose interval cannot be verified even though the current aggregate is Ready, and aggregate readiness loss during downtime. Verify that a fresh True observation has a new transition time when continuity cannot be verified.
+- With a 30-second duration, stop the operator at second 10 after recording Ready at second 0. Let the replica lose readiness at second 15 and recover at second 20. Restart the operator at second 40 and reconcile Coherent before PCSG. Verify that the old timestamp does not replenish the budget at second 40, and that Pod evidence from second 20 allows it at second 50.
+- In the same restart order, keep the replica Ready from second 0 and verify that it can replenish the budget immediately at second 40 when current Pod evidence supports the full interval. Also cover a restart where the aggregate is currently Ready but no earlier interval can be established.
 - Verify that a replacement still contributes to later budget checks after its duration elapses. Verify safe entry cleanup at PCS replica completion, on target supersession, and on scale-in followed by reuse of the replica index.
 - Verify that a deadline breach reports stalled progress while budget eligibility still follows the readiness rules.
 - Verify that a component readiness interval still running at PCS replica completion does not delay selection of the next PCS replica once the existing completion criteria are met.
