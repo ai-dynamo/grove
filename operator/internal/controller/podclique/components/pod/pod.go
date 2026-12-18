@@ -54,6 +54,7 @@ const (
 	errCodePodGangMapNotFound                  grovecorev1beta1.ErrorCode = "ERR_PODGANGMAP_NOT_FOUND"
 	errCodeGetPodCliqueSet                     grovecorev1beta1.ErrorCode = "ERR_GET_PODCLIQUESET"
 	errCodeListPod                             grovecorev1beta1.ErrorCode = "ERR_LIST_POD"
+	errCodeUpdateGateCondition                 grovecorev1beta1.ErrorCode = "ERR_UPDATE_GATE_CONDITION"
 	errCodeRemovePodSchedulingGate             grovecorev1beta1.ErrorCode = "ERR_REMOVE_POD_SCHEDULING_GATE"
 	errCodeRemovePodFinalizers                 grovecorev1beta1.ErrorCode = "ERR_REMOVE_POD_FINALIZERS"
 	errCodeCreatePod                           grovecorev1beta1.ErrorCode = "ERR_CREATE_POD"
