@@ -33,6 +33,7 @@ import (
 
 	groveschedulerv1alpha1 "github.com/ai-dynamo/grove/scheduler/api/core/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -43,6 +44,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueuepod "sigs.k8s.io/kueue/pkg/util/pod"
 )
 
 const (
@@ -569,8 +571,14 @@ func (b *schedulerBackend) ValidatePodCliqueSet(_ context.Context, pcs *grovecor
 	}
 	// Neither Grove nor Kueue moves an existing Workload of a serving pod group to another queue, so only new
 	// Workloads would use the new queue.
-	if oldPCS := scheduler.NewValidateOptions(opts...).OldPCS; oldPCS != nil && oldPCS.Labels[queueNameLabel] != queueName {
+	oldPCS := scheduler.NewValidateOptions(opts...).OldPCS
+	if oldPCS != nil && oldPCS.Labels[queueNameLabel] != queueName {
 		return fmt.Errorf("kueue backend does not support changing label %q (%q -> %q) because existing Kueue Workloads stay in their queue; recreate the PodCliqueSet to move it to another queue", queueNameLabel, oldPCS.Labels[queueNameLabel], queueName)
+	}
+	if oldPCS != nil {
+		if err := validateSchedulingUpdate(oldPCS, pcs); err != nil {
+			return err
+		}
 	}
 
 	// Grove materializes an HPA per clique declaring autoScalingConfig, which would scale the PodClique
@@ -653,6 +661,63 @@ func (b *schedulerBackend) ValidatePodCliqueSet(_ context.Context, pcs *grovecor
 		return fmt.Errorf("kueue backend with enablePodSetGroupTopology enabled cannot honour a required PodCliqueScalingGroup topology constraint: %s", strings.Join(errs, "; "))
 	}
 	return nil
+}
+
+// RollingRecreate and OnDelete replace Pods within the same PodGang. Its Workload keeps the
+// original PodSets, so replacement Pods must still fit the same quota and placement.
+func validateSchedulingUpdate(oldPCS, pcs *grovecorev1beta1.PodCliqueSet) error {
+	strategy := componentutils.ResolveUpdateStrategyType(pcs)
+	if strategy == grovecorev1beta1.CoherentStrategy {
+		return nil
+	}
+	if oldPCS.Spec.Template.PriorityClassName != pcs.Spec.Template.PriorityClassName {
+		return fmt.Errorf("kueue backend does not support changing spec.template.priorityClassName with %s because the Workload keeps its original PodSets. Recreate the PodCliqueSet to change the priority class", strategy)
+	}
+
+	oldSpecs := make(map[string]*corev1.PodSpec, len(oldPCS.Spec.Template.Cliques))
+	for _, clique := range oldPCS.Spec.Template.Cliques {
+		if clique != nil {
+			oldSpecs[clique.Name] = &clique.Spec.PodSpec
+		}
+	}
+	for _, clique := range pcs.Spec.Template.Cliques {
+		if clique == nil {
+			continue
+		}
+		// The PodCliqueSet webhook validates changes to clique membership.
+		oldSpec := oldSpecs[clique.Name]
+		if oldSpec != nil && !apiequality.Semantic.DeepEqual(schedulingShape(oldSpec), schedulingShape(&clique.Spec.PodSpec)) {
+			return fmt.Errorf("kueue backend does not support changing the scheduling fields of PodClique %q with %s because the Workload keeps its original PodSets. Recreate the PodCliqueSet to change these fields", clique.Name, strategy)
+		}
+	}
+	return nil
+}
+
+// Kueue compares Pods after admission. On a PodCliqueSet, Kubernetes has yet to default missing
+// requests from limits or resolve the priority class to a numeric priority.
+func schedulingShape(spec *corev1.PodSpec) map[string]any {
+	shape := kueuepod.SpecShape(spec)
+	shape["priorityClassName"] = spec.PriorityClassName
+	shape["containerLimits"] = containerLimits(spec.Containers)
+	shape["initContainerLimits"] = containerLimits(spec.InitContainers)
+	// Kubernetes counts restartable init containers alongside the regular containers.
+	sidecars := make([]bool, len(spec.InitContainers))
+	for i := range spec.InitContainers {
+		sidecars[i] = ptr.Deref(spec.InitContainers[i].RestartPolicy, "") == corev1.ContainerRestartPolicyAlways
+	}
+	shape["sidecars"] = sidecars
+	if spec.Resources != nil {
+		shape["podLimits"] = spec.Resources.Limits
+	}
+	return shape
+}
+
+func containerLimits(containers []corev1.Container) []corev1.ResourceList {
+	limits := make([]corev1.ResourceList, len(containers))
+	for i := range containers {
+		limits[i] = containers[i].Resources.Limits
+	}
+	return limits
 }
 
 // podGangTopologyPreview lays out pcs's topology constraints the way the PodCliqueSet controller lays them out on a

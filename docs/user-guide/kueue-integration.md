@@ -764,6 +764,11 @@ The Kueue backend rejects a PCS that breaks any of the following rules when you 
 
 - **The PCS must set the `kueue.x-k8s.io/queue-name` label.** See [Queue Selection](#queue-selection).
 - **The `kueue.x-k8s.io/queue-name` label cannot change or be removed.** Recreate the PCS to use another queue.
+- **With `RollingRecreate` (the default) or `OnDelete`, keep the Pod scheduling fields unchanged.** Replacement Pods use the same Workload. For example, increasing a worker's GPU request would leave Kueue reserving quota for the original request. You can update images, commands, and environment variables. Recreate the PCS to change any of the following fields.
+  - Resource requests and limits for the Pod and for each container, including init containers.
+  - The number and ports of containers and init containers. You also cannot switch an init container to or from `restartPolicy: Always` because a sidecar runs alongside the application containers.
+  - `nodeSelector`, `affinity`, `tolerations`, `topologySpreadConstraints`, `runtimeClassName`, `overhead`, and `resourceClaims` in a PodClique's `podSpec`.
+  - `priority` and `priorityClassName` in `podSpec`, and `spec.template.priorityClassName` on the PCS. You can still change the `kueue.x-k8s.io/priority-class` label to set Workload priority.
 - **A PodClique in a PCSG must set `minAvailable` equal to `replicas`.** Kueue allows `minCount` on at most one PodSet per Workload, and Grove reserves it for a standalone PodClique. The PodGang of a PCSG replica is therefore always admitted in full. The PCSG's own `minAvailable` can be lower than its `replicas`.
 - **At most one standalone PodClique can set `minAvailable` lower than `replicas`.** Kueue allows `minCount` on at most one PodSet per Workload. Grove puts every standalone PodClique of a PCS replica in the same Workload, so only one of them can be admitted with fewer Pods than `replicas`.
 - **A PodClique cannot set `autoScalingConfig`.** Kueue does not allow the PodSets of a Workload to change once it has reserved quota. Grove therefore does not resize a PodClique, and rejects `autoScalingConfig` on one. To scale a role, use a PCSG. See [Scaling a PodClique](#scaling-a-podclique).

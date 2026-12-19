@@ -33,6 +33,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/record"
@@ -1399,6 +1400,95 @@ func TestBackend_ValidatePodCliqueSet_QueueLabel(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBackend_ValidatePodCliqueSet_Scheduling(t *testing.T) {
+	b := &schedulerBackend{}
+	old, _ := newTestPCSAndPodGang()
+	worker := old.Spec.Template.Cliques[0]
+	worker.Spec.MinAvailable = ptr.To(int32(2))
+	requests := corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}}
+	worker.Spec.PodSpec = corev1.PodSpec{
+		SchedulerName:  "kueue",
+		Containers:     []corev1.Container{{Name: "worker", Image: "worker:v1", Resources: requests}},
+		InitContainers: []corev1.Container{{Name: "init", Image: "init:v1", Resources: requests}},
+	}
+	withOld := scheduler.WithOldPodCliqueSet(old)
+	cpu := corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}
+
+	for _, tc := range []struct {
+		name   string
+		change func(*corev1.PodSpec)
+	}{
+		{"requests", func(p *corev1.PodSpec) { p.Containers[0].Resources.Requests = cpu }},
+		{"limits", func(p *corev1.PodSpec) { p.Containers[0].Resources.Limits = cpu }},
+		{"init requests", func(p *corev1.PodSpec) { p.InitContainers[0].Resources.Requests = cpu }},
+		{"init limits", func(p *corev1.PodSpec) { p.InitContainers[0].Resources.Limits = cpu }},
+		{"sidecar", func(p *corev1.PodSpec) {
+			p.InitContainers[0].RestartPolicy = ptr.To(corev1.ContainerRestartPolicyAlways)
+		}},
+		{"ports", func(p *corev1.PodSpec) { p.Containers[0].Ports = []corev1.ContainerPort{{ContainerPort: 8080}} }},
+		{"node selector", func(p *corev1.PodSpec) { p.NodeSelector = map[string]string{"gpu": "h100"} }},
+		{"affinity", func(p *corev1.PodSpec) { p.Affinity = &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{}} }},
+		{"tolerations", func(p *corev1.PodSpec) { p.Tolerations = []corev1.Toleration{{Key: "gpu"}} }},
+		{"runtime class", func(p *corev1.PodSpec) { p.RuntimeClassName = ptr.To("nvidia") }},
+		{"priority class", func(p *corev1.PodSpec) { p.PriorityClassName = "high" }},
+		{"priority", func(p *corev1.PodSpec) { p.Priority = ptr.To(int32(100)) }},
+		{"spread", func(p *corev1.PodSpec) {
+			p.TopologySpreadConstraints = []corev1.TopologySpreadConstraint{{TopologyKey: "rack", MaxSkew: 1, WhenUnsatisfiable: corev1.DoNotSchedule}}
+		}},
+		{"overhead", func(p *corev1.PodSpec) { p.Overhead = cpu }},
+		{"claims", func(p *corev1.PodSpec) {
+			p.ResourceClaims = []corev1.PodResourceClaim{{Name: "gpu", ResourceClaimName: ptr.To("gpu-1")}}
+		}},
+		{"pod requests", func(p *corev1.PodSpec) { p.Resources = &corev1.ResourceRequirements{Requests: cpu} }},
+		{"pod limits", func(p *corev1.PodSpec) { p.Resources = &corev1.ResourceRequirements{Limits: cpu} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pcs := old.DeepCopy()
+			tc.change(&pcs.Spec.Template.Cliques[0].Spec.PodSpec)
+			require.ErrorContains(t, b.ValidatePodCliqueSet(t.Context(), pcs, withOld), `PodClique "worker"`)
+		})
+	}
+
+	t.Run("template priority class", func(t *testing.T) {
+		pcs := old.DeepCopy()
+		pcs.Spec.Template.PriorityClassName = "high"
+		require.ErrorContains(t, b.ValidatePodCliqueSet(t.Context(), pcs, withOld), "spec.template.priorityClassName")
+	})
+
+	t.Run("strategy on the updated PodCliqueSet", func(t *testing.T) {
+		pcs := old.DeepCopy()
+		pcs.Spec.Template.Cliques[0].Spec.PodSpec.NodeSelector = map[string]string{"gpu": "h100"}
+		pcs.Spec.UpdateStrategy = &grovecorev1beta1.PodCliqueSetUpdateStrategy{Type: grovecorev1beta1.RollingRecreateStrategy}
+		require.NoError(t, b.ValidatePodCliqueSet(t.Context(), pcs))
+		require.ErrorContains(t, b.ValidatePodCliqueSet(t.Context(), pcs, withOld), "RollingRecreate")
+		pcs.Spec.UpdateStrategy.Type = grovecorev1beta1.OnDeleteStrategy
+		require.ErrorContains(t, b.ValidatePodCliqueSet(t.Context(), pcs, withOld), "OnDelete")
+		pcs.Spec.UpdateStrategy.Type = grovecorev1beta1.CoherentStrategy
+		require.NoError(t, b.ValidatePodCliqueSet(t.Context(), pcs, withOld))
+	})
+
+	t.Run("runtime changes and equivalent requests", func(t *testing.T) {
+		pcs := old.DeepCopy()
+		pod := &pcs.Spec.Template.Cliques[0].Spec.PodSpec
+		pod.Containers[0].Image = "worker:v2"
+		pod.Containers[0].Resources.Requests[corev1.ResourceCPU] = resource.MustParse("1000m")
+		pod.InitContainers[0].Command = []string{"setup"}
+		require.NoError(t, b.ValidatePodCliqueSet(t.Context(), pcs, withOld))
+	})
+
+	t.Run("clique order", func(t *testing.T) {
+		before := old.DeepCopy()
+		other := worker.DeepCopy()
+		other.Name = "leader"
+		other.Spec.PodSpec.NodeSelector = map[string]string{"role": "leader"}
+		before.Spec.Template.Cliques = append(before.Spec.Template.Cliques, other)
+		pcs := before.DeepCopy()
+		cliques := pcs.Spec.Template.Cliques
+		cliques[0], cliques[1] = cliques[1], cliques[0]
+		require.NoError(t, b.ValidatePodCliqueSet(t.Context(), pcs, scheduler.WithOldPodCliqueSet(before)))
+	})
 }
 
 func TestBackend_ValidatePodCliqueSet_AutoScalingConfig(t *testing.T) {
