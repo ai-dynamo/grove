@@ -240,9 +240,9 @@ spec:
       - name: opted-out-sg
         annotations:
           grove.io/mnnvl-group: "none"
-        cliques: [gpu-a, gpu-b]
+        cliqueNames: [gpu-a, gpu-b]
       - name: inherited-sg
-        cliques: [gpu-c, gpu-d]
+        cliqueNames: [gpu-c, gpu-d]
     cliques:
       - name: gpu-a
         spec:
