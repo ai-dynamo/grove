@@ -1469,6 +1469,36 @@ func TestBackend_ValidatePodCliqueSet_Scheduling(t *testing.T) {
 		require.NoError(t, b.ValidatePodCliqueSet(t.Context(), pcs, withOld))
 	})
 
+	t.Run("switch from Coherent", func(t *testing.T) {
+		coherent := old.DeepCopy()
+		coherent.Generation = 2
+		coherent.Status.ObservedGeneration = ptr.To(int64(1))
+		coherent.Spec.UpdateStrategy = &grovecorev1beta1.PodCliqueSetUpdateStrategy{Type: grovecorev1beta1.CoherentStrategy}
+		coherent.Spec.Template.Cliques[0].Spec.PodSpec.Containers[0].Resources.Requests = cpu
+		require.NoError(t, b.ValidatePodCliqueSet(t.Context(), coherent, withOld))
+
+		next := coherent.DeepCopy()
+		next.Spec.UpdateStrategy.Type = grovecorev1beta1.OnDeleteStrategy
+		validate := func() error {
+			return b.ValidatePodCliqueSet(t.Context(), next, scheduler.WithOldPodCliqueSet(coherent))
+		}
+		require.ErrorContains(t, validate(), "Coherent")
+		next.Spec.UpdateStrategy = nil // defaults to RollingRecreate
+		require.ErrorContains(t, validate(), "Coherent")
+		coherent.Status.ObservedGeneration = nil
+		require.ErrorContains(t, validate(), "Coherent")
+
+		coherent.Status.ObservedGeneration = ptr.To(coherent.Generation)
+		require.NoError(t, validate())
+		coherent.Status.UpdateProgress = &grovecorev1beta1.PodCliqueSetUpdateProgress{}
+		require.ErrorContains(t, validate(), "Coherent")
+
+		coherent.Status.UpdateProgress.UpdateEndedAt = ptr.To(metav1.Now())
+		require.NoError(t, validate())
+		next.Spec.Template.Cliques[0].Spec.PodSpec.Containers[0].Resources.Requests = requests.Requests
+		require.ErrorContains(t, validate(), `PodClique "worker"`)
+	})
+
 	t.Run("runtime changes and equivalent requests", func(t *testing.T) {
 		pcs := old.DeepCopy()
 		pod := &pcs.Spec.Template.Cliques[0].Spec.PodSpec

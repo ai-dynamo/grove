@@ -670,6 +670,12 @@ func validateSchedulingUpdate(oldPCS, pcs *grovecorev1beta1.PodCliqueSet) error 
 	if strategy == grovecorev1beta1.CoherentStrategy {
 		return nil
 	}
+	// The stored Coherent template can already contain new requests while the old
+	// Workload still serves Pods. Switching strategies now would keep that Workload.
+	if componentutils.IsCoherentStrategy(oldPCS) &&
+		(!ptr.Equal(oldPCS.Status.ObservedGeneration, &oldPCS.Generation) || componentutils.IsCoherentUpdateInProgress(oldPCS)) {
+		return fmt.Errorf("kueue backend cannot switch from Coherent to %s until Grove has observed the current PodCliqueSet generation and finished the Coherent update", strategy)
+	}
 	if oldPCS.Spec.Template.PriorityClassName != pcs.Spec.Template.PriorityClassName {
 		return fmt.Errorf("kueue backend does not support changing spec.template.priorityClassName with %s because the Workload keeps its original PodSets. Recreate the PodCliqueSet to change the priority class", strategy)
 	}
