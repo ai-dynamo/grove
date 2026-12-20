@@ -4,7 +4,7 @@
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
-// http://www.apache.org/licenses/LICENSE-2.0
+//     http://www.apache.org/licenses/LICENSE-2.0
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -17,12 +17,14 @@ package volcano
 import (
 	"testing"
 
+	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 
 	groveschedulerv1alpha1 "github.com/ai-dynamo/grove/scheduler/api/core/v1alpha1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func TestValidateTopologyConstraints(t *testing.T) {
@@ -116,6 +118,16 @@ func TestSubGroupPoliciesForPodGang(t *testing.T) {
 			assert.Equal(t, tc.wantSizes, sizes)
 		})
 	}
+}
+
+func TestSubGroupPoliciesForPodGangSelectsTheGroupsPods(t *testing.T) {
+	policies := subGroupPoliciesForPodGang(podGangWithMinReplicas(2))
+	require.Len(t, policies, 1)
+
+	policy := policies[0]
+	assert.Equal(t, "a", policy.Name)
+	assert.Equal(t, &metav1.LabelSelector{MatchLabels: map[string]string{apicommon.LabelPodClique: "a"}}, policy.LabelSelector)
+	assert.Equal(t, []string{apicommon.LabelPodClique}, policy.MatchLabelKeys)
 }
 
 func TestPodGroupCRDHasSubGroupPolicy(t *testing.T) {
