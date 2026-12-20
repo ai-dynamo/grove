@@ -1,0 +1,82 @@
+{
+  "testName": "ScaleUp",
+  "runID": "run-20261220-042447",
+  "namespace": "default",
+  "pcsCount": 1,
+  "groveImage": "registry:5001/grove-operator:E2E_TESTS@sha256:4095abced0241a1fb7204820f1d7895dec8d4b099b224e6c38c8355dd739e777",
+  "phases": [
+    {
+      "name": "operator-baseline",
+      "startTime": "2026-12-20T04:24:47.940046956Z",
+      "endTime": "2026-12-20T04:24:47.942282476Z",
+      "durationFromTestStartSeconds": 0.000041969,
+      "milestones": []
+    },
+    {
+      "name": "deploy",
+      "startTime": "2026-12-20T04:24:47.942308364Z",
+      "endTime": "2026-12-20T04:25:17.035209574Z",
+      "durationFromTestStartSeconds": 0.002303388,
+      "milestones": [
+        {
+          "name": "initial-pods-created",
+          "timestamp": "2026-12-20T04:24:56.435363816Z",
+          "durationFromPhaseStartSeconds": 8.493055451
+        },
+        {
+          "name": "initial-pods-ready",
+          "timestamp": "2026-12-20T04:25:17.035160091Z",
+          "durationFromPhaseStartSeconds": 29.092851727
+        }
+      ]
+    },
+    {
+      "name": "scale-up",
+      "startTime": "2026-12-20T04:25:17.035236524Z",
+      "endTime": "2026-12-20T04:25:54.175741279Z",
+      "durationFromTestStartSeconds": 29.095231547,
+      "milestones": [
+        {
+          "name": "all-pods-created",
+          "timestamp": "2026-12-20T04:25:26.914729536Z",
+          "durationFromPhaseStartSeconds": 9.879493022
+        },
+        {
+          "name": "all-pods-ready",
+          "timestamp": "2026-12-20T04:25:54.175692698Z",
+          "durationFromPhaseStartSeconds": 37.140456164
+        }
+      ]
+    },
+    {
+      "name": "final-check",
+      "startTime": "2026-12-20T04:25:54.175767107Z",
+      "endTime": "2026-12-20T04:25:58.650038129Z",
+      "durationFromTestStartSeconds": 66.23576212,
+      "milestones": []
+    },
+    {
+      "name": "delete",
+      "startTime": "2026-12-20T04:25:58.650062004Z",
+      "endTime": "2026-12-20T04:25:58.756360757Z",
+      "durationFromTestStartSeconds": 70.710057017,
+      "milestones": [
+        {
+          "name": "pcs-deleted",
+          "timestamp": "2026-12-20T04:25:58.756313339Z",
+          "durationFromPhaseStartSeconds": 0.106251335
+        }
+      ]
+    }
+  ],
+  "testDurationSeconds": 70.816369626,
+  "k8sClient": {
+    "qps": 100,
+    "burst": 150
+  },
+  "controllerMaxReconcile": {
+    "podCliqueSet": 20,
+    "podCliqueScalingGroup": 20,
+    "podClique": 20
+  }
+}

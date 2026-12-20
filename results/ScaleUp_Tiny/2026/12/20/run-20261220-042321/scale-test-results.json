@@ -1,0 +1,71 @@
+{
+  "testName": "ScaleUp_Tiny",
+  "runID": "run-20261220-042321",
+  "namespace": "default",
+  "pcsCount": 1,
+  "groveImage": "registry:5001/grove-operator:E2E_TESTS@sha256:4095abced0241a1fb7204820f1d7895dec8d4b099b224e6c38c8355dd739e777",
+  "phases": [
+    {
+      "name": "operator-baseline",
+      "startTime": "2026-12-20T04:23:21.203829045Z",
+      "endTime": "2026-12-20T04:23:21.206135147Z",
+      "durationFromTestStartSeconds": 0.000040746,
+      "milestones": []
+    },
+    {
+      "name": "deploy",
+      "startTime": "2026-12-20T04:23:21.206159432Z",
+      "endTime": "2026-12-20T04:23:21.215121372Z",
+      "durationFromTestStartSeconds": 0.002371133,
+      "milestones": []
+    },
+    {
+      "name": "scale-up",
+      "startTime": "2026-12-20T04:23:21.215147882Z",
+      "endTime": "2026-12-20T04:23:22.785663587Z",
+      "durationFromTestStartSeconds": 0.011359583,
+      "milestones": [
+        {
+          "name": "all-pods-created",
+          "timestamp": "2026-12-20T04:23:22.492620537Z",
+          "durationFromPhaseStartSeconds": 1.277472645
+        },
+        {
+          "name": "all-pods-ready",
+          "timestamp": "2026-12-20T04:23:22.785620026Z",
+          "durationFromPhaseStartSeconds": 1.570472144
+        }
+      ]
+    },
+    {
+      "name": "final-check",
+      "startTime": "2026-12-20T04:23:22.785695086Z",
+      "endTime": "2026-12-20T04:23:28.90779358Z",
+      "durationFromTestStartSeconds": 1.581906777,
+      "milestones": []
+    },
+    {
+      "name": "delete",
+      "startTime": "2026-12-20T04:23:28.907819157Z",
+      "endTime": "2026-12-20T04:23:29.015219124Z",
+      "durationFromTestStartSeconds": 7.704030858,
+      "milestones": [
+        {
+          "name": "pcs-deleted",
+          "timestamp": "2026-12-20T04:23:29.015167929Z",
+          "durationFromPhaseStartSeconds": 0.107348771
+        }
+      ]
+    }
+  ],
+  "testDurationSeconds": 7.811449129,
+  "k8sClient": {
+    "qps": 100,
+    "burst": 150
+  },
+  "controllerMaxReconcile": {
+    "podCliqueSet": 20,
+    "podCliqueScalingGroup": 20,
+    "podClique": 20
+  }
+}
