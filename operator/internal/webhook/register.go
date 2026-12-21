@@ -41,32 +41,32 @@ func Register(mgr manager.Manager, operatorCfg *configv1beta1.OperatorConfigurat
 	}
 	slog.Info("Registering webhook with manager", "handler", conversion.Name)
 	if err := conversion.Register(mgr); err != nil {
-		return fmt.Errorf("failed adding %s webhook handler: %v", conversion.Name, err)
+		return fmt.Errorf("failed adding %s webhook handler: %w", conversion.Name, err)
 	}
 	defaultingWebhook := defaulting.NewHandler(mgr)
 	slog.Info("Registering webhook with manager", "handler", defaulting.Name)
 	if err := defaultingWebhook.RegisterWithManager(mgr); err != nil {
-		return fmt.Errorf("failed adding %s webhook handler: %v", defaulting.Name, err)
+		return fmt.Errorf("failed adding %s webhook handler: %w", defaulting.Name, err)
 	}
 	pcsValidatingWebhook := pcsvalidation.NewHandler(mgr, operatorCfg, schedRegistry)
 	slog.Info("Registering webhook with manager", "handler", pcsvalidation.Name)
 	if err := pcsValidatingWebhook.RegisterWithManager(mgr); err != nil {
-		return fmt.Errorf("failed adding %s webhook handler: %v", pcsvalidation.Name, err)
+		return fmt.Errorf("failed adding %s webhook handler: %w", pcsvalidation.Name, err)
 	}
 	ctValidatingWebhook := ctvalidation.NewHandler(mgr, schedRegistry)
 	slog.Info("Registering webhook with manager", "handler", ctvalidation.Name)
 	if err := ctValidatingWebhook.RegisterWithManager(mgr); err != nil {
-		return fmt.Errorf("failed adding %s webhook handler: %v", ctvalidation.Name, err)
+		return fmt.Errorf("failed adding %s webhook handler: %w", ctvalidation.Name, err)
 	}
 	pclqValidatingWebhook := pclqvalidation.NewHandler(mgr, schedRegistry)
 	slog.Info("Registering webhook with manager", "handler", pclqvalidation.Name)
 	if err := pclqValidatingWebhook.RegisterWithManager(mgr); err != nil {
-		return fmt.Errorf("failed adding %s webhook handler: %v", pclqvalidation.Name, err)
+		return fmt.Errorf("failed adding %s webhook handler: %w", pclqvalidation.Name, err)
 	}
 	pcsgValidatingWebhook := pcsgvalidation.NewHandler(mgr)
 	slog.Info("Registering webhook with manager", "handler", pcsgvalidation.Name)
 	if err := pcsgValidatingWebhook.RegisterWithManager(mgr); err != nil {
-		return fmt.Errorf("failed adding %s webhook handler: %v", pcsgvalidation.Name, err)
+		return fmt.Errorf("failed adding %s webhook handler: %w", pcsgvalidation.Name, err)
 	}
 	if operatorCfg.Authorizer.Enabled {
 		serviceAccountName, ok := os.LookupEnv(constants.EnvVarServiceAccountName)
@@ -81,7 +81,7 @@ func Register(mgr manager.Manager, operatorCfg *configv1beta1.OperatorConfigurat
 		authorizerWebhook := authorization.NewHandler(mgr, operatorCfg.Authorizer, reconcilerServiceAccountUserName)
 		slog.Info("Registering webhook with manager", "handler", authorization.Name)
 		if err := authorizerWebhook.RegisterWithManager(mgr); err != nil {
-			return fmt.Errorf("failed adding %s webhook handler: %v", authorization.Name, err)
+			return fmt.Errorf("failed adding %s webhook handler: %w", authorization.Name, err)
 		}
 	}
 	return nil
