@@ -1302,6 +1302,7 @@ func TestBuildResource_DoesNotWriteStartsAfter(t *testing.T) {
 }
 
 func getExistingPodCliques(t *testing.T, cl client.Client, pcsObjMeta metav1.ObjectMeta) []grovecorev1beta1.PodClique {
+	t.Helper()
 	podCliqueList := &grovecorev1beta1.PodCliqueList{}
 	assert.NoError(t, cl.List(context.Background(), podCliqueList, client.InNamespace(pcsObjMeta.Namespace), client.MatchingLabels(getPodCliqueSelectorLabels(pcsObjMeta))))
 	return podCliqueList.Items
