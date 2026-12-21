@@ -287,7 +287,7 @@ func getPCSGPodIndexOffset(ss *syncSnapshot, pcsgReplicaIndex int, cliqueName st
 			return offset, nil
 		}
 
-		replicas := int32(0)
+		var replicas int32
 		pclqName := apicommon.GeneratePodCliqueName(apicommon.ResourceNameReplica{Name: ss.pcsg.Name, Replica: pcsgReplicaIndex}, memberCliqueName)
 		if existingPCLQ, ok := lo.Find(ss.existingPCLQs, func(pclq grovecorev1beta1.PodClique) bool {
 			return pclq.Name == pclqName
