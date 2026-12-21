@@ -104,10 +104,20 @@ func TestValidateQueueExistsAndIsOpen(t *testing.T) {
 		assert.Contains(t, err.Error(), "does not exist")
 	})
 
-	t.Run("queue not open", func(t *testing.T) {
-		cl := schedulertest.NewVolcanoClient(t, makeQueue("gpu-training", "Closed"))
-		err := validateQueueExistsAndIsOpen(context.Background(), cl, "gpu-training")
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "is not Open")
-	})
+	for _, tt := range []struct {
+		name    string
+		state   volcanov1beta1.QueueState
+		wantErr string
+	}{
+		{name: "closed queue", state: volcanov1beta1.QueueStateClosed, wantErr: `volcano queue "gpu-training" is not Open (state: "Closed")`},
+		{name: "closing queue", state: volcanov1beta1.QueueStateClosing, wantErr: `volcano queue "gpu-training" is not Open (state: "Closing")`},
+		{name: "unknown queue state", state: volcanov1beta1.QueueStateUnknown, wantErr: `volcano queue "gpu-training" is not Open (state: "Unknown")`},
+		{name: "queue state not reported yet", state: "", wantErr: `volcano queue "gpu-training" is not Open (state: "")`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cl := schedulertest.NewVolcanoClient(t, makeQueue("gpu-training", tt.state))
+			err := validateQueueExistsAndIsOpen(context.Background(), cl, "gpu-training")
+			require.EqualError(t, err, tt.wantErr)
+		})
+	}
 }
