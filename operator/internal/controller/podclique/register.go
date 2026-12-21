@@ -214,6 +214,11 @@ func mapPodCliqueSetToPCLQs() handler.MapFunc {
 			return nil
 		}
 		selectedReplicaIndices := componentutils.PCSReplicaIndicesSelectedForUpdate(pcs)
+		// OnDelete does not select replicas for an automatic rollout.
+		if pcs.Annotations[constants.AnnotationSidecarUpdate] != "" && pcs.Spec.Replicas == 1 &&
+			componentutils.ResolveUpdateStrategyType(pcs) == grovecorev1beta1.OnDeleteStrategy {
+			selectedReplicaIndices = []int32{0}
+		}
 		requests := make([]reconcile.Request, 0)
 		for _, pcsReplicaIndex := range selectedReplicaIndices {
 			pclqFQNs := componentutils.GetPodCliqueFQNsForPCSReplicaNotInPCSG(pcs, int(pcsReplicaIndex))
@@ -228,7 +233,7 @@ func mapPodCliqueSetToPCLQs() handler.MapFunc {
 	}
 }
 
-// podCliqueSetPredicate filters PodCliqueSet events to updates that select a new PCS replica for update.
+// podCliqueSetPredicate watches replica selection and sidecar authorization changes.
 func podCliqueSetPredicate() predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc: func(_ event.CreateEvent) bool { return false },
@@ -239,7 +244,8 @@ func podCliqueSetPredicate() predicate.Predicate {
 			if !okOld || !okNew {
 				return false
 			}
-			return componentutils.HasNewPCSReplicaIndicesSelectedForUpdate(oldPCS, newPCS)
+			return oldPCS.Annotations[constants.AnnotationSidecarUpdate] != newPCS.Annotations[constants.AnnotationSidecarUpdate] ||
+				componentutils.HasNewPCSReplicaIndicesSelectedForUpdate(oldPCS, newPCS)
 		},
 		GenericFunc: func(_ event.GenericEvent) bool { return false },
 	}

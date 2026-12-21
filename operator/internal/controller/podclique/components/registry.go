@@ -30,7 +30,7 @@ import (
 func CreateOperatorRegistry(mgr manager.Manager, eventRecorder record.EventRecorder, expectationsStore *expect.ExpectationsStore, schedRegistry scheduler.Registry) (component.OperatorRegistry[v1beta1.PodClique, component.EmptyState, component.NoResult], error) {
 	reg := component.NewOperatorRegistry[v1beta1.PodClique, component.EmptyState, component.NoResult]()
 	reg.Register(component.KindResourceClaim, pclqresourceclaim.New(mgr.GetClient(), mgr.GetScheme()), component.AsReplicaScoped())
-	podOperator, err := pod.New(mgr.GetClient(), mgr.GetScheme(), eventRecorder, expectationsStore, schedRegistry)
+	podOperator, err := pod.New(mgr.GetClient(), mgr.GetAPIReader(), mgr.GetScheme(), eventRecorder, expectationsStore, schedRegistry)
 	if err != nil {
 		return nil, err
 	}

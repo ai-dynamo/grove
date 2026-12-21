@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
+	"github.com/ai-dynamo/grove/operator/api/common/constants"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/internal/controller/podclique/expectations"
 	"github.com/ai-dynamo/grove/operator/internal/expect"
@@ -508,4 +509,16 @@ func TestMapPodGangMapToPCLQs(t *testing.T) {
 		{NamespacedName: types.NamespacedName{Namespace: ns, Name: "pcs-0-backend"}},
 	}
 	assert.ElementsMatch(t, expected, actual)
+}
+
+func TestSidecarAuthorizationWatch(t *testing.T) {
+	pcs := testutils.NewPodCliqueSetBuilder("pcs", "default", "uid").WithReplicas(1).WithStandaloneClique("worker").Build()
+	pcs.Spec.UpdateStrategy = &grovecorev1beta1.PodCliqueSetUpdateStrategy{Type: grovecorev1beta1.OnDeleteStrategy}
+	next := pcs.DeepCopy()
+	next.Annotations = map[string]string{constants.AnnotationSidecarUpdate: "request"}
+	pred := podCliqueSetPredicate()
+	require.True(t, pred.Update(event.UpdateEvent{ObjectOld: pcs, ObjectNew: next}))
+	require.True(t, pred.Update(event.UpdateEvent{ObjectOld: next, ObjectNew: pcs}))
+	require.False(t, pred.Update(event.UpdateEvent{ObjectOld: next, ObjectNew: next.DeepCopy()}))
+	require.Equal(t, []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: "default", Name: "pcs-0-worker"}}}, mapPodCliqueSetToPCLQs()(t.Context(), next))
 }
