@@ -21,6 +21,7 @@ import (
 	"strings"
 
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
+	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
 )
 
 // revisionPayload is the versioned template snapshot stored in ControllerRevision.Data.
@@ -48,8 +49,8 @@ func DecodeTemplate(data []byte) (*grovecorev1beta1.PodCliqueSetTemplateSpec, er
 }
 
 // NormalizeTemplate returns a canonical deep copy of template for deterministic encoding and semantic comparison.
-// All fields of PodCliqueSetTemplateSpec are preserved. Cliques are sorted by name only when StartupType is
-// nil or CliqueStartupTypeAnyOrder; InOrder and Explicit preserve clique order because startup chains depend on it.
+// All fields of PodCliqueSetTemplateSpec are preserved. Cliques are sorted by name only when their order is not
+// part of the startup order, see StartupOrdering.FixesCliqueOrder.
 // PodCliqueScalingGroupConfigs are sorted by name so slice order does not produce different revisions.
 // PodCliqueSet metadata.labels and metadata.annotations are outside spec.template and are not included in the
 // revision snapshot.
@@ -58,7 +59,7 @@ func NormalizeTemplate(template *grovecorev1beta1.PodCliqueSetTemplateSpec) *gro
 	normalized.Cliques = slices.DeleteFunc(normalized.Cliques, func(clique *grovecorev1beta1.PodCliqueTemplateSpec) bool {
 		return clique == nil
 	})
-	if normalized.StartupType == nil || *normalized.StartupType == grovecorev1beta1.CliqueStartupTypeAnyOrder {
+	if !componentutils.StartupOrderingFor(normalized.StartupType).FixesCliqueOrder() {
 		slices.SortFunc(normalized.Cliques, func(a, b *grovecorev1beta1.PodCliqueTemplateSpec) int {
 			return strings.Compare(a.Name, b.Name)
 		})

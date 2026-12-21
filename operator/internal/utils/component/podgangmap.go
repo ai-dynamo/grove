@@ -376,9 +376,8 @@ func EpochByAnchorPodGangName(entries []grovecorev1beta1.PodGangEntry, rnr apico
 }
 
 // StartupDependencyCliqueNames returns the parent clique names the given clique must start after.
-// The list of dependencies for the given clique is derived from the PodCliqueSet's immutable startup configuration.
-//   - For CliqueStartupTypeInOrder: it is the preceding clique in the template order (none for the first clique).
-//   - For CliqueStartupTypeExplicit: it is that clique template's declared StartsAfter.
+// The list of dependencies for the given clique is derived from the PodCliqueSet's immutable startup configuration,
+// see StartupOrdering.DependencyNames.
 //
 // An error is returned when the startup type is unset or the clique name is not present in the PodCliqueSet template.
 func StartupDependencyCliqueNames(pcs *grovecorev1beta1.PodCliqueSet, cliqueName string) ([]string, error) {
@@ -392,17 +391,7 @@ func StartupDependencyCliqueNames(pcs *grovecorev1beta1.PodCliqueSet, cliqueName
 	if cliqueIndex < 0 {
 		return nil, fmt.Errorf("clique %q is not present in PodCliqueSet %q template", cliqueName, pcs.Name)
 	}
-	switch *startupType {
-	case grovecorev1beta1.CliqueStartupTypeInOrder:
-		if cliqueIndex == 0 {
-			return nil, nil
-		}
-		return []string{pcs.Spec.Template.Cliques[cliqueIndex-1].Name}, nil
-	case grovecorev1beta1.CliqueStartupTypeExplicit:
-		return pcs.Spec.Template.Cliques[cliqueIndex].Spec.StartsAfter, nil
-	default:
-		return nil, nil
-	}
+	return StartupOrderingFor(startupType).DependencyNames(pcs.Spec.Template.Cliques, cliqueIndex), nil
 }
 
 // StartupDependencyTarget is one init-container wait target. It contains the fully qualified name of a parent PodClique
