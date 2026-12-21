@@ -456,7 +456,7 @@ func (r _resource) gatherStandalonePodCounts(ctx context.Context, pcs *grovecore
 		newNotReadyByPCLQ:     make(map[string]int32, len(standalonePCLQByComponent)),
 	}
 	for cliqueName, pclq := range standalonePCLQByComponent {
-		pods, err := componentutils.GetPCLQPods(ctx, r.client, pcs.Name, &pclq)
+		pods, err := componentutils.GetPCLQPods(ctx, r.client, &pclq)
 		if err != nil {
 			return standalonePCLQPodCounts{}, groveerr.WrapError(err, errCodeListPods, component.OperationSync,
 				fmt.Sprintf("could not list Pods for standalone PodClique %q under coherent update", cliqueName))
