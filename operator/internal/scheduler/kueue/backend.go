@@ -478,9 +478,6 @@ func (b *schedulerBackend) PreparePod(pod *corev1.Pod) error {
 	}
 
 	pod.Spec.SchedulerName = b.config.UnderlyingSchedulerName
-	if pod.Labels == nil {
-		pod.Labels = make(map[string]string)
-	}
 	if pod.Annotations == nil {
 		pod.Annotations = make(map[string]string)
 	}

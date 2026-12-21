@@ -73,6 +73,7 @@ const (
 	labelKeyNodePoolName   = "kai.scheduler/node-pool"
 	annotationKeySkipPGR   = "kai.scheduler/skip-podgrouper"
 	annotationValSkipPGR   = "true"
+	annotationKeyTopology  = "kai.scheduler/topology"
 	annotationPodGroup     = "pod-group-name"
 	labelSubGroup          = "kai.scheduler/subgroup-name"
 	podGangFinalizer       = "kai.scheduler/pcs-replica-podgroup"
@@ -300,9 +301,6 @@ func (b *schedulerBackend) PreparePod(pod *corev1.Pod) error {
 	if pod.Annotations == nil {
 		pod.Annotations = map[string]string{}
 	}
-	if pod.Labels == nil {
-		pod.Labels = map[string]string{}
-	}
 	pod.Annotations[annotationKeySkipPGR] = annotationValSkipPGR
 	pod.Annotations[annotationPodGroup] = replicaPodGroupName(pcsName, pcsReplicaIndex)
 	pod.Labels[labelSubGroup] = names.podGroupLeaf(subGroupName)
@@ -362,7 +360,7 @@ func getTopologyName(podGang *groveschedulerv1alpha1.PodGang) string {
 		return topologyName
 	}
 	// Backward compatibility with KAI annotation key.
-	return podGang.Annotations["kai.scheduler/topology"]
+	return podGang.Annotations[annotationKeyTopology]
 }
 
 // resolveTopologyName resolves the KAI-facing topology resource name for a ClusterTopologyBinding.
