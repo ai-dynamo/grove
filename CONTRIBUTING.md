@@ -60,6 +60,11 @@ You must use your real name (sorry, no pseudonyms or anonymous contributions).
 If you set your `user.name` and `user.email` using git config, you can sign
 your commit automatically with `git commit -s`.
 
+## Development Environment
+
+Follow [Set Up a Development Environment](docs/quickstart/development-environment.md) to build Grove and run it on a local cluster.
+To let a coding agent do the setup, use the [agent setup prompt](docs/quickstart/agent-setup-prompt.md).
+
 ## Local Git Hooks
 
 This repository includes tracked hooks for local validation. Install them once

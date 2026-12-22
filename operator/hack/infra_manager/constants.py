@@ -173,6 +173,9 @@ HELM_KEY_SCHEDULER_PROFILES_WITH_KUEUE = (
     "config.scheduler.profiles[0].name=default-scheduler",
     "config.scheduler.profiles[1].name=kai-scheduler",
     "config.scheduler.profiles[2].name=kueue",
+    # Test_Kueue14 checks topology groups. No other Kueue scenario sets a PodCliqueScalingGroup
+    # topology constraint, so turning this on neither changes nor rejects their Workloads.
+    "config.scheduler.profiles[2].config.enablePodSetGroupTopology=true",
 )
 
 # -- K3d cluster defaults --

@@ -31,6 +31,7 @@ import (
 	"github.com/samber/lo"
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1validation "k8s.io/apimachinery/pkg/apis/meta/v1/validation"
@@ -97,6 +98,9 @@ func (v *pcsValidator) validatePodCliqueSetSpec(fldPath *field.Path) ([]string, 
 	allErrs := field.ErrorList{}
 
 	allErrs = append(allErrs, apivalidation.ValidateNonnegativeField(int64(v.pcs.Spec.Replicas), fldPath.Child("replicas"))...)
+	if v.pcs.Spec.RevisionHistoryLimit != nil {
+		allErrs = append(allErrs, apivalidation.ValidateNonnegativeField(int64(*v.pcs.Spec.RevisionHistoryLimit), fldPath.Child("revisionHistoryLimit"))...)
+	}
 	warnings, errs := v.validatePodCliqueSetTemplateSpec(fldPath.Child("template"))
 	if len(errs) != 0 {
 		allErrs = append(allErrs, errs...)
@@ -250,7 +254,9 @@ func (v *pcsValidator) validatePodCliqueTemplates(fldPath *field.Path) ([]string
 	var warnings []string
 	cliqueTemplateSpecs := v.pcs.Spec.Template.Cliques
 	if len(cliqueTemplateSpecs) == 0 {
+		// Nothing to validate if cliqueTemplateSpecs is empty
 		allErrs = append(allErrs, field.Required(fldPath, "at least one PodClique must be defined"))
+		return warnings, allErrs
 	}
 
 	// Get all clique names that belong to scaling groups.
@@ -303,6 +309,11 @@ func (v *pcsValidator) validateSchedulerNames(schedulerNames []string, fldPath *
 	}))
 	if len(uniqueSchedulerNames) > 1 {
 		allErrs = append(allErrs, field.Invalid(specPath, strings.Join(uniqueSchedulerNames, ", "), "the schedulerName for all pods have to be the same"))
+	}
+
+	if len(uniqueSchedulerNames) == 0 {
+		// An empty uniqueSchedulerNames implies an empty pcs.Spec.Template.Cliques
+		return allErrs
 	}
 
 	// Check-2: Validate that the resolved scheduler is enabled.
@@ -401,6 +412,13 @@ func (v *pcsValidator) validatePodCliqueScalingGroupConfigs(fldPath *field.Path)
 			}
 		}
 
+		// validate ScaleConfig.MaxReplicas >= Replicas
+		if scalingGroupConfig.ScaleConfig != nil && scalingGroupConfig.Replicas != nil {
+			if scalingGroupConfig.ScaleConfig.MaxReplicas < *scalingGroupConfig.Replicas {
+				allErrs = append(allErrs, field.Invalid(fldPath.Index(i).Child("scaleConfig", "maxReplicas"), scalingGroupConfig.ScaleConfig.MaxReplicas, "scaleConfig.maxReplicas must be greater than or equal to replicas"))
+			}
+		}
+
 		// validate RollingUpdate against the active update strategy.
 		allErrs = append(allErrs, v.validateRollingUpdateConfiguration(scalingGroupConfig.RollingUpdate, ptr.Deref(scalingGroupConfig.MinAvailable, 1), fldPath.Index(i).Child("rollingUpdate"))...)
 
@@ -421,7 +439,55 @@ func (v *pcsValidator) validatePodCliqueScalingGroupConfigs(fldPath *field.Path)
 		}
 	}
 
+	// On update, validatePodCliqueSetTemplateSpecUpdate checks this against the old PodCliqueSet instead.
+	if v.operation == admissionv1.Create {
+		allErrs = append(allErrs, validateHPANameCollisions(v.pcs, nil, fldPath)...)
+	}
+
 	return allErrs
+}
+
+// validateHPANameCollisions rejects a PodCliqueScalingGroup that sets scaleConfig and has the same name as a PodClique
+// that also sets scaleConfig. The operator names the HorizontalPodAutoscaler of both <pcs>-<replica>-<name>, so the two
+// would overwrite each other's scale target on every sync, and only the one written last would be autoscaled.
+// If oldPCS is set, a collision that oldPCS already had is not reported, so that a PodCliqueSet admitted before this
+// check can still be updated, for example to remove one of the two scaleConfigs.
+func validateHPANameCollisions(pcs, oldPCS *grovecorev1beta1.PodCliqueSet, fldPath *field.Path) field.ErrorList {
+	allErrs := field.ErrorList{}
+	collisions := hpaNameCollisions(pcs)
+	if collisions.Len() == 0 {
+		return allErrs
+	}
+	alreadyColliding := sets.New[string]()
+	if oldPCS != nil {
+		alreadyColliding = hpaNameCollisions(oldPCS)
+	}
+	for i, scalingGroupConfig := range pcs.Spec.Template.PodCliqueScalingGroupConfigs {
+		if !collisions.Has(scalingGroupConfig.Name) || alreadyColliding.Has(scalingGroupConfig.Name) {
+			continue
+		}
+		allErrs = append(allErrs, field.Invalid(fldPath.Index(i).Child("name"), scalingGroupConfig.Name,
+			fmt.Sprintf("a PodClique with the same name also sets scaleConfig, and both would use the HorizontalPodAutoscaler %s-<replica>-%s; rename one of them or remove one of the scaleConfigs",
+				pcs.Name, scalingGroupConfig.Name)))
+	}
+	return allErrs
+}
+
+// hpaNameCollisions returns the names that both an autoscaled PodClique and an autoscaled PodCliqueScalingGroup of pcs use.
+func hpaNameCollisions(pcs *grovecorev1beta1.PodCliqueSet) sets.Set[string] {
+	autoscaledCliqueNames := sets.New[string]()
+	for _, cliqueTemplateSpec := range pcs.Spec.Template.Cliques {
+		if cliqueTemplateSpec != nil && cliqueTemplateSpec.Spec.ScaleConfig != nil {
+			autoscaledCliqueNames.Insert(cliqueTemplateSpec.Name)
+		}
+	}
+	collisions := sets.New[string]()
+	for _, scalingGroupConfig := range pcs.Spec.Template.PodCliqueScalingGroupConfigs {
+		if scalingGroupConfig.ScaleConfig != nil && autoscaledCliqueNames.Has(scalingGroupConfig.Name) {
+			collisions.Insert(scalingGroupConfig.Name)
+		}
+	}
+	return collisions
 }
 
 // validateTerminationDelay validates that terminationDelay is set and greater than zero.
@@ -646,9 +712,9 @@ func validateScaleConfig(scaleConfig *grovecorev1beta1.AutoScalingConfig, minAva
 		if *scaleConfig.MinReplicas < minAvailable {
 			allErrs = append(allErrs, field.Invalid(fldPath.Child("minReplicas"), *scaleConfig.MinReplicas, "must be greater than or equal to podCliqueSpec.minAvailable"))
 		}
-	}
-	if scaleConfig.MaxReplicas < *scaleConfig.MinReplicas {
-		allErrs = append(allErrs, field.Invalid(fldPath.Child("maxReplicas"), scaleConfig.MaxReplicas, "must be greater than or equal to podCliqueSpec.minReplicas"))
+		if scaleConfig.MaxReplicas < *scaleConfig.MinReplicas {
+			allErrs = append(allErrs, field.Invalid(fldPath.Child("maxReplicas"), scaleConfig.MaxReplicas, "must be greater than or equal to podCliqueSpec.minReplicas"))
+		}
 	}
 	return allErrs
 }
@@ -732,9 +798,11 @@ func (v *pcsValidator) validatePodCliqueSetSpecUpdate(oldPCS *grovecorev1beta1.P
 func (v *pcsValidator) validatePodCliqueSetTemplateSpecUpdate(oldPCS *grovecorev1beta1.PodCliqueSet, fldPath *field.Path) field.ErrorList {
 	allErrs := field.ErrorList{}
 
-	allErrs = append(allErrs, v.validatePodCliqueUpdate(oldPCS.Spec.Template.Cliques, fldPath.Child("cliques"))...)
+	allErrs = append(allErrs, v.validatePodTemplateUpdatesDuringReplicaRecreation(oldPCS, fldPath)...)
+	allErrs = append(allErrs, v.validatePodCliqueUpdate(oldPCS, fldPath.Child("cliques"))...)
 	allErrs = append(allErrs, apivalidation.ValidateImmutableField(v.pcs.Spec.Template.StartupType, oldPCS.Spec.Template.StartupType, fldPath.Child("cliqueStartupType"))...)
-	allErrs = append(allErrs, v.validatePodCliqueScalingGroupConfigsUpdate(oldPCS.Spec.Template.PodCliqueScalingGroupConfigs, fldPath.Child("podCliqueScalingGroups"))...)
+	allErrs = append(allErrs, v.validatePodCliqueScalingGroupConfigsUpdate(oldPCS, fldPath.Child("podCliqueScalingGroups"))...)
+	allErrs = append(allErrs, validateHPANameCollisions(v.pcs, oldPCS, fldPath.Child("podCliqueScalingGroups"))...)
 	allErrs = append(allErrs, v.validateTopologyConstraintsUpdate(oldPCS)...)
 	allErrs = append(allErrs, apivalidation.ValidateImmutableField(v.pcs.Spec.Template.ResourceClaimTemplates, oldPCS.Spec.Template.ResourceClaimTemplates, fldPath.Child("resourceClaimTemplates"))...)
 	allErrs = append(allErrs, apivalidation.ValidateImmutableField(v.pcs.Spec.Template.ResourceSharing, oldPCS.Spec.Template.ResourceSharing, fldPath.Child("resourceSharing"))...)
@@ -742,9 +810,44 @@ func (v *pcsValidator) validatePodCliqueSetTemplateSpecUpdate(oldPCS *grovecorev
 	return allErrs
 }
 
-// validatePodCliqueScalingGroupConfigsUpdate validates immutable fields in PodCliqueScalingGroupConfigs.
-func (v *pcsValidator) validatePodCliqueScalingGroupConfigsUpdate(oldConfigs []grovecorev1beta1.PodCliqueScalingGroupConfig, fldPath *field.Path) field.ErrorList {
+// validatePodTemplateUpdatesDuringReplicaRecreation keeps the pod templates fixed until recreation finishes.
+func (v *pcsValidator) validatePodTemplateUpdatesDuringReplicaRecreation(oldPCS *grovecorev1beta1.PodCliqueSet, fldPath *field.Path) field.ErrorList {
+	if !componentutils.IsPCSReplicaRecreationInProgress(oldPCS) {
+		return nil
+	}
+
+	const message = "pod templates cannot be changed while PCS replica recreation is in progress. Retry after recreation completes"
 	allErrs := field.ErrorList{}
+	if v.pcs.Spec.Template.PriorityClassName != oldPCS.Spec.Template.PriorityClassName {
+		allErrs = append(allErrs, field.Forbidden(fldPath.Child("priorityClassName"), message))
+	}
+	for i, clique := range v.pcs.Spec.Template.Cliques {
+		oldClique := componentutils.FindPodCliqueTemplateSpecByName(oldPCS, clique.Name)
+		if oldClique == nil {
+			// Clique composition changes are rejected by validatePodCliqueUpdate.
+			continue
+		}
+		cliqueFldPath := fldPath.Child("cliques").Index(i)
+		newPodSpec, oldPodSpec := clique.Spec.PodSpec, oldClique.Spec.PodSpec
+		// The PCS priority class overrides the value in each clique's PodSpec.
+		newPodSpec.PriorityClassName, oldPodSpec.PriorityClassName = "", ""
+		if !apiequality.Semantic.DeepEqual(newPodSpec, oldPodSpec) {
+			allErrs = append(allErrs, field.Forbidden(cliqueFldPath.Child("spec", "podSpec"), message))
+		}
+		if !apiequality.Semantic.DeepEqual(clique.Labels, oldClique.Labels) {
+			allErrs = append(allErrs, field.Forbidden(cliqueFldPath.Child("labels"), message))
+		}
+		if !apiequality.Semantic.DeepEqual(clique.Annotations, oldClique.Annotations) {
+			allErrs = append(allErrs, field.Forbidden(cliqueFldPath.Child("annotations"), message))
+		}
+	}
+	return allErrs
+}
+
+// validatePodCliqueScalingGroupConfigsUpdate validates immutable fields in PodCliqueScalingGroupConfigs.
+func (v *pcsValidator) validatePodCliqueScalingGroupConfigsUpdate(oldPCS *grovecorev1beta1.PodCliqueSet, fldPath *field.Path) field.ErrorList {
+	allErrs := field.ErrorList{}
+	oldConfigs := oldPCS.Spec.Template.PodCliqueScalingGroupConfigs
 	newConfigs := v.pcs.Spec.Template.PodCliqueScalingGroupConfigs
 	// Validate that scaling group composition hasn't changed
 	if len(newConfigs) != len(oldConfigs) {
@@ -758,17 +861,23 @@ func (v *pcsValidator) validatePodCliqueScalingGroupConfigsUpdate(oldConfigs []g
 	})
 
 	// Validate each new config against its corresponding old config by name
-	for _, newConfig := range newConfigs {
+	for newConfigIndex, newConfig := range newConfigs {
 		oldConfig, exists := oldConfigMap[newConfig.Name]
 		if !exists {
 			allErrs = append(allErrs, field.Forbidden(fldPath.Child("name"), fmt.Sprintf("not allowed to change scaling group composition, new scaling group name '%s' is not allowed", newConfig.Name)))
 			continue
 		}
 
+		oldMinAvailable := ptr.Deref(oldConfig.MinAvailable, int32(1))
+		newMinAvailable := ptr.Deref(newConfig.MinAvailable, int32(1))
+		allErrs = append(allErrs, validateMinAvailableUpdate(
+			oldPCS, oldMinAvailable, newMinAvailable,
+			fldPath.Index(newConfigIndex).Child("minAvailable"),
+		)...)
+
 		// Validate immutable fields
 		configFldPath := fldPath
 		allErrs = append(allErrs, apivalidation.ValidateImmutableField(newConfig.CliqueNames, oldConfig.CliqueNames, configFldPath.Child("cliqueNames"))...)
-		allErrs = append(allErrs, apivalidation.ValidateImmutableField(newConfig.MinAvailable, oldConfig.MinAvailable, configFldPath.Child("minAvailable"))...)
 		allErrs = append(allErrs, apivalidation.ValidateImmutableField(newConfig.ResourceSharing, oldConfig.ResourceSharing, configFldPath.Child("resourceSharing"))...)
 	}
 
@@ -1038,8 +1147,9 @@ func requiresOrderValidation(startupType *grovecorev1beta1.CliqueStartupType) bo
 }
 
 // validatePodCliqueUpdate validates that PodClique updates maintain composition, order (when required), and immutable fields.
-func (v *pcsValidator) validatePodCliqueUpdate(oldCliques []*grovecorev1beta1.PodCliqueTemplateSpec, fldPath *field.Path) field.ErrorList {
+func (v *pcsValidator) validatePodCliqueUpdate(oldPCS *grovecorev1beta1.PodCliqueSet, fldPath *field.Path) field.ErrorList {
 	allErrs := field.ErrorList{}
+	oldCliques := oldPCS.Spec.Template.Cliques
 	newCliques := v.pcs.Spec.Template.Cliques
 	if len(newCliques) != len(oldCliques) {
 		allErrs = append(allErrs, field.Forbidden(fldPath, "not allowed to change clique composition"))
@@ -1071,16 +1181,37 @@ func (v *pcsValidator) validatePodCliqueUpdate(oldCliques []*grovecorev1beta1.Po
 					oldIndexCliqueTuple.B.Name, newCliqueIndex, newClique.Name)))
 		}
 
+		oldClique := oldIndexCliqueTuple.B
+		oldMinAvailable := ptr.Deref(oldClique.Spec.MinAvailable, oldClique.Spec.Replicas)
+		newMinAvailable := ptr.Deref(newClique.Spec.MinAvailable, newClique.Spec.Replicas)
+		allErrs = append(allErrs, validateMinAvailableUpdate(
+			oldPCS, oldMinAvailable, newMinAvailable,
+			fldPath.Index(newCliqueIndex).Child("spec", "minAvailable"),
+		)...)
+
 		// Validate immutable PodClique fields
 		cliqueFldPath := fldPath.Child("spec")
 		allErrs = append(allErrs, apivalidation.ValidateImmutableField(newClique.Spec.RoleName, oldIndexCliqueTuple.B.Spec.RoleName, cliqueFldPath.Child("roleName"))...)
-		allErrs = append(allErrs, apivalidation.ValidateImmutableField(newClique.Spec.MinAvailable, oldIndexCliqueTuple.B.Spec.MinAvailable, cliqueFldPath.Child("minAvailable"))...)
 		allErrs = append(allErrs, apivalidation.ValidateImmutableField(newClique.Spec.StartsAfter, oldIndexCliqueTuple.B.Spec.StartsAfter, cliqueFldPath.Child("startsAfter"))...)
 		allErrs = append(allErrs, apivalidation.ValidateImmutableField(newClique.Spec.PodSpec.SchedulerName, oldIndexCliqueTuple.B.Spec.PodSpec.SchedulerName, cliqueFldPath.Child("podSpec", "schedulerName"))...)
 		allErrs = append(allErrs, apivalidation.ValidateImmutableField(newClique.ResourceSharing, oldIndexCliqueTuple.B.ResourceSharing, fldPath.Index(newCliqueIndex).Child("resourceSharing"))...)
 	}
 
 	return allErrs
+}
+
+// validateMinAvailableUpdate rejects a scheduling change until the old PCS has an
+// initialized applied scheduling baseline.
+func validateMinAvailableUpdate(
+	oldPCS *grovecorev1beta1.PodCliqueSet,
+	oldMinAvailable, newMinAvailable int32,
+	fldPath *field.Path) field.ErrorList {
+	if oldPCS.Status.AppliedSchedulingConfigurationHash != nil || oldMinAvailable == newMinAvailable {
+		return nil
+	}
+	return field.ErrorList{field.Forbidden(
+		fldPath, "scheduling configuration is not initialized yet. Retry after Grove initializes it"),
+	}
 }
 
 // validatePodNameConstraints validates that the names a user picks for a PodCliqueSet, PodCliqueScalingGroup and

@@ -31,6 +31,7 @@ import (
 	"github.com/ai-dynamo/grove/operator/internal/webhook"
 
 	"github.com/go-logr/logr"
+	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -103,6 +104,11 @@ func createManagerOptions(operatorCfg *configv1beta1.OperatorConfiguration) ctrl
 		Scheme:                  groveclientscheme.Scheme,
 		GracefulShutdownTimeout: ptr.To(5 * time.Second),
 		Cache:                   cacheOptions(),
+		// Grove reads its own token Secrets by name. A cached read would make the manager
+		// list and watch every Secret in the cluster and keep their contents in memory.
+		Client: client.Options{
+			Cache: &client.CacheOptions{DisableFor: []client.Object{&corev1.Secret{}}},
+		},
 		Metrics: ctrlmetricsserver.Options{
 			BindAddress: net.JoinHostPort(operatorCfg.Server.Metrics.BindAddress, strconv.Itoa(operatorCfg.Server.Metrics.Port)),
 		},
@@ -151,6 +157,7 @@ func cacheOptions() cache.Options {
 			&rbacv1.Role{}:                           managedByGrove,
 			&rbacv1.RoleBinding{}:                    managedByGrove,
 			&autoscalingv2.HorizontalPodAutoscaler{}: managedByGrove,
+			&appsv1.ControllerRevision{}:             managedByGrove,
 		},
 	}
 }

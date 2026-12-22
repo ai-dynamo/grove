@@ -23,10 +23,11 @@ import (
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/internal/constants"
 	"github.com/ai-dynamo/grove/operator/internal/controller/common/component"
-	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/components/sync"
+	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/sync"
 	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
 	"github.com/ai-dynamo/grove/operator/internal/mnnvl"
 	"github.com/ai-dynamo/grove/operator/internal/utils"
+	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
 	k8sutils "github.com/ai-dynamo/grove/operator/internal/utils/kubernetes"
 
 	"github.com/go-logr/logr"
@@ -36,19 +37,24 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
 const (
-	errSyncComputeDomain   grovecorev1beta1.ErrorCode = "ERR_SYNC_COMPUTEDOMAIN"
-	errDeleteComputeDomain grovecorev1beta1.ErrorCode = "ERR_DELETE_COMPUTEDOMAIN"
-	errListComputeDomain   grovecorev1beta1.ErrorCode = "ERR_LIST_COMPUTEDOMAIN"
+	errCodeListComputeDomains         grovecorev1beta1.ErrorCode = "ERR_LIST_COMPUTEDOMAINS"
+	errCodeDeleteComputeDomains       grovecorev1beta1.ErrorCode = "ERR_DELETE_COMPUTEDOMAINS"
+	errCodeCreateOrPatchComputeDomain grovecorev1beta1.ErrorCode = "ERR_CREATE_OR_PATCH_COMPUTEDOMAIN"
+	errCodeGetPCSReplicaIndex         grovecorev1beta1.ErrorCode = "ERR_GET_PCS_REPLICA_INDEX"
 
 	// labelComponentNameComputeDomain is the component name for ComputeDomain resources.
 	labelComponentNameComputeDomain = "pcs-computedomain"
+)
+
+var (
+	_ component.Operator[grovecorev1beta1.PodCliqueSet, pcssync.State, pcssync.Result] = (*_resource)(nil)
+	_ component.PCSReplicaResourceObserver                                             = (*_resource)(nil)
 )
 
 type _resource struct {
@@ -71,6 +77,16 @@ func (c cdNameInfo) fullName() string {
 	return generateComputeDomainName(c.pcsName, c.replicaIndex, c.groupName)
 }
 
+// New creates a new ComputeDomain operator for managing ComputeDomain resources within PodCliqueSets.
+func New(cl client.Client, scheme *runtime.Scheme, eventRecorder record.EventRecorder, disableSync bool) component.Operator[grovecorev1beta1.PodCliqueSet, pcssync.State, pcssync.Result] {
+	return &_resource{
+		client:        cl,
+		scheme:        scheme,
+		eventRecorder: eventRecorder,
+		disableSync:   disableSync,
+	}
+}
+
 // ShouldRegister reports whether the ComputeDomain component should be registered.
 func ShouldRegister(restMapper meta.RESTMapper, autoMNNVLEnabled bool, logger logr.Logger) bool {
 	if autoMNNVLEnabled {
@@ -90,43 +106,41 @@ func ShouldRegister(restMapper meta.RESTMapper, autoMNNVLEnabled bool, logger lo
 	return true
 }
 
-// New creates a new ComputeDomain operator for managing ComputeDomain resources within PodCliqueSets.
-func New(cl client.Client, scheme *runtime.Scheme, eventRecorder record.EventRecorder, disableSync bool) component.Operator[grovecorev1beta1.PodCliqueSet, pcssync.State, pcssync.Result] {
-	return &_resource{
-		client:        cl,
-		scheme:        scheme,
-		eventRecorder: eventRecorder,
-		disableSync:   disableSync,
-	}
-}
-
 // GetExistingResourceNames returns the names of all existing ComputeDomains owned by the PCS.
-func (r _resource) GetExistingResourceNames(ctx context.Context, logger logr.Logger, pcsObjMeta metav1.ObjectMeta) ([]string, error) {
+func (r _resource) GetExistingResourceNames(
+	ctx context.Context,
+	logger logr.Logger,
+	pcsObjMeta metav1.ObjectMeta,
+) ([]string, error) {
 	logger.Info("Looking for existing ComputeDomains", "pcs", k8sutils.GetObjectKeyFromObjectMeta(pcsObjMeta))
 
 	existingCDs, err := r.listExistingComputeDomains(ctx, pcsObjMeta)
 	if err != nil {
-		return nil, err
-	}
-	return lo.Map(existingCDs, func(cd metav1.PartialObjectMetadata, _ int) string { return cd.Name }), nil
-}
-
-// listExistingComputeDomains lists ComputeDomains controlled by the PCS.
-func (r _resource) listExistingComputeDomains(ctx context.Context, pcsObjMeta metav1.ObjectMeta) ([]metav1.PartialObjectMetadata, error) {
-	existingCDs, err := k8sutils.ListExistingPartialObjectMetadata(ctx,
-		r.client,
-		mnnvl.ComputeDomainGVK,
-		pcsObjMeta,
-		getSelectorLabels(pcsObjMeta.Name))
-	if err != nil {
 		if meta.IsNoMatchError(err) {
 			return nil, nil
 		}
-		return nil, groveerr.WrapError(err,
-			errListComputeDomain,
-			component.OperationGetExistingResourceNames,
-			fmt.Sprintf("Error listing ComputeDomains for PodCliqueSet: %v", k8sutils.GetObjectKeyFromObjectMeta(pcsObjMeta)),
+		return nil, groveerr.WrapError(
+			err, errCodeListComputeDomains, component.OperationGetExistingResourceNames,
+			fmt.Sprintf("failed to list ComputeDomains for PodCliqueSet %v",
+				k8sutils.GetObjectKeyFromObjectMeta(pcsObjMeta)),
 		)
+	}
+	return lo.Map(existingCDs, func(cd metav1.PartialObjectMetadata, _ int) string {
+		return cd.Name
+	}), nil
+}
+
+// listExistingComputeDomains lists ComputeDomains controlled by the PCS.
+func (r _resource) listExistingComputeDomains(
+	ctx context.Context,
+	pcsObjMeta metav1.ObjectMeta,
+) ([]metav1.PartialObjectMetadata, error) {
+	existingCDs, err := k8sutils.ListExistingPartialObjectMetadata(
+		ctx, r.client, mnnvl.ComputeDomainGVK, pcsObjMeta,
+		getSelectorLabels(pcsObjMeta.Name),
+	)
+	if err != nil {
+		return nil, err
 	}
 	return lo.Filter(existingCDs, func(cd metav1.PartialObjectMetadata, _ int) bool {
 		return metav1.IsControlledBy(&cd, &pcsObjMeta)
@@ -143,8 +157,57 @@ func getSelectorLabels(pcsName string) map[string]string {
 	)
 }
 
+// ReplicaIndicesWithRemainingResources returns the requested PCS replica indices
+// with remaining PCS-controlled ComputeDomains, including terminating ones.
+// ComputeDomains do not block replica cleanup when automatic MNNVL management
+// is disabled or the PodCliqueSet requires no MNNVL groups.
+func (r _resource) ReplicaIndicesWithRemainingResources(
+	ctx context.Context,
+	pcs *grovecorev1beta1.PodCliqueSet,
+	pcsReplicaIndices []int,
+) ([]int, error) {
+	// ComputeDomains are intentionally retained when automatic MNNVL management
+	// is disabled or the PCS requires no MNNVL groups. They must not block
+	// replica cleanup in either case.
+	if len(pcsReplicaIndices) == 0 || r.disableSync || len(collectDistinctGroups(pcs)) == 0 {
+		return nil, nil
+	}
+
+	existingCDs, err := r.listExistingComputeDomains(ctx, pcs.ObjectMeta)
+	if err != nil {
+		return nil, groveerr.WrapError(
+			err, errCodeListComputeDomains, component.OperationObservePCSReplicaResources,
+			fmt.Sprintf("failed to list ComputeDomains for PodCliqueSet %v",
+				client.ObjectKeyFromObject(pcs)),
+		)
+	}
+
+	return componentutils.CollectPCSReplicaIndicesWithRemainingResources(
+		pcsReplicaIndices, existingCDs, getPCSReplicaIndexForComputeDomain,
+	)
+}
+
+// getPCSReplicaIndexForComputeDomain resolves the PCS replica index of a ComputeDomain
+// already selected by namespace, labels, and PCS controller UID.
+// Successful resolution returns inScope=true because it belongs to this
+// observation scope; requested-index membership is checked by the collector.
+func getPCSReplicaIndexForComputeDomain(cd *metav1.PartialObjectMetadata) (pcsReplicaIndex int, inScope bool, err error) {
+	pcsReplicaIndex, err = k8sutils.GetPodCliqueSetReplicaIndex(cd.ObjectMeta)
+	if err != nil {
+		return 0, false, groveerr.WrapError(
+			err, errCodeGetPCSReplicaIndex, component.OperationObservePCSReplicaResources,
+			fmt.Sprintf("failed to get PCS replica index from ComputeDomain %v", client.ObjectKeyFromObject(cd)),
+		)
+	}
+	return pcsReplicaIndex, true, nil
+}
+
 // Sync synchronizes ComputeDomain resources for the PodCliqueSet.
-func (r _resource) Sync(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, state *pcssync.State) (pcssync.Result, error) {
+func (r _resource) Sync(
+	ctx context.Context,
+	logger logr.Logger,
+	pcs *grovecorev1beta1.PodCliqueSet,
+	state *pcssync.State) (pcssync.Result, error) {
 	if r.disableSync {
 		return pcssync.Result{}, nil
 	}
@@ -157,25 +220,28 @@ func (r _resource) Sync(ctx context.Context, logger logr.Logger, pcs *grovecorev
 	expectedCDs := computeExpectedComputeDomains(pcs, state.ExpectedReplicaIndices)
 	existingCDs, err := r.listExistingComputeDomains(ctx, pcs.ObjectMeta)
 	if err != nil {
-		return pcssync.Result{}, err
+		return pcssync.Result{}, groveerr.WrapError(
+			err, errCodeListComputeDomains, component.OperationSync,
+			fmt.Sprintf("failed to list ComputeDomains for PodCliqueSet %v", client.ObjectKeyFromObject(pcs)),
+		)
 	}
 	existingCDNames := lo.Map(existingCDs, func(cd metav1.PartialObjectMetadata, _ int) string { return cd.Name })
 	toCreate, toDelete := computeComputeDomainChanges(expectedCDs, existingCDNames)
 
-	replicaIndicesAwaitingResourceCleanup, err := getScaleInPCSReplicaIndicesAwaitingComputeDomainCleanup(existingCDs, state.ScaleInReplicaIndices)
-	if err != nil {
-		return pcssync.Result{}, err
-	}
 	if err := r.triggerDeletionOfComputeDomainsByName(ctx, logger, pcs, toDelete); err != nil {
-		return pcssync.Result{}, err
+		return pcssync.Result{}, groveerr.WrapError(
+			err, errCodeDeleteComputeDomains, component.OperationSync,
+			fmt.Sprintf("failed to delete excess ComputeDomains for PodCliqueSet %v", client.ObjectKeyFromObject(pcs)),
+		)
 	}
 	if err := r.createComputeDomains(ctx, logger, pcs, toCreate); err != nil {
-		return pcssync.Result{}, err
+		return pcssync.Result{}, groveerr.WrapError(
+			err, errCodeCreateOrPatchComputeDomain, component.OperationSync,
+			fmt.Sprintf("failed to create or patch ComputeDomains for PodCliqueSet %v", client.ObjectKeyFromObject(pcs)),
+		)
 	}
 
-	return pcssync.Result{
-		ScaleInReplicaIndicesAwaitingResourceCleanup: replicaIndicesAwaitingResourceCleanup,
-	}, nil
+	return pcssync.Result{}, nil
 }
 
 // collectDistinctGroups determines which MNNVL groups need ComputeDomains by
@@ -264,26 +330,6 @@ func generateComputeDomainName(pcsName string, replicaIndex int, groupName strin
 	return fmt.Sprintf("%s-%d-%s", pcsName, replicaIndex, groupName)
 }
 
-// getScaleInPCSReplicaIndicesAwaitingComputeDomainCleanup returns scale-in replica indices for which at least one ComputeDomain still exists.
-func getScaleInPCSReplicaIndicesAwaitingComputeDomainCleanup(existingCDs []metav1.PartialObjectMetadata, scaleInReplicaIndices []int) ([]int, error) {
-	scaleInPCSReplicaIndices := sets.New(scaleInReplicaIndices...)
-	pcsReplicaIndicesAwaitingResourceCleanup := sets.New[int]()
-	for _, cd := range existingCDs {
-		pcsReplicaIndex, err := k8sutils.GetPodCliqueSetReplicaIndex(cd.ObjectMeta)
-		if err != nil {
-			return nil, groveerr.WrapError(err,
-				errSyncComputeDomain,
-				component.OperationSync,
-				fmt.Sprintf("Invalid PCS replica index label on ComputeDomain: %v", client.ObjectKeyFromObject(&cd)),
-			)
-		}
-		if scaleInPCSReplicaIndices.Has(pcsReplicaIndex) {
-			pcsReplicaIndicesAwaitingResourceCleanup.Insert(pcsReplicaIndex)
-		}
-	}
-	return sets.List(pcsReplicaIndicesAwaitingResourceCleanup), nil
-}
-
 // triggerDeletionOfComputeDomainsByName deletes the specified ComputeDomains.
 func (r _resource) triggerDeletionOfComputeDomainsByName(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, cdNames []string) error {
 	if len(cdNames) == 0 {
@@ -294,11 +340,7 @@ func (r _resource) triggerDeletionOfComputeDomainsByName(ctx context.Context, lo
 	deleteTasks := r.buildDeletionTasks(logger, pcs, cdNames)
 
 	if runResult := utils.RunConcurrentlyAndWait(ctx, logger, deleteTasks); runResult.HasErrors() {
-		return groveerr.WrapError(runResult.GetAggregatedError(),
-			errDeleteComputeDomain,
-			component.OperationSync,
-			fmt.Sprintf("Error deleting ComputeDomains for PodCliqueSet: %s", pcs.Name),
-		)
+		return runResult.GetAggregatedError()
 	}
 	logger.Info("Deleted excess ComputeDomains", "pcs", client.ObjectKeyFromObject(pcs))
 	return nil
@@ -396,11 +438,7 @@ func (r _resource) createComputeDomains(ctx context.Context, logger logr.Logger,
 	}
 
 	if runResult := utils.RunConcurrentlyAndWait(ctx, logger, tasks); runResult.HasErrors() {
-		return groveerr.WrapError(runResult.GetAggregatedError(),
-			errSyncComputeDomain,
-			component.OperationSync,
-			fmt.Sprintf("Error creating ComputeDomains for PodCliqueSet: %v, run summary: %s", client.ObjectKeyFromObject(pcs), runResult.GetSummary()),
-		)
+		return runResult.GetAggregatedError()
 	}
 	return nil
 }
@@ -417,10 +455,9 @@ func (r _resource) doCreate(ctx context.Context, logger logr.Logger, pcs *grovec
 	if err != nil {
 		r.eventRecorder.Eventf(pcs, corev1.EventTypeWarning, constants.ReasonComputeDomainCreateFailed,
 			"ComputeDomain %v creation failed: %v", cdObjKey, err)
-		return groveerr.WrapError(err,
-			errSyncComputeDomain,
-			component.OperationSync,
-			fmt.Sprintf("Error creating ComputeDomain: %v for PodCliqueSet: %v", cdObjKey, pcsObjKey),
+		return fmt.Errorf(
+			"create or patch ComputeDomain %v for PodCliqueSet %v: %w",
+			cdObjKey, pcsObjKey, err,
 		)
 	}
 
@@ -452,15 +489,13 @@ func (r _resource) buildResource(cd *unstructured.Unstructured, pcs *grovecorev1
 
 	// Set owner reference for garbage collection
 	if err := controllerutil.SetControllerReference(pcs, cd, r.scheme); err != nil {
-		return groveerr.WrapError(err, errSyncComputeDomain, component.OperationSync,
-			fmt.Sprintf("Failed to set owner reference for ComputeDomain: %s", cd.GetName()))
+		return fmt.Errorf("set controller reference for ComputeDomain %q: %w", cd.GetName(), err)
 	}
 
 	// Set the spec with ResourceClaimTemplate reference.
 	// The CRD expects spec.channel.resourceClaimTemplate.name (nested object, not a flat field).
 	if err := unstructured.SetNestedField(cd.Object, rctName, "spec", "channel", "resourceClaimTemplate", "name"); err != nil {
-		return groveerr.WrapError(err, errSyncComputeDomain, component.OperationSync,
-			fmt.Sprintf("Failed to set resourceClaimTemplate.name for ComputeDomain: %s", cd.GetName()))
+		return fmt.Errorf("set resourceClaimTemplate.name for ComputeDomain %q: %w", cd.GetName(), err)
 	}
 
 	// numNodes is a required field in the ComputeDomain CRD, so we must explicitly set it.
@@ -468,8 +503,7 @@ func (r _resource) buildResource(cd *unstructured.Unstructured, pcs *grovecorev1
 	// featureGates.IMEXDaemonsWithDNSNames=true (the default), IMEX daemons start
 	// immediately without waiting for peers.
 	if err := unstructured.SetNestedField(cd.Object, int64(0), "spec", "numNodes"); err != nil {
-		return groveerr.WrapError(err, errSyncComputeDomain, component.OperationSync,
-			fmt.Sprintf("Failed to set numNodes for ComputeDomain: %s", cd.GetName()))
+		return fmt.Errorf("set numNodes for ComputeDomain %q: %w", cd.GetName(), err)
 	}
 
 	return nil
@@ -485,5 +519,11 @@ func (r _resource) Delete(ctx context.Context, logger logr.Logger, pcsObjMeta me
 	}
 
 	pcs := &grovecorev1beta1.PodCliqueSet{ObjectMeta: pcsObjMeta}
-	return r.triggerDeletionOfComputeDomainsByName(ctx, logger, pcs, existingCDFQNs)
+	if err := r.triggerDeletionOfComputeDomainsByName(ctx, logger, pcs, existingCDFQNs); err != nil {
+		return groveerr.WrapError(
+			err, errCodeDeleteComputeDomains, component.OperationDelete,
+			fmt.Sprintf("failed to delete ComputeDomains for PodCliqueSet %v", k8sutils.GetObjectKeyFromObjectMeta(pcsObjMeta)),
+		)
+	}
+	return nil
 }
