@@ -1532,6 +1532,7 @@ func podForPCSReplica(
 
 // assertExpectedEnvVars asserts that the expected environment variables are present.
 func assertExpectedEnvVars(t *testing.T, container corev1.Container, expectedEnvVars []string) {
+	t.Helper()
 	envVarNames := make(map[string]bool)
 	for _, env := range container.Env {
 		envVarNames[env.Name] = true
@@ -1543,6 +1544,7 @@ func assertExpectedEnvVars(t *testing.T, container corev1.Container, expectedEnv
 
 // assertGroveEnvVarsDirectValues asserts Grove environment variables have direct values.
 func assertGroveEnvVarsDirectValues(t *testing.T, container corev1.Container, groveEnvVars []string) {
+	t.Helper()
 	// Create a set of Grove env vars for quick lookup
 	groveEnvVarSet := make(map[string]bool)
 	for _, envVar := range groveEnvVars {
@@ -1560,6 +1562,7 @@ func assertGroveEnvVarsDirectValues(t *testing.T, container corev1.Container, gr
 
 // Helper function to assert replaced environment variables use correct Downward API
 func assertReplacedEnvVars(t *testing.T, container corev1.Container, shouldReplace map[string]string) {
+	t.Helper()
 	if shouldReplace == nil {
 		return
 	}
@@ -1581,6 +1584,7 @@ func assertReplacedEnvVars(t *testing.T, container corev1.Container, shouldRepla
 
 // Helper function to assert preserved environment variables maintain their values
 func assertPreservedEnvVars(t *testing.T, container corev1.Container, shouldPreserve []string) {
+	t.Helper()
 	if shouldPreserve == nil {
 		return
 	}
@@ -1601,6 +1605,7 @@ func assertPreservedEnvVars(t *testing.T, container corev1.Container, shouldPres
 
 // Helper function to assert no duplicate environment variables
 func assertNoDuplicateEnvVars(t *testing.T, container corev1.Container) {
+	t.Helper()
 	envVarCounts := make(map[string]int)
 	for _, env := range container.Env {
 		envVarCounts[env.Name]++
@@ -1611,6 +1616,7 @@ func assertNoDuplicateEnvVars(t *testing.T, container corev1.Container) {
 }
 
 func assertEnvVarUsesFieldRef(t *testing.T, container corev1.Container, envVarName, expectedFieldPath string) {
+	t.Helper()
 	for _, env := range container.Env {
 		if env.Name == envVarName {
 			assert.Empty(t, env.Value, "environment variable %s should not have a direct value", envVarName)
