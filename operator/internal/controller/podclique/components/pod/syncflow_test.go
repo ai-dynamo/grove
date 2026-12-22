@@ -23,6 +23,7 @@ import (
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	"github.com/ai-dynamo/grove/operator/api/common/constants"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
+	internalconstants "github.com/ai-dynamo/grove/operator/internal/constants"
 	componentutils "github.com/ai-dynamo/grove/operator/internal/controller/podclique/expectations"
 	"github.com/ai-dynamo/grove/operator/internal/expect"
 	"github.com/ai-dynamo/grove/operator/internal/scheduler"
@@ -125,7 +126,7 @@ func TestSchedulingGateHold(t *testing.T) {
 	noEpoch := gang.DeepCopy()
 	delete(noEpoch.Labels, apicommon.LabelEpoch)
 	ready := map[string]gateHold{testAnchor0Epoch: {}}
-	wait := gateHold{"WaitingForDependency", "waiting for epoch 123"}
+	wait := gateHold{internalconstants.ReasonWaitingForDependency, "waiting for epoch 123"}
 
 	for _, tc := range []struct {
 		name           string
@@ -135,11 +136,11 @@ func TestSchedulingGateHold(t *testing.T) {
 		reason, detail string
 	}{
 		{"ready", pod, gang, ready, "", ""},
-		{"missing label", noLabel, gang, ready, "WaitingForPodGangLabel", apicommon.LabelPodGang},
-		{"missing PodGang", pod, nil, ready, "WaitingForPodGang", name},
-		{"missing reference", gatedPod("other", name), gang, ready, "WaitingForPodReference", testCliqueName},
-		{"missing epoch label", pod, noEpoch, ready, "WaitingForEpoch", apicommon.LabelEpoch},
-		{"unknown epoch", pod, gang, nil, "WaitingForEpoch", testAnchor0Epoch},
+		{"missing label", noLabel, gang, ready, internalconstants.ReasonWaitingForPodGangLabel, apicommon.LabelPodGang},
+		{"missing PodGang", pod, nil, ready, internalconstants.ReasonWaitingForPodGang, name},
+		{"missing reference", gatedPod("other", name), gang, ready, internalconstants.ReasonWaitingForPodReference, testCliqueName},
+		{"missing epoch label", pod, noEpoch, ready, internalconstants.ReasonWaitingForEpoch, apicommon.LabelEpoch},
+		{"unknown epoch", pod, gang, nil, internalconstants.ReasonWaitingForEpoch, testAnchor0Epoch},
 		{"pending dependency", pod, gang, map[string]gateHold{testAnchor0Epoch: wait}, wait.reason, wait.message},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

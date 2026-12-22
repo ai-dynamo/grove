@@ -24,6 +24,7 @@ import (
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	"github.com/ai-dynamo/grove/operator/e2e/grove/podgang"
 	"github.com/ai-dynamo/grove/operator/e2e/testctx"
+	"github.com/ai-dynamo/grove/operator/internal/constants"
 	groveschedulerv1alpha1 "github.com/ai-dynamo/grove/scheduler/api/core/v1alpha1"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
@@ -397,7 +398,7 @@ func waitForDependencyGate(t *testing.T, tc *testctx.TestContext, tail *corev1.P
 		require.Equal(c, gated, found, "conditions on %s: %v", key, pod.Status.Conditions)
 		if gated {
 			assert.Equal(c, corev1.ConditionTrue, cond.Status)
-			assert.Equal(c, "WaitingForDependency", cond.Reason)
+			assert.Equal(c, constants.ReasonWaitingForDependency, cond.Reason)
 			assert.NotEmpty(c, cond.Message)
 		}
 	}, tc.Timeout, tc.Interval, "waiting for Grove gate on %s, gated=%t", key, gated)

@@ -183,9 +183,9 @@ You can scale each level on its own: `kubectl scale pcs` copies the whole system
 ### Why is a Pod still gated?
 
 Run `kubectl get pod <pod> -n <namespace> -o yaml` and check `status.conditions`.
-When the controller observes a Pod waiting on `grove.io/podgang-pending-creation`,
-it records the first unmet prerequisite in `grove.io/SchedulingGated=True`.
-On a newly created Pod this can take another reconciliation.
+When a Pod still waits on `grove.io/podgang-pending-creation` about 30 seconds after
+its creation, Grove records the first unmet prerequisite in `grove.io/SchedulingGated=True`.
+Shorter waits are normal during a rollout and are not recorded.
 Grove emits a Normal event when the explanation changes. Check recent events
 with `kubectl describe pod <pod> -n <namespace>`.
 

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
+	"github.com/ai-dynamo/grove/operator/internal/constants"
 	testutils "github.com/ai-dynamo/grove/operator/test/utils"
 
 	"github.com/go-logr/logr"
@@ -85,7 +86,7 @@ func TestPodGateConditionLifecycle(t *testing.T) {
 	}
 
 	reconcile(true)
-	checkHold("WaitingForPodGang", gangName)
+	checkHold(constants.ReasonWaitingForPodGang, gangName)
 	// A change of reason does not change the True status of the condition.
 	since := metav1.NewTime(time.Unix(1700000000, 0))
 	condition().LastTransitionTime = since
@@ -95,7 +96,7 @@ func TestPodGateConditionLifecycle(t *testing.T) {
 		WithPodGroupPods(testCliqueName, pod.Name).Build()
 	require.NoError(t, cl.Create(ctx, tail))
 	reconcile(true)
-	checkHold("WaitingForDependency", testAnchor0Epoch)
+	checkHold(constants.ReasonWaitingForDependency, testAnchor0Epoch)
 	assert.True(t, since.Equal(&condition().LastTransitionTime))
 
 	anchor := testutils.NewPodGangBuilder(podGangNameForEpoch(testAnchor0Epoch), testNamespace).
@@ -125,23 +126,25 @@ func TestPodGateCleanupRetriesAfterRelease(t *testing.T) {
 	r := _resource{client: cl}
 	ss := gateRemovalSnapshot([]*corev1.Pod{pod}, twoEpochPGM())
 
-	// A rejected spec patch must leave the explanation in place.
-	_, err := r.checkAndRemovePodSchedulingGates(ctx, logr.Discard(), ss)
-	require.Error(t, err)
+	// A spec patch conflict must leave the explanation in place and report the Pod as still gated.
+	skipped, err := r.checkAndRemovePodSchedulingGates(ctx, logr.Discard(), ss)
+	require.NoError(t, err)
+	require.Equal(t, []string{pod.Name}, skipped)
 	require.NoError(t, cl.Get(ctx, key, pod))
 	require.True(t, hasPodGangSchedulingGate(pod))
 	require.Len(t, pod.Status.Conditions, 1)
 
 	// The next spec patch succeeds, but the status patch is throttled.
 	_, err = r.checkAndRemovePodSchedulingGates(ctx, logr.Discard(), ss)
-	require.Error(t, err)
+	require.ErrorContains(t, err, "busy")
 	require.NoError(t, cl.Get(ctx, key, pod))
 	require.False(t, hasPodGangSchedulingGate(pod))
 	require.Len(t, pod.Status.Conditions, 1)
 
 	// No gated Pods remain, but the stale condition must still be removed.
-	_, err = r.checkAndRemovePodSchedulingGates(ctx, logr.Discard(), ss)
+	skipped, err = r.checkAndRemovePodSchedulingGates(ctx, logr.Discard(), ss)
 	require.NoError(t, err)
+	require.Empty(t, skipped)
 	require.NoError(t, cl.Get(ctx, key, pod))
 	assert.Empty(t, pod.Status.Conditions)
 }
@@ -164,6 +167,26 @@ func TestGateCleanupDuringPodGangReadFailure(t *testing.T) {
 	assert.Empty(t, released.Status.Conditions)
 }
 
+// No gated Pod is left to requeue the PodClique, so the conflict itself must do it.
+func TestGateCleanupRetriesAfterConflict(t *testing.T) {
+	ctx := t.Context()
+	pod := testutils.NewPodBuilder("released", testNamespace).
+		WithCondition(corev1.PodCondition{Type: schedulingGated, Status: corev1.ConditionTrue}).Build()
+	key := client.ObjectKeyFromObject(pod)
+	cl := testutils.NewTestClientBuilder().WithObjects(pod).
+		RecordErrorForObjectsNTimes(testutils.ClientMethodStatusPatch, apierrors.NewConflict(corev1.Resource("pods"), pod.Name, nil), 1, key).Build()
+	r := _resource{client: cl}
+
+	for _, want := range [][]string{{pod.Name}, nil} {
+		require.NoError(t, cl.Get(ctx, key, pod))
+		pending, err := r.checkAndRemovePodSchedulingGates(ctx, logr.Discard(), gateRemovalSnapshot([]*corev1.Pod{pod}, twoEpochPGM()))
+		require.NoError(t, err)
+		assert.Equal(t, want, pending)
+	}
+	require.NoError(t, cl.Get(ctx, key, pod))
+	assert.Empty(t, pod.Status.Conditions)
+}
+
 func TestGateConditionConflictDoesNotSuppressOtherHolds(t *testing.T) {
 	ctx := t.Context()
 	// Use enough Pods to span multiple status batches.
@@ -181,14 +204,76 @@ func TestGateConditionConflictDoesNotSuppressOtherHolds(t *testing.T) {
 	r := _resource{client: cl, eventRecorder: recorder}
 	ss := gateRemovalSnapshot(pods, twoEpochPGM())
 
-	_, err := r.checkAndRemovePodSchedulingGates(ctx, logr.Discard(), ss)
-	require.Error(t, err)
+	// Held Pods are pending, which requeues the PodClique without reporting an error.
+	pending, err := r.checkAndRemovePodSchedulingGates(ctx, logr.Discard(), ss)
+	require.NoError(t, err)
+	require.Contains(t, pending, first.Name)
 	require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(first), first))
 	assert.Empty(t, first.Status.Conditions)
 	for _, pod := range pods[1:] {
 		require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(pod), pod))
 		require.Len(t, pod.Status.Conditions, 1)
-		assert.Equal(t, "WaitingForPodGang", pod.Status.Conditions[0].Reason)
+		assert.Equal(t, constants.ReasonWaitingForPodGang, pod.Status.Conditions[0].Reason)
 	}
 	assert.Len(t, recorder.Events, len(pods)-1)
+}
+
+// A stale Pod must neither fail the reconcile nor keep the remaining Pods gated.
+func TestGateReleaseConflictDoesNotBlockOtherPods(t *testing.T) {
+	ctx := t.Context()
+	name := podGangNameForEpoch(testAnchor0Epoch)
+	builder := testutils.NewTestClientBuilder()
+	var pods []*corev1.Pod
+	var names []string
+	for i := range 4 {
+		pod := gatedPod(fmt.Sprintf("worker-%d", i), name)
+		builder.WithObjects(pod)
+		pods = append(pods, pod)
+		names = append(names, pod.Name)
+	}
+	stale := pods[0]
+	cl := builder.WithObjects(testutils.NewPodGangBuilder(name, testNamespace).
+		WithLabels(map[string]string{apicommon.LabelEpoch: testAnchor0Epoch}).
+		WithPodGroupPods(testCliqueName, names...).Build()).
+		RecordErrorForObjects(testutils.ClientMethodPatch,
+			apierrors.NewConflict(corev1.Resource("pods"), stale.Name, nil), client.ObjectKeyFromObject(stale)).Build()
+	r := _resource{client: cl}
+
+	skipped, err := r.checkAndRemovePodSchedulingGates(ctx, logr.Discard(), gateRemovalSnapshot(pods, twoEpochPGM()))
+	require.NoError(t, err)
+	assert.Equal(t, []string{stale.Name}, skipped)
+	for _, pod := range pods {
+		require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(pod), pod))
+		assert.Equal(t, pod.Name == stale.Name, hasPodGangSchedulingGate(pod), pod.Name)
+	}
+}
+
+// Short holds are normal while a PodGang catches up with new Pods. They must not cost extra writes.
+func TestGateConditionSkipsNewPods(t *testing.T) {
+	ctx := t.Context()
+	pod := gatedPod("worker", "missing")
+	pod.CreationTimestamp = metav1.Now()
+	cl := testutils.NewTestClientBuilder().WithObjects(pod).Build()
+	recorder := record.NewFakeRecorder(1)
+	r := _resource{client: cl, eventRecorder: recorder}
+	reconcile := func() {
+		t.Helper()
+		require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(pod), pod))
+		// The Pod must be reported as gated either way, so that the PodClique is requeued.
+		skipped, err := r.checkAndRemovePodSchedulingGates(ctx, logr.Discard(), gateRemovalSnapshot([]*corev1.Pod{pod}, twoEpochPGM()))
+		require.NoError(t, err)
+		require.Equal(t, []string{pod.Name}, skipped)
+		require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(pod), pod))
+	}
+
+	reconcile()
+	assert.Empty(t, pod.Status.Conditions)
+	assert.Empty(t, recorder.Events)
+
+	pod.CreationTimestamp = metav1.NewTime(time.Now().Add(-gateHoldReportDelay))
+	require.NoError(t, cl.Update(ctx, pod))
+	reconcile()
+	require.Len(t, pod.Status.Conditions, 1)
+	assert.Equal(t, constants.ReasonWaitingForPodGang, pod.Status.Conditions[0].Reason)
+	assert.Len(t, recorder.Events, 1)
 }

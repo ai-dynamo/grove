@@ -21,6 +21,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"sync"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
@@ -505,6 +506,16 @@ func (ss *syncSnapshot) getExpectedPodTemplateHash() string {
 // entry whose DependsOn epochs must all be scheduled before the gate is lifted. This works whether
 // the PodClique's pods belong to one PodGang or several.
 func (r _resource) checkAndRemovePodSchedulingGates(ctx context.Context, logger logr.Logger, ss *syncSnapshot) ([]string, error) {
+	// Pods that need another reconcile: those still gated, and those that changed since they were read.
+	var pendingPods []string
+	var pendingMu sync.Mutex
+	retryLater := func(pod *corev1.Pod) {
+		logger.V(1).Info("409-conflict when updating the scheduling gate of a Pod, re-queueing", "podObjectKey", client.ObjectKeyFromObject(pod))
+		pendingMu.Lock()
+		defer pendingMu.Unlock()
+		pendingPods = append(pendingPods, pod.Name)
+	}
+
 	var conditionTasks []utils.Task
 	var gatedPods []*corev1.Pod
 	for _, pod := range ss.existingPCLQPods {
@@ -512,11 +523,12 @@ func (r _resource) checkAndRemovePodSchedulingGates(ctx context.Context, logger 
 			gatedPods = append(gatedPods, pod)
 		} else {
 			// A previous reconcile may have released the gate but failed to clear its condition.
-			conditionTasks = r.appendGateConditionTask(conditionTasks, pod, gateHold{})
+			conditionTasks = r.appendGateConditionTask(conditionTasks, pod, gateHold{}, retryLater)
 		}
 	}
 	if len(gatedPods) == 0 {
-		return nil, syncGateConditions(ctx, logger, conditionTasks)
+		err := syncGateConditions(ctx, logger, conditionTasks)
+		return pendingPods, err
 	}
 
 	podGangByName, err := r.fetchPodGangsForGatedPods(ctx, gatedPods, ss.pclq.Namespace)
@@ -528,16 +540,15 @@ func (r _resource) checkAndRemovePodSchedulingGates(ctx context.Context, logger 
 		return nil, errors.Join(err, syncGateConditions(ctx, logger, conditionTasks))
 	}
 
-	skippedScheduleGatedPods := make([]string, 0, len(gatedPods))
 	var tasks []utils.Task
 	for i, pod := range gatedPods {
 		hold := schedulingGateHold(pod, ss.pclq.Name, podGangByName, dependencyHolds)
-		conditionTasks = r.appendGateConditionTask(conditionTasks, pod, hold)
-		if hold.reason != "" {
+		conditionTasks = r.appendGateConditionTask(conditionTasks, pod, hold, retryLater)
+		if !hold.released() {
 			if log := logger.V(1); log.Enabled() {
 				log.Info("Waiting to remove PodGang scheduling gate", "podObjectKey", client.ObjectKeyFromObject(pod), "reason", hold.reason, "message", hold.message)
 			}
-			skippedScheduleGatedPods = append(skippedScheduleGatedPods, pod.Name)
+			pendingPods = append(pendingPods, pod.Name)
 			continue
 		}
 		tasks = append(tasks, utils.Task{
@@ -552,6 +563,11 @@ func (r _resource) checkAndRemovePodSchedulingGates(ctx context.Context, logger 
 				}
 				patch := client.MergeFromWithOptions(pod, client.MergeFromWithOptimisticLock{})
 				if err := r.client.Patch(ctx, updated, patch); err != nil {
+					if apierrors.IsConflict(err) {
+						// Not a failure, so that the slow start keeps releasing the other Pods.
+						retryLater(pod)
+						return nil
+					}
 					return client.IgnoreNotFound(err)
 				}
 				// Cleanup uses the resource version returned by the spec patch.
@@ -576,7 +592,7 @@ func (r _resource) checkAndRemovePodSchedulingGates(ctx context.Context, logger 
 	}
 
 	conditionErr := syncGateConditions(ctx, logger, conditionTasks)
-	return skippedScheduleGatedPods, errors.Join(releaseErr, conditionErr)
+	return pendingPods, errors.Join(releaseErr, conditionErr)
 }
 
 // fetchPodGangsForGatedPods fetches, once each, the distinct PodGangs the gated pods reference by
@@ -629,7 +645,7 @@ func (r _resource) resolveDependencyHolds(ctx context.Context, ss *syncSnapshot)
 				epochScheduled[dependencyEpoch] = scheduled
 			}
 			if !scheduled {
-				hold = gateHold{"WaitingForDependency", fmt.Sprintf("Waiting for PodGangs in dependency epoch %q to be scheduled before epoch %q", dependencyEpoch, entry.Epoch)}
+				hold = gateHold{constants.ReasonWaitingForDependency, fmt.Sprintf("Waiting for PodGangs in dependency epoch %q to be scheduled before epoch %q", dependencyEpoch, entry.Epoch)}
 				break
 			}
 		}
@@ -642,22 +658,22 @@ func (r _resource) resolveDependencyHolds(ctx context.Context, ss *syncSnapshot)
 func schedulingGateHold(pod *corev1.Pod, pclqName string, podGangByName map[string]*groveschedulerv1alpha1.PodGang, dependencyHolds map[string]gateHold) gateHold {
 	podGangName, ok := pod.Labels[apicommon.LabelPodGang]
 	if !ok {
-		return gateHold{"WaitingForPodGangLabel", "Waiting for the " + apicommon.LabelPodGang + " label on the Pod"}
+		return gateHold{constants.ReasonWaitingForPodGangLabel, "Waiting for the " + apicommon.LabelPodGang + " label on the Pod"}
 	}
 	podGang := podGangByName[podGangName]
 	if podGang == nil {
-		return gateHold{"WaitingForPodGang", fmt.Sprintf("Waiting for PodGang %q to be created", podGangName)}
+		return gateHold{constants.ReasonWaitingForPodGang, fmt.Sprintf("Waiting for PodGang %q to be created", podGangName)}
 	}
 	if !isPodInPodReferences(podGang, pclqName, pod.Name) {
-		return gateHold{"WaitingForPodReference", fmt.Sprintf("Waiting for PodGang %q to reference this Pod in PodGroup %q", podGangName, pclqName)}
+		return gateHold{constants.ReasonWaitingForPodReference, fmt.Sprintf("Waiting for PodGang %q to reference this Pod in PodGroup %q", podGangName, pclqName)}
 	}
 	epoch, ok := podGang.Labels[apicommon.LabelEpoch]
 	if !ok {
-		return gateHold{"WaitingForEpoch", fmt.Sprintf("Waiting for the %s label on PodGang %q", apicommon.LabelEpoch, podGangName)}
+		return gateHold{constants.ReasonWaitingForEpoch, fmt.Sprintf("Waiting for the %s label on PodGang %q", apicommon.LabelEpoch, podGangName)}
 	}
 	hold, known := dependencyHolds[epoch]
 	if !known {
-		return gateHold{"WaitingForEpoch", fmt.Sprintf("Waiting for the PodGangMap to include epoch %q of PodGang %q", epoch, podGangName)}
+		return gateHold{constants.ReasonWaitingForEpoch, fmt.Sprintf("Waiting for the PodGangMap to include epoch %q of PodGang %q", epoch, podGangName)}
 	}
 	return hold
 }
@@ -753,7 +769,7 @@ type syncSnapshot struct {
 
 // syncFlowResult captures the result of a sync flow run.
 type syncFlowResult struct {
-	// scheduleGatedPods are the pods that were created but are still schedule gated.
+	// scheduleGatedPods are the pods that are still schedule gated, or whose gate update must be retried.
 	scheduleGatedPods []string
 	// errs are the list of errors during the sync flow run.
 	errs []error
