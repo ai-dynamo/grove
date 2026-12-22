@@ -1415,15 +1415,16 @@ func TestBackend_ValidatePodCliqueSet_Scheduling(t *testing.T) {
 	}
 	withOld := scheduler.WithOldPodCliqueSet(old)
 	cpu := corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}
+	gpu := corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}
 
 	for _, tc := range []struct {
 		name   string
 		change func(*corev1.PodSpec)
 	}{
 		{"requests", func(p *corev1.PodSpec) { p.Containers[0].Resources.Requests = cpu }},
-		{"limits", func(p *corev1.PodSpec) { p.Containers[0].Resources.Limits = cpu }},
+		{"limits", func(p *corev1.PodSpec) { p.Containers[0].Resources.Limits = gpu }},
 		{"init requests", func(p *corev1.PodSpec) { p.InitContainers[0].Resources.Requests = cpu }},
-		{"init limits", func(p *corev1.PodSpec) { p.InitContainers[0].Resources.Limits = cpu }},
+		{"init limits", func(p *corev1.PodSpec) { p.InitContainers[0].Resources.Limits = gpu }},
 		{"sidecar", func(p *corev1.PodSpec) {
 			p.InitContainers[0].RestartPolicy = ptr.To(corev1.ContainerRestartPolicyAlways)
 		}},
@@ -1432,7 +1433,6 @@ func TestBackend_ValidatePodCliqueSet_Scheduling(t *testing.T) {
 		{"affinity", func(p *corev1.PodSpec) { p.Affinity = &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{}} }},
 		{"tolerations", func(p *corev1.PodSpec) { p.Tolerations = []corev1.Toleration{{Key: "gpu"}} }},
 		{"runtime class", func(p *corev1.PodSpec) { p.RuntimeClassName = ptr.To("nvidia") }},
-		{"priority class", func(p *corev1.PodSpec) { p.PriorityClassName = "high" }},
 		{"priority", func(p *corev1.PodSpec) { p.Priority = ptr.To(int32(100)) }},
 		{"spread", func(p *corev1.PodSpec) {
 			p.TopologySpreadConstraints = []corev1.TopologySpreadConstraint{{TopologyKey: "rack", MaxSkew: 1, WhenUnsatisfiable: corev1.DoNotSchedule}}
@@ -1450,6 +1450,54 @@ func TestBackend_ValidatePodCliqueSet_Scheduling(t *testing.T) {
 			require.ErrorContains(t, b.ValidatePodCliqueSet(t.Context(), pcs, withOld), `PodClique "worker"`)
 		})
 	}
+
+	t.Run("higher memory limit with an explicit request", func(t *testing.T) {
+		before := old.DeepCopy()
+		pod := &before.Spec.Template.Cliques[0].Spec.PodSpec
+		memory := corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("4Gi")},
+			Limits:   corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("4Gi")},
+		}
+		pod.Containers[0].Resources = memory
+		pod.InitContainers[0].Resources = memory
+		pod.Resources = &memory
+		pcs := before.DeepCopy()
+		updated := &pcs.Spec.Template.Cliques[0].Spec.PodSpec
+		for _, res := range []*corev1.ResourceRequirements{&updated.Containers[0].Resources, &updated.InitContainers[0].Resources, updated.Resources} {
+			res.Limits[corev1.ResourceMemory] = resource.MustParse("8Gi")
+		}
+		require.NoError(t, b.ValidatePodCliqueSet(t.Context(), pcs, scheduler.WithOldPodCliqueSet(before)))
+	})
+
+	t.Run("missing requests are filled only on a copy", func(t *testing.T) {
+		before := old.DeepCopy()
+		before.Spec.Template.Cliques[0].Spec.PodSpec.Containers[0].Resources.Limits = gpu
+		pcs := before.DeepCopy()
+		pcs.Spec.Template.Cliques[0].Spec.PodSpec.Containers[0].Resources.Requests["nvidia.com/gpu"] = gpu["nvidia.com/gpu"]
+		require.NoError(t, b.ValidatePodCliqueSet(t.Context(), pcs, scheduler.WithOldPodCliqueSet(before)))
+		require.NotContains(t, before.Spec.Template.Cliques[0].Spec.PodSpec.Containers[0].Resources.Requests, corev1.ResourceName("nvidia.com/gpu"))
+	})
+
+	t.Run("image rollout with a different Pod priority class", func(t *testing.T) {
+		before := old.DeepCopy()
+		before.Spec.Template.PriorityClassName = "pcs-priority"
+		before.Spec.Template.Cliques[0].Spec.PodSpec.PriorityClassName = "low"
+		pcs := before.DeepCopy()
+		pod := &pcs.Spec.Template.Cliques[0].Spec.PodSpec
+		pod.Containers[0].Image = "worker:v2"
+		opts := scheduler.WithOldPodCliqueSet(before)
+		require.NoError(t, b.ValidatePodCliqueSet(t.Context(), pcs, opts))
+		pod.PriorityClassName = "high"
+		require.ErrorContains(t, b.ValidatePodCliqueSet(t.Context(), pcs, opts), `changing priorityClassName of PodClique "worker"`)
+	})
+
+	t.Run("lists changed fields in order", func(t *testing.T) {
+		pcs := old.DeepCopy()
+		pod := &pcs.Spec.Template.Cliques[0].Spec.PodSpec
+		pod.NodeSelector = map[string]string{"rack": "rack-2"}
+		pod.Tolerations = []corev1.Toleration{{Key: "gpu"}}
+		require.ErrorContains(t, b.ValidatePodCliqueSet(t.Context(), pcs, withOld), `changing nodeSelector, tolerations of PodClique "worker"`)
+	})
 
 	t.Run("template priority class", func(t *testing.T) {
 		pcs := old.DeepCopy()
@@ -1491,7 +1539,7 @@ func TestBackend_ValidatePodCliqueSet_Scheduling(t *testing.T) {
 		coherent.Status.ObservedGeneration = ptr.To(coherent.Generation)
 		require.NoError(t, validate())
 		coherent.Status.UpdateProgress = &grovecorev1beta1.PodCliqueSetUpdateProgress{}
-		require.ErrorContains(t, validate(), "Coherent")
+		require.ErrorContains(t, validate(), "recreate the PodCliqueSet")
 
 		coherent.Status.UpdateProgress.UpdateEndedAt = ptr.To(metav1.Now())
 		require.NoError(t, validate())

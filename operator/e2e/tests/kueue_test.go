@@ -829,7 +829,7 @@ func Test_Kueue6_ValidatePodCliqueSetAndScaleRejection(t *testing.T) {
 		patch := client.MergeFrom(pcs.DeepCopy())
 		pcs.Spec.Template.Cliques[0].Spec.PodSpec.NodeSelector = map[string]string{"rack": "rack-2"}
 		err := tc.Client.Patch(ctx, pcs, patch)
-		if err == nil || !strings.Contains(err.Error(), `scheduling fields of PodClique "worker"`) {
+		if err == nil || !strings.Contains(err.Error(), `changing nodeSelector of PodClique "worker"`) {
 			t.Fatalf("Expected the Kueue backend to reject a node selector change, got %v", err)
 		}
 	})
