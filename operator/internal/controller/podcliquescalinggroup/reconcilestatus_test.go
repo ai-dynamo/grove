@@ -1331,6 +1331,7 @@ func markPCSGPCLQConverged(t testing.TB, pcs *grovecorev1beta1.PodCliqueSet, pcs
 }
 
 func assertCondition(t *testing.T, pcsg *grovecorev1beta1.PodCliqueScalingGroup, expectBreached bool) {
+	t.Helper()
 	var condition *metav1.Condition
 	for i := range pcsg.Status.Conditions {
 		if pcsg.Status.Conditions[i].Type == "MinAvailableBreached" {

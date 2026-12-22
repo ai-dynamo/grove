@@ -2188,6 +2188,7 @@ func assertPCSGConstraints(t *testing.T, pg *podGangInfo, expected expectedPodGa
 }
 
 func mustNotHaveAnyTopologyConstraints(t *testing.T, podGangs []*podGangInfo) {
+	t.Helper()
 	for _, pg := range podGangs {
 		assert.Nil(t, pg.topologyConstraint)
 		for _, pclq := range pg.pclqs {
