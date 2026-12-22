@@ -1,6 +1,6 @@
 # Quickstart: Deploy Your First Workload with Grove
 
-This guide will walk you through deploying a simple disaggregated AI workload using Grove in about 10 minutes.
+This guide will walk you through deploying a simple multi-component AI workload using Grove in about 10 minutes.
 
 ## What You'll Learn
 
@@ -11,13 +11,13 @@ By the end of this quickstart, you'll understand how to:
 
 ## Prerequisites
 
-- A Kubernetes cluster using a [tested version](../README.md#kubernetes-compatibility) (we'll use kind for local testing)
+- A Kubernetes cluster using a [tested version](installation.md#kubernetes-compatibility) (we'll use kind for local testing)
 - `kubectl` installed and configured
 - Docker Desktop running (for kind)
 
 ## Understanding the Example Workload
 
-We'll deploy a simple workload that mimics a disaggregated inference setup with four components:
+We'll deploy a simple workload that mimics a disaggregated inference setup with four components. The role names are inference-flavored, but the same Grove primitives can model training and hybrid pipelines translated by controllers, adapters, or platform layers from systems such as Ray, Dynamo, llm-d, verl, Megatron-LM, or Kubeflow Trainer.
 
 - **Role A (pca)**: Auto-scaling component (e.g., routing layer) - scales based on CPU
 - **Role B (pcb)** and **Role C (pcc)**: Tightly-coupled components (e.g., prefill + decode) - must scale together as a group
@@ -95,7 +95,7 @@ pod/simple1-0-sga-0-pcc-g8rg8         1/1     Running   0          33s
 pod/simple1-0-sga-0-pcc-hx4zn         1/1     Running   0          33s
 ```
 
-**Key observation:** Notice all pods reached `Running` state together - that's gang scheduling! Grove ensured all pods were scheduled before starting any of them.
+**Key observation:** This sample doesn't set a `schedulerName`, so it runs on the default Kubernetes scheduler, which places pods one at a time. Grove still created every component from one PodCliqueSet and grouped the pods into a PodGang. With a gang-scheduling backend (see [Supported Schedulers](installation.md#supported-schedulers)), the scheduler places each PodGang's required pods together or not at all.
 
 ## Step 4: Scale a PodCliqueScalingGroup
 
@@ -202,7 +202,7 @@ Now that you understand the basics, explore:
 ## Troubleshooting
 
 ### Pods stuck in Pending
-- Check PodGang status: `kubectl describe pg simple1-0`
+- Check PodGang status: find the name with `kubectl get pg`, then run `kubectl describe pg <name>`
 - Ensure your cluster has enough resources for gang scheduling
 
 ### Auto-scaling not working

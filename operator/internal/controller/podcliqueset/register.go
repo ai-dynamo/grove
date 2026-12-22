@@ -16,15 +16,17 @@ package podcliqueset
 
 import (
 	"context"
+	"maps"
 	"reflect"
 
 	"github.com/ai-dynamo/grove/operator/api/common/constants"
-	grovecorev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	grovectrlutils "github.com/ai-dynamo/grove/operator/internal/controller/utils"
 	"github.com/ai-dynamo/grove/operator/internal/utils"
 	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
 
 	groveschedulerv1alpha1 "github.com/ai-dynamo/grove/scheduler/api/core/v1alpha1"
+	appsv1 "k8s.io/api/apps/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -49,27 +51,31 @@ func (r *Reconciler) RegisterWithManager(mgr manager.Manager) error {
 		WithOptions(controller.Options{
 			MaxConcurrentReconciles: *r.config.ConcurrentSyncs,
 		}).
-		For(&grovecorev1alpha1.PodCliqueSet{}, builder.WithPredicates(podCliqueSetPredicate())).
-		Owns(&grovecorev1alpha1.PodGangMap{}, builder.WithPredicates(deleteOnlyPredicate())).
+		For(&grovecorev1beta1.PodCliqueSet{}, builder.WithPredicates(podCliqueSetPredicate())).
+		Owns(&grovecorev1beta1.PodGangMap{}, builder.WithPredicates(deleteOnlyPredicate())).
 		Owns(&groveschedulerv1alpha1.PodGang{}, builder.WithPredicates(deleteOnlyPredicate())).
+		Owns(&appsv1.ControllerRevision{}, builder.WithPredicates(r.controllerRevisionPredicate())).
 		Watches(
-			&grovecorev1alpha1.ClusterTopologyBinding{},
+			&grovecorev1beta1.ClusterTopologyBinding{},
 			handler.EnqueueRequestsFromMapFunc(mapClusterTopologyToPodCliqueSets(r.client)),
 		).
 		Watches(
-			&grovecorev1alpha1.PodClique{},
+			&grovecorev1beta1.PodClique{},
 			handler.EnqueueRequestsFromMapFunc(mapPodCliqueToPodCliqueSet()),
 			builder.WithPredicates(podCliquePredicate()),
 		).
 		Watches(
-			&grovecorev1alpha1.PodCliqueScalingGroup{},
+			&grovecorev1beta1.PodCliqueScalingGroup{},
 			handler.EnqueueRequestsFromMapFunc(mapPodCliqueScaleGroupToPodCliqueSet()),
 			builder.WithPredicates(podCliqueScalingGroupPredicate()),
 		).
 		Complete(r)
 }
 
-// podCliqueSetPredicate returns a predicate that allows spec changes and explicit no-op reconcile triggers.
+// podCliqueSetPredicate returns a predicate that allows spec changes, label changes and explicit no-op reconcile
+// triggers. Labels are included because they are mirrored onto the PodCliqueSet's PodGangs, where a scheduler
+// backend may act on them (the Kueue backend's priority class, for example); without a reconcile a label edit
+// would only reach them on the next unrelated reconcile.
 func podCliqueSetPredicate() predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc: func(_ event.CreateEvent) bool { return true },
@@ -79,6 +85,7 @@ func podCliqueSetPredicate() predicate.Predicate {
 				return false
 			}
 			return hasSpecChanged(updateEvent) ||
+				!maps.Equal(updateEvent.ObjectOld.GetLabels(), updateEvent.ObjectNew.GetLabels()) ||
 				hasAnnotationChanged(updateEvent.ObjectOld.GetAnnotations(), updateEvent.ObjectNew.GetAnnotations(), constants.AnnotationReconcileTrigger)
 		},
 		GenericFunc: func(_ event.GenericEvent) bool { return true },
@@ -86,8 +93,8 @@ func podCliqueSetPredicate() predicate.Predicate {
 }
 
 // deleteOnlyPredicate returns a predicate that triggers a reconcile only on a delete event, so an
-// externally deleted owned resource is reconstructed. Create and update events are the reconciler's own
-// writes and are ignored.
+// externally deleted owned resource is reconstructed when it can be. Create and update events are the
+// reconciler's own writes and are ignored.
 func deleteOnlyPredicate() predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc:  func(_ event.CreateEvent) bool { return false },
@@ -97,10 +104,31 @@ func deleteOnlyPredicate() predicate.Predicate {
 	}
 }
 
+// controllerRevisionPredicate triggers a reconcile only on delete events and clears any pending expectation
+// for the deleted ControllerRevision so an external deletion cannot block recreation.
+// If a ControllerRevision that is not the latest is deleted, it can not be recovered.
+func (r *Reconciler) controllerRevisionPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(_ event.CreateEvent) bool { return false },
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			if e.Object == nil {
+				return true
+			}
+			ownerRef := metav1.GetControllerOf(e.Object)
+			if ownerRef != nil && ownerRef.Kind == constants.KindPodCliqueSet {
+				r.controllerRevisionExpectations.ObserveDeletion(e.Object.GetNamespace(), ownerRef.Name, ownerRef.UID, e.Object.GetName(), e.Object.GetUID())
+			}
+			return true
+		},
+		UpdateFunc:  func(_ event.UpdateEvent) bool { return false },
+		GenericFunc: func(_ event.GenericEvent) bool { return false },
+	}
+}
+
 // mapPodCliqueToPodCliqueSet returns a function that maps PodClique events to their parent PodCliqueSet.
 func mapPodCliqueToPodCliqueSet() handler.MapFunc {
 	return func(_ context.Context, obj client.Object) []reconcile.Request {
-		pclq, ok := obj.(*grovecorev1alpha1.PodClique)
+		pclq, ok := obj.(*grovecorev1beta1.PodClique)
 		if !ok {
 			return nil
 		}
@@ -112,7 +140,7 @@ func mapPodCliqueToPodCliqueSet() handler.MapFunc {
 // mapPodCliqueScaleGroupToPodCliqueSet returns a function that maps PCSG events to their parent PodCliqueSet.
 func mapPodCliqueScaleGroupToPodCliqueSet() handler.MapFunc {
 	return func(_ context.Context, obj client.Object) []reconcile.Request {
-		pcsg, ok := obj.(*grovecorev1alpha1.PodCliqueScalingGroup)
+		pcsg, ok := obj.(*grovecorev1beta1.PodCliqueScalingGroup)
 		if !ok {
 			return nil
 		}
@@ -125,12 +153,12 @@ func mapPodCliqueScaleGroupToPodCliqueSet() handler.MapFunc {
 // whose explicit topology constraints resolve to this ClusterTopologyBinding.
 func mapClusterTopologyToPodCliqueSets(cl client.Client) handler.MapFunc {
 	return func(ctx context.Context, obj client.Object) []reconcile.Request {
-		ct, ok := obj.(*grovecorev1alpha1.ClusterTopologyBinding)
+		ct, ok := obj.(*grovecorev1beta1.ClusterTopologyBinding)
 		if !ok {
 			return nil
 		}
 
-		pcsList := &grovecorev1alpha1.PodCliqueSetList{}
+		pcsList := &grovecorev1beta1.PodCliqueSetList{}
 		if err := cl.List(ctx, pcsList); err != nil {
 			return nil
 		}
@@ -171,8 +199,8 @@ func podCliqueScalingGroupPredicate() predicate.Predicate {
 		CreateFunc: func(_ event.CreateEvent) bool { return false },
 		DeleteFunc: func(_ event.DeleteEvent) bool { return false },
 		UpdateFunc: func(updateEvent event.UpdateEvent) bool {
-			oldPCSG, okOld := updateEvent.ObjectOld.(*grovecorev1alpha1.PodCliqueScalingGroup)
-			newPCSG, okNew := updateEvent.ObjectNew.(*grovecorev1alpha1.PodCliqueScalingGroup)
+			oldPCSG, okOld := updateEvent.ObjectOld.(*grovecorev1beta1.PodCliqueScalingGroup)
+			newPCSG, okNew := updateEvent.ObjectNew.(*grovecorev1beta1.PodCliqueScalingGroup)
 			if !okOld || !okNew {
 				return false
 			}
@@ -198,8 +226,8 @@ func hasAnnotationChanged(oldAnnotations, newAnnotations map[string]string, key 
 
 // hasStatusChanged checks if PodClique status fields have changed.
 func hasStatusChanged(updateEvent event.UpdateEvent) bool {
-	oldPCLQ, okOld := updateEvent.ObjectOld.(*grovecorev1alpha1.PodClique)
-	newPCLQ, okNew := updateEvent.ObjectNew.(*grovecorev1alpha1.PodClique)
+	oldPCLQ, okOld := updateEvent.ObjectOld.(*grovecorev1beta1.PodClique)
+	newPCLQ, okNew := updateEvent.ObjectNew.(*grovecorev1beta1.PodClique)
 	if !okOld || !okNew {
 		return false
 	}
@@ -210,7 +238,7 @@ func hasStatusChanged(updateEvent event.UpdateEvent) bool {
 }
 
 // hasAnyStatusReplicasChanged checks if any replica count fields have changed.
-func hasAnyStatusReplicasChanged(oldPCLQStatus, newPCLQStatus grovecorev1alpha1.PodCliqueStatus) bool {
+func hasAnyStatusReplicasChanged(oldPCLQStatus, newPCLQStatus grovecorev1beta1.PodCliqueStatus) bool {
 	return oldPCLQStatus.Replicas != newPCLQStatus.Replicas ||
 		oldPCLQStatus.ScheduledReplicas != newPCLQStatus.ScheduledReplicas ||
 		oldPCLQStatus.ReadyReplicas != newPCLQStatus.ReadyReplicas ||
@@ -218,7 +246,7 @@ func hasAnyStatusReplicasChanged(oldPCLQStatus, newPCLQStatus grovecorev1alpha1.
 		oldPCLQStatus.UpdatedReplicas != newPCLQStatus.UpdatedReplicas
 }
 
-func hasPodCliqueHashStatusChanged(oldPCLQStatus, newPCLQStatus grovecorev1alpha1.PodCliqueStatus) bool {
+func hasPodCliqueHashStatusChanged(oldPCLQStatus, newPCLQStatus grovecorev1beta1.PodCliqueStatus) bool {
 	return !stringPointersEqual(oldPCLQStatus.CurrentPodTemplateHash, newPCLQStatus.CurrentPodTemplateHash) ||
 		!stringPointersEqual(oldPCLQStatus.CurrentPodCliqueSetGenerationHash, newPCLQStatus.CurrentPodCliqueSetGenerationHash)
 }
@@ -237,7 +265,7 @@ func hasMinAvailableBreachedConditionChanged(oldConditions, newConditions []meta
 }
 
 // hasPodCliqueScalingGroupStatusChanged reports whether any reconcile-relevant fields of the PodCliqueScalingGroup status have changed.
-func hasPodCliqueScalingGroupStatusChanged(oldPCSGStatus, newPCSGStatus *grovecorev1alpha1.PodCliqueScalingGroupStatus) bool {
+func hasPodCliqueScalingGroupStatusChanged(oldPCSGStatus, newPCSGStatus *grovecorev1beta1.PodCliqueScalingGroupStatus) bool {
 	return oldPCSGStatus.AvailableReplicas != newPCSGStatus.AvailableReplicas ||
 		oldPCSGStatus.UpdatedReplicas != newPCSGStatus.UpdatedReplicas ||
 		!stringPointersEqual(oldPCSGStatus.CurrentPodCliqueSetGenerationHash, newPCSGStatus.CurrentPodCliqueSetGenerationHash) ||

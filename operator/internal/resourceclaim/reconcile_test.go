@@ -17,36 +17,43 @@ package resourceclaim
 import (
 	"context"
 	"fmt"
+	"maps"
 	"testing"
+	"time"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
-	grovecorev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	apiconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
+	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
+	testutils "github.com/ai-dynamo/grove/operator/test/utils"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 // --- RCName ---
 
 func TestRCName(t *testing.T) {
 	t.Run("AllReplicas scope", func(t *testing.T) {
-		base := &grovecorev1alpha1.ResourceSharingSpec{
+		base := &grovecorev1beta1.ResourceSharingSpec{
 			Name:  "gpu-mps",
-			Scope: grovecorev1alpha1.ResourceSharingScopeAllReplicas,
+			Scope: grovecorev1beta1.ResourceSharingScopeAllReplicas,
 		}
 		assert.Equal(t, "owner-all-gpu-mps", RCName("owner", base, nil))
 	})
 
 	t.Run("PerReplica scope", func(t *testing.T) {
-		base := &grovecorev1alpha1.ResourceSharingSpec{
+		base := &grovecorev1beta1.ResourceSharingSpec{
 			Name:  "gpu-mps",
-			Scope: grovecorev1alpha1.ResourceSharingScopePerReplica,
+			Scope: grovecorev1beta1.ResourceSharingScopePerReplica,
 		}
 		idx := 3
 		assert.Equal(t, "owner-3-gpu-mps", RCName("owner", base, &idx))
@@ -66,26 +73,26 @@ func TestResourceClaimLabels(t *testing.T) {
 
 func TestFilterMatches(t *testing.T) {
 	t.Run("ResourceSharingSpec always matches", func(t *testing.T) {
-		base := &grovecorev1alpha1.ResourceSharingSpec{}
+		base := &grovecorev1beta1.ResourceSharingSpec{}
 		assert.True(t, base.FilterMatches())
 		assert.True(t, base.FilterMatches("anything"))
 	})
 
 	t.Run("PCS no matchNames always matches", func(t *testing.T) {
-		ref := &grovecorev1alpha1.PCSResourceSharingSpec{
-			Filter: &grovecorev1alpha1.PCSResourceSharingFilter{ChildCliqueNames: []string{"a"}},
+		ref := &grovecorev1beta1.PCSResourceSharingSpec{
+			Filter: &grovecorev1beta1.PCSResourceSharingFilter{ChildCliqueNames: []string{"a"}},
 		}
 		assert.True(t, ref.FilterMatches())
 	})
 
 	t.Run("PCS nil filter (broadcast) always matches", func(t *testing.T) {
-		ref := &grovecorev1alpha1.PCSResourceSharingSpec{}
+		ref := &grovecorev1beta1.PCSResourceSharingSpec{}
 		assert.True(t, ref.FilterMatches("any-name"))
 	})
 
 	t.Run("PCS filter with cliqueNames match", func(t *testing.T) {
-		ref := &grovecorev1alpha1.PCSResourceSharingSpec{
-			Filter: &grovecorev1alpha1.PCSResourceSharingFilter{ChildCliqueNames: []string{"worker", "router"}},
+		ref := &grovecorev1beta1.PCSResourceSharingSpec{
+			Filter: &grovecorev1beta1.PCSResourceSharingFilter{ChildCliqueNames: []string{"worker", "router"}},
 		}
 		assert.True(t, ref.FilterMatches("worker"))
 		assert.True(t, ref.FilterMatches("router"))
@@ -93,35 +100,36 @@ func TestFilterMatches(t *testing.T) {
 	})
 
 	t.Run("PCS filter with groupNames match", func(t *testing.T) {
-		ref := &grovecorev1alpha1.PCSResourceSharingSpec{
-			Filter: &grovecorev1alpha1.PCSResourceSharingFilter{ChildScalingGroupNames: []string{"sga", "sgb"}},
+		ref := &grovecorev1beta1.PCSResourceSharingSpec{
+			Filter: &grovecorev1beta1.PCSResourceSharingFilter{ChildScalingGroupNames: []string{"sga", "sgb"}},
 		}
-		assert.True(t, ref.FilterMatches("sga"))
-		assert.False(t, ref.FilterMatches("sgc"))
+		assert.True(t, ref.FilterMatches("worker", "sga"))
+		assert.False(t, ref.FilterMatches("worker", "sgc"))
+		assert.False(t, ref.FilterMatches("sga"))
 	})
 
 	t.Run("PCS filter with mixed match", func(t *testing.T) {
-		ref := &grovecorev1alpha1.PCSResourceSharingSpec{
-			Filter: &grovecorev1alpha1.PCSResourceSharingFilter{
+		ref := &grovecorev1beta1.PCSResourceSharingSpec{
+			Filter: &grovecorev1beta1.PCSResourceSharingFilter{
 				ChildCliqueNames:       []string{"worker"},
 				ChildScalingGroupNames: []string{"sga"},
 			},
 		}
 		assert.True(t, ref.FilterMatches("worker"))
-		assert.True(t, ref.FilterMatches("sga"))
+		assert.True(t, ref.FilterMatches("other-worker", "sga"))
 		assert.False(t, ref.FilterMatches("unknown"))
 	})
 
 	t.Run("PCSG filter with cliqueNames match", func(t *testing.T) {
-		ref := &grovecorev1alpha1.PCSGResourceSharingSpec{
-			Filter: &grovecorev1alpha1.PCSGResourceSharingFilter{ChildCliqueNames: []string{"worker"}},
+		ref := &grovecorev1beta1.PCSGResourceSharingSpec{
+			Filter: &grovecorev1beta1.PCSGResourceSharingFilter{ChildCliqueNames: []string{"worker"}},
 		}
 		assert.True(t, ref.FilterMatches("worker"))
 		assert.False(t, ref.FilterMatches("router"))
 	})
 
 	t.Run("PCSG nil filter (broadcast) always matches", func(t *testing.T) {
-		ref := &grovecorev1alpha1.PCSGResourceSharingSpec{}
+		ref := &grovecorev1beta1.PCSGResourceSharingSpec{}
 		assert.True(t, ref.FilterMatches("any-name"))
 	})
 }
@@ -133,9 +141,9 @@ func TestInjectResourceClaimRefs(t *testing.T) {
 		podSpec := &corev1.PodSpec{
 			Containers: []corev1.Container{{Name: "main"}},
 		}
-		resourceSharers := ResourceSharersFromPCLQ([]grovecorev1alpha1.ResourceSharingSpec{
-			{Name: "gpu-mps", Scope: grovecorev1alpha1.ResourceSharingScopeAllReplicas},
-			{Name: "per-rep", Scope: grovecorev1alpha1.ResourceSharingScopePerReplica},
+		resourceSharers := ResourceSharersFromPCLQ([]grovecorev1beta1.ResourceSharingSpec{
+			{Name: "gpu-mps", Scope: grovecorev1beta1.ResourceSharingScopeAllReplicas},
+			{Name: "per-rep", Scope: grovecorev1beta1.ResourceSharingScopePerReplica},
 		})
 		InjectResourceClaimRefs(podSpec, "pcs", resourceSharers, nil)
 
@@ -148,9 +156,9 @@ func TestInjectResourceClaimRefs(t *testing.T) {
 		podSpec := &corev1.PodSpec{
 			Containers: []corev1.Container{{Name: "main"}},
 		}
-		resourceSharers := ResourceSharersFromPCLQ([]grovecorev1alpha1.ResourceSharingSpec{
-			{Name: "gpu-mps", Scope: grovecorev1alpha1.ResourceSharingScopeAllReplicas},
-			{Name: "per-rep", Scope: grovecorev1alpha1.ResourceSharingScopePerReplica},
+		resourceSharers := ResourceSharersFromPCLQ([]grovecorev1beta1.ResourceSharingSpec{
+			{Name: "gpu-mps", Scope: grovecorev1beta1.ResourceSharingScopeAllReplicas},
+			{Name: "per-rep", Scope: grovecorev1beta1.ResourceSharingScopePerReplica},
 		})
 		idx := 2
 		InjectResourceClaimRefs(podSpec, "pcs", resourceSharers, &idx)
@@ -163,10 +171,10 @@ func TestInjectResourceClaimRefs(t *testing.T) {
 		podSpec := &corev1.PodSpec{
 			Containers: []corev1.Container{{Name: "main"}},
 		}
-		resourceSharers := ResourceSharersFromPCS([]grovecorev1alpha1.PCSResourceSharingSpec{
+		resourceSharers := ResourceSharersFromPCS([]grovecorev1beta1.PCSResourceSharingSpec{
 			{
-				ResourceSharingSpec: grovecorev1alpha1.ResourceSharingSpec{Name: "gpu-mps", Scope: grovecorev1alpha1.ResourceSharingScopeAllReplicas},
-				Filter:              &grovecorev1alpha1.PCSResourceSharingFilter{ChildCliqueNames: []string{"worker"}},
+				ResourceSharingSpec: grovecorev1beta1.ResourceSharingSpec{Name: "gpu-mps", Scope: grovecorev1beta1.ResourceSharingScopeAllReplicas},
+				Filter:              &grovecorev1beta1.PCSResourceSharingFilter{ChildCliqueNames: []string{"worker"}},
 			},
 		})
 		InjectResourceClaimRefs(podSpec, "pcs", resourceSharers, nil, "worker")
@@ -177,10 +185,10 @@ func TestInjectResourceClaimRefs(t *testing.T) {
 		podSpec := &corev1.PodSpec{
 			Containers: []corev1.Container{{Name: "main"}},
 		}
-		resourceSharers := ResourceSharersFromPCS([]grovecorev1alpha1.PCSResourceSharingSpec{
+		resourceSharers := ResourceSharersFromPCS([]grovecorev1beta1.PCSResourceSharingSpec{
 			{
-				ResourceSharingSpec: grovecorev1alpha1.ResourceSharingSpec{Name: "gpu-mps", Scope: grovecorev1alpha1.ResourceSharingScopeAllReplicas},
-				Filter:              &grovecorev1alpha1.PCSResourceSharingFilter{ChildCliqueNames: []string{"worker"}},
+				ResourceSharingSpec: grovecorev1beta1.ResourceSharingSpec{Name: "gpu-mps", Scope: grovecorev1beta1.ResourceSharingScopeAllReplicas},
+				Filter:              &grovecorev1beta1.PCSResourceSharingFilter{ChildCliqueNames: []string{"worker"}},
 			},
 		})
 		InjectResourceClaimRefs(podSpec, "pcs", resourceSharers, nil, "coordinator")
@@ -192,8 +200,8 @@ func TestInjectResourceClaimRefs(t *testing.T) {
 			Containers:     []corev1.Container{{Name: "main"}, {Name: "sidecar"}},
 			InitContainers: []corev1.Container{{Name: "init"}},
 		}
-		resourceSharers := ResourceSharersFromPCLQ([]grovecorev1alpha1.ResourceSharingSpec{
-			{Name: "gpu-mps", Scope: grovecorev1alpha1.ResourceSharingScopeAllReplicas},
+		resourceSharers := ResourceSharersFromPCLQ([]grovecorev1beta1.ResourceSharingSpec{
+			{Name: "gpu-mps", Scope: grovecorev1beta1.ResourceSharingScopeAllReplicas},
 		})
 		InjectResourceClaimRefs(podSpec, "pcs", resourceSharers, nil)
 
@@ -206,11 +214,11 @@ func TestInjectResourceClaimRefs(t *testing.T) {
 // --- FindPCSGConfig ---
 
 func TestFindPCSGConfig(t *testing.T) {
-	pcs := &grovecorev1alpha1.PodCliqueSet{
+	pcs := &grovecorev1beta1.PodCliqueSet{
 		ObjectMeta: metav1.ObjectMeta{Name: "my-pcs"},
-		Spec: grovecorev1alpha1.PodCliqueSetSpec{
-			Template: grovecorev1alpha1.PodCliqueSetTemplateSpec{
-				PodCliqueScalingGroupConfigs: []grovecorev1alpha1.PodCliqueScalingGroupConfig{
+		Spec: grovecorev1beta1.PodCliqueSetSpec{
+			Template: grovecorev1beta1.PodCliqueSetTemplateSpec{
+				PodCliqueScalingGroupConfigs: []grovecorev1beta1.PodCliqueScalingGroupConfig{
 					{Name: "sga"},
 					{Name: "sgb"},
 				},
@@ -219,7 +227,7 @@ func TestFindPCSGConfig(t *testing.T) {
 	}
 
 	t.Run("match found", func(t *testing.T) {
-		pcsg := &grovecorev1alpha1.PodCliqueScalingGroup{
+		pcsg := &grovecorev1beta1.PodCliqueScalingGroup{
 			ObjectMeta: metav1.ObjectMeta{Name: "my-pcs-0-sga"},
 		}
 		cfg := FindPCSGConfig(pcs, pcsg, 0)
@@ -228,7 +236,7 @@ func TestFindPCSGConfig(t *testing.T) {
 	})
 
 	t.Run("different replica index", func(t *testing.T) {
-		pcsg := &grovecorev1alpha1.PodCliqueScalingGroup{
+		pcsg := &grovecorev1beta1.PodCliqueScalingGroup{
 			ObjectMeta: metav1.ObjectMeta{Name: "my-pcs-1-sgb"},
 		}
 		cfg := FindPCSGConfig(pcs, pcsg, 1)
@@ -237,7 +245,7 @@ func TestFindPCSGConfig(t *testing.T) {
 	})
 
 	t.Run("no match", func(t *testing.T) {
-		pcsg := &grovecorev1alpha1.PodCliqueScalingGroup{
+		pcsg := &grovecorev1beta1.PodCliqueScalingGroup{
 			ObjectMeta: metav1.ObjectMeta{Name: "my-pcs-0-nonexistent"},
 		}
 		cfg := FindPCSGConfig(pcs, pcsg, 0)
@@ -245,7 +253,7 @@ func TestFindPCSGConfig(t *testing.T) {
 	})
 
 	t.Run("wrong replica index", func(t *testing.T) {
-		pcsg := &grovecorev1alpha1.PodCliqueScalingGroup{
+		pcsg := &grovecorev1beta1.PodCliqueScalingGroup{
 			ObjectMeta: metav1.ObjectMeta{Name: "my-pcs-0-sga"},
 		}
 		cfg := FindPCSGConfig(pcs, pcsg, 1)
@@ -256,11 +264,11 @@ func TestFindPCSGConfig(t *testing.T) {
 // --- FindPCSGConfigByName ---
 
 func TestFindPCSGConfigByName(t *testing.T) {
-	pcs := &grovecorev1alpha1.PodCliqueSet{
+	pcs := &grovecorev1beta1.PodCliqueSet{
 		ObjectMeta: metav1.ObjectMeta{Name: "my-pcs"},
-		Spec: grovecorev1alpha1.PodCliqueSetSpec{
-			Template: grovecorev1alpha1.PodCliqueSetTemplateSpec{
-				PodCliqueScalingGroupConfigs: []grovecorev1alpha1.PodCliqueScalingGroupConfig{
+		Spec: grovecorev1beta1.PodCliqueSetSpec{
+			Template: grovecorev1beta1.PodCliqueSetTemplateSpec{
+				PodCliqueScalingGroupConfigs: []grovecorev1beta1.PodCliqueScalingGroupConfig{
 					{Name: "sga"},
 					{Name: "sgb"},
 				},
@@ -280,7 +288,7 @@ func TestFindPCSGConfigByName(t *testing.T) {
 	})
 
 	t.Run("consistent with FindPCSGConfig", func(t *testing.T) {
-		pcsg := &grovecorev1alpha1.PodCliqueScalingGroup{
+		pcsg := &grovecorev1beta1.PodCliqueScalingGroup{
 			ObjectMeta: metav1.ObjectMeta{Name: "my-pcs-1-sgb"},
 		}
 		byObj := FindPCSGConfig(pcs, pcsg, 1)
@@ -298,7 +306,7 @@ func TestEnsureResourceClaim(t *testing.T) {
 
 	t.Run("creates RC with correct spec, labels, and owner", func(t *testing.T) {
 		cl := fake.NewClientBuilder().WithScheme(scheme).Build()
-		owner := &grovecorev1alpha1.PodCliqueSet{
+		owner := &grovecorev1beta1.PodCliqueSet{
 			ObjectMeta: metav1.ObjectMeta{Name: "my-pcs", Namespace: "default", UID: "pcs-uid"},
 		}
 		spec := &resourcev1.ResourceClaimTemplateSpec{
@@ -325,8 +333,19 @@ func TestEnsureResourceClaim(t *testing.T) {
 	})
 
 	t.Run("updates only metadata on existing RC", func(t *testing.T) {
+		owner := testutils.NewPodCliqueSetBuilder("my-pcs", "default", "pcs-uid").Build()
 		existingRC := &resourcev1.ResourceClaim{
-			ObjectMeta: metav1.ObjectMeta{Name: "my-rc", Namespace: "default"},
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "my-rc",
+				Namespace: "default",
+				UID:       "claim-uid",
+				OwnerReferences: []metav1.OwnerReference{
+					*metav1.NewControllerRef(
+						owner,
+						grovecorev1beta1.SchemeGroupVersion.WithKind(apiconstants.KindPodCliqueSet),
+					),
+				},
+			},
 			Spec: resourcev1.ResourceClaimSpec{
 				Devices: resourcev1.DeviceClaim{
 					Requests: []resourcev1.DeviceRequest{{Name: "original-gpu"}},
@@ -334,9 +353,6 @@ func TestEnsureResourceClaim(t *testing.T) {
 			},
 		}
 		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(existingRC).Build()
-		owner := &grovecorev1alpha1.PodCliqueSet{
-			ObjectMeta: metav1.ObjectMeta{Name: "my-pcs", Namespace: "default", UID: "pcs-uid"},
-		}
 		spec := &resourcev1.ResourceClaimTemplateSpec{
 			Spec: resourcev1.ResourceClaimSpec{
 				Devices: resourcev1.DeviceClaim{
@@ -352,6 +368,8 @@ func TestEnsureResourceClaim(t *testing.T) {
 		rc := &resourcev1.ResourceClaim{}
 		err = cl.Get(context.Background(), types.NamespacedName{Name: "my-rc", Namespace: "default"}, rc)
 		require.NoError(t, err)
+		assert.Equal(t, existingRC.UID, rc.UID)
+		assert.True(t, metav1.IsControlledBy(rc, owner))
 		assert.Equal(t, "original-gpu", rc.Spec.Devices.Requests[0].Name, "spec must not be mutated")
 		assert.Equal(t, apicommon.LabelComponentNameResourceClaim, rc.Labels[apicommon.LabelComponentKey])
 		require.Len(t, rc.OwnerReferences, 1)
@@ -359,12 +377,262 @@ func TestEnsureResourceClaim(t *testing.T) {
 	})
 }
 
+func TestEnsureResourceClaimChecksControllerOwnership(t *testing.T) {
+	t.Parallel()
+
+	owner := resourceClaimPCSGOwner()
+	currentController := *metav1.NewControllerRef(
+		owner,
+		grovecorev1beta1.SchemeGroupVersion.WithKind(apiconstants.KindPodCliqueScalingGroup),
+	)
+	previousController := currentController
+	previousController.UID = "previous-owner-uid"
+
+	nonController := currentController
+	nonController.Controller = new(false)
+	nonController.BlockOwnerDeletion = new(false)
+
+	unrelatedReference := nonController
+	unrelatedReference.Name = "unrelated"
+	unrelatedReference.UID = "unrelated-owner-uid"
+
+	testCases := []struct {
+		name            string
+		ownerReferences []metav1.OwnerReference
+		wantError       bool
+	}{
+		{
+			name:            "accepts the current controller",
+			ownerReferences: []metav1.OwnerReference{currentController},
+		},
+		{
+			name:            "accepts the current controller when its reference is not first",
+			ownerReferences: []metav1.OwnerReference{unrelatedReference, currentController},
+		},
+		{
+			name:            "rejects a previous same-name controller",
+			ownerReferences: []metav1.OwnerReference{previousController},
+			wantError:       true,
+		},
+		{
+			name:      "rejects an unowned claim",
+			wantError: true,
+		},
+		{
+			name:            "rejects a non-controller reference to the current owner",
+			ownerReferences: []metav1.OwnerReference{nonController},
+			wantError:       true,
+		},
+		{
+			name:            "does not use a non-controller reference to authorize reparenting",
+			ownerReferences: []metav1.OwnerReference{nonController, previousController},
+			wantError:       true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			scheme := newTestScheme()
+			claim := resourceClaimWithOwnerReferences(tc.ownerReferences, nil)
+			updateCalls := 0
+			cl := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(claim).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Update: func(ctx context.Context, delegate client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+						updateCalls++
+						return delegate.Update(ctx, obj, opts...)
+					},
+				}).
+				Build()
+
+			key := client.ObjectKeyFromObject(claim)
+			before := &resourcev1.ResourceClaim{}
+			require.NoError(t, cl.Get(t.Context(), key, before))
+			desiredLabels := ResourceClaimLabels("pcs")
+
+			err := EnsureResourceClaim(
+				t.Context(), cl, key.Name, key.Namespace,
+				&resourcev1.ResourceClaimTemplateSpec{}, desiredLabels, owner, scheme,
+			)
+
+			after := &resourcev1.ResourceClaim{}
+			require.NoError(t, cl.Get(t.Context(), key, after))
+			if tc.wantError {
+				require.Error(t, err)
+				assert.Zero(t, updateCalls)
+				assert.Equal(t, before, after)
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, 1, updateCalls)
+			expected := before.DeepCopy()
+			maps.Copy(expected.Labels, desiredLabels)
+			expected.ResourceVersion = after.ResourceVersion
+			assert.Equal(t, expected, after)
+		})
+	}
+}
+
+func TestEnsureResourceClaimRejectsTerminatingClaim(t *testing.T) {
+	t.Parallel()
+
+	owner := resourceClaimPCSGOwner()
+	controller := *metav1.NewControllerRef(
+		owner,
+		grovecorev1beta1.SchemeGroupVersion.WithKind(apiconstants.KindPodCliqueScalingGroup),
+	)
+	deletionTimestamp := metav1.NewTime(time.Unix(1, 0))
+	claim := resourceClaimWithOwnerReferences(
+		[]metav1.OwnerReference{controller}, &deletionTimestamp,
+	)
+	scheme := newTestScheme()
+	updateCalls := 0
+	cl := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(claim).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Update: func(ctx context.Context, delegate client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				updateCalls++
+				return delegate.Update(ctx, obj, opts...)
+			},
+		}).
+		Build()
+
+	key := client.ObjectKeyFromObject(claim)
+	before := &resourcev1.ResourceClaim{}
+	require.NoError(t, cl.Get(t.Context(), key, before))
+
+	err := EnsureResourceClaim(
+		t.Context(), cl, key.Name, key.Namespace,
+		&resourcev1.ResourceClaimTemplateSpec{}, ResourceClaimLabels("pcs"), owner, scheme,
+	)
+
+	require.Error(t, err)
+	assert.Zero(t, updateCalls)
+
+	after := &resourcev1.ResourceClaim{}
+	require.NoError(t, cl.Get(t.Context(), key, after))
+	assert.Equal(t, before, after)
+}
+
+func TestEnsureResourceClaimHandlesAlreadyExists(t *testing.T) {
+	t.Parallel()
+
+	owner := resourceClaimPCSGOwner()
+	deletionTimestamp := metav1.NewTime(time.Unix(1, 0))
+	testCases := []struct {
+		name              string
+		controllerUID     types.UID
+		deletionTimestamp *metav1.Time
+		wantError         bool
+	}{
+		{
+			name:          "updates a refetched claim controlled by the current owner",
+			controllerUID: owner.UID,
+		},
+		{
+			name:          "rejects a refetched claim controlled by the previous owner",
+			controllerUID: "previous-owner-uid",
+			wantError:     true,
+		},
+		{
+			name:              "rejects a refetched terminating claim",
+			controllerUID:     owner.UID,
+			deletionTimestamp: &deletionTimestamp,
+			wantError:         true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			controller := *metav1.NewControllerRef(
+				owner,
+				grovecorev1beta1.SchemeGroupVersion.WithKind(apiconstants.KindPodCliqueScalingGroup),
+			)
+			controller.UID = tc.controllerUID
+			claim := resourceClaimWithOwnerReferences(
+				[]metav1.OwnerReference{controller}, tc.deletionTimestamp,
+			)
+			scheme := newTestScheme()
+			baseClient := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(claim).
+				Build()
+
+			key := client.ObjectKeyFromObject(claim)
+			before := &resourcev1.ResourceClaim{}
+			require.NoError(t, baseClient.Get(t.Context(), key, before))
+
+			var (
+				getCalls                    int
+				createCalls                 int
+				updateCalls                 int
+				createReturnedAlreadyExists bool
+			)
+			cl := interceptor.NewClient(baseClient, interceptor.Funcs{
+				Get: func(ctx context.Context, delegate client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					getCalls++
+					if getCalls == 1 {
+						return apierrors.NewNotFound(
+							resourcev1.SchemeGroupVersion.WithResource("resourceclaims").GroupResource(),
+							key.Name,
+						)
+					}
+					return delegate.Get(ctx, key, obj, opts...)
+				},
+				Create: func(ctx context.Context, delegate client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					createCalls++
+					err := delegate.Create(ctx, obj, opts...)
+					createReturnedAlreadyExists = apierrors.IsAlreadyExists(err)
+					return err
+				},
+				Update: func(ctx context.Context, delegate client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					updateCalls++
+					return delegate.Update(ctx, obj, opts...)
+				},
+			})
+			desiredLabels := ResourceClaimLabels("pcs")
+
+			err := EnsureResourceClaim(
+				t.Context(), cl, key.Name, key.Namespace,
+				&resourcev1.ResourceClaimTemplateSpec{}, desiredLabels, owner, scheme,
+			)
+
+			assert.Equal(t, 2, getCalls)
+			assert.Equal(t, 1, createCalls)
+			assert.True(t, createReturnedAlreadyExists)
+
+			after := &resourcev1.ResourceClaim{}
+			require.NoError(t, baseClient.Get(t.Context(), key, after))
+			if tc.wantError {
+				require.Error(t, err)
+				assert.Zero(t, updateCalls)
+				assert.Equal(t, before, after)
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, 1, updateCalls)
+			expected := before.DeepCopy()
+			maps.Copy(expected.Labels, desiredLabels)
+			expected.ResourceVersion = after.ResourceVersion
+			assert.Equal(t, expected, after)
+		})
+	}
+}
+
 // --- EnsureResourceClaims ---
 
 func TestEnsureResourceClaims(t *testing.T) {
 	scheme := newTestScheme()
 
-	templates := []grovecorev1alpha1.ResourceClaimTemplateConfig{
+	templates := []grovecorev1beta1.ResourceClaimTemplateConfig{
 		{
 			Name: "gpu-mps",
 			TemplateSpec: resourcev1.ResourceClaimTemplateSpec{
@@ -387,16 +655,16 @@ func TestEnsureResourceClaims(t *testing.T) {
 		},
 	}
 
-	owner := &grovecorev1alpha1.PodCliqueSet{
+	owner := &grovecorev1beta1.PodCliqueSet{
 		ObjectMeta: metav1.ObjectMeta{Name: "my-pcs", Namespace: "default", UID: "pcs-uid"},
 	}
 	labels := ResourceClaimLabels("my-pcs")
 
 	t.Run("creates AllReplicas RCs only when replicaIndex is nil", func(t *testing.T) {
 		cl := fake.NewClientBuilder().WithScheme(scheme).Build()
-		resourceSharers := ResourceSharersFromPCLQ([]grovecorev1alpha1.ResourceSharingSpec{
-			{Name: "gpu-mps", Scope: grovecorev1alpha1.ResourceSharingScopeAllReplicas},
-			{Name: "shared-mem", Scope: grovecorev1alpha1.ResourceSharingScopePerReplica},
+		resourceSharers := ResourceSharersFromPCLQ([]grovecorev1beta1.ResourceSharingSpec{
+			{Name: "gpu-mps", Scope: grovecorev1beta1.ResourceSharingScopeAllReplicas},
+			{Name: "shared-mem", Scope: grovecorev1beta1.ResourceSharingScopePerReplica},
 		})
 
 		err := EnsureResourceClaims(context.Background(), cl, "my-pcs", "default", resourceSharers, templates, labels, owner, scheme, nil)
@@ -412,9 +680,9 @@ func TestEnsureResourceClaims(t *testing.T) {
 
 	t.Run("creates PerReplica RCs only when replicaIndex is set", func(t *testing.T) {
 		cl := fake.NewClientBuilder().WithScheme(scheme).Build()
-		resourceSharers := ResourceSharersFromPCLQ([]grovecorev1alpha1.ResourceSharingSpec{
-			{Name: "gpu-mps", Scope: grovecorev1alpha1.ResourceSharingScopeAllReplicas},
-			{Name: "shared-mem", Scope: grovecorev1alpha1.ResourceSharingScopePerReplica},
+		resourceSharers := ResourceSharersFromPCLQ([]grovecorev1beta1.ResourceSharingSpec{
+			{Name: "gpu-mps", Scope: grovecorev1beta1.ResourceSharingScopeAllReplicas},
+			{Name: "shared-mem", Scope: grovecorev1beta1.ResourceSharingScopePerReplica},
 		})
 
 		idx := 1
@@ -447,9 +715,9 @@ func TestDeletePerReplicaRCs(t *testing.T) {
 		}
 		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(rc0, rc1, rcAll).Build()
 
-		resourceSharers := ResourceSharersFromPCLQ([]grovecorev1alpha1.ResourceSharingSpec{
-			{Name: "gpu-mps", Scope: grovecorev1alpha1.ResourceSharingScopePerReplica},
-			{Name: "gpu-mps", Scope: grovecorev1alpha1.ResourceSharingScopeAllReplicas},
+		resourceSharers := ResourceSharersFromPCLQ([]grovecorev1beta1.ResourceSharingSpec{
+			{Name: "gpu-mps", Scope: grovecorev1beta1.ResourceSharingScopePerReplica},
+			{Name: "gpu-mps", Scope: grovecorev1beta1.ResourceSharingScopeAllReplicas},
 		})
 
 		err := DeletePerReplicaRCs(context.Background(), cl, "owner", "default", resourceSharers, 1)
@@ -463,8 +731,8 @@ func TestDeletePerReplicaRCs(t *testing.T) {
 
 	t.Run("tolerates already-deleted RCs", func(t *testing.T) {
 		cl := fake.NewClientBuilder().WithScheme(scheme).Build()
-		resourceSharers := ResourceSharersFromPCLQ([]grovecorev1alpha1.ResourceSharingSpec{
-			{Name: "gpu-mps", Scope: grovecorev1alpha1.ResourceSharingScopePerReplica},
+		resourceSharers := ResourceSharersFromPCLQ([]grovecorev1beta1.ResourceSharingSpec{
+			{Name: "gpu-mps", Scope: grovecorev1beta1.ResourceSharingScopePerReplica},
 		})
 		err := DeletePerReplicaRCs(context.Background(), cl, "owner", "default", resourceSharers, 0)
 		require.NoError(t, err)
@@ -555,6 +823,36 @@ func TestCleanupStalePerReplicaRCs(t *testing.T) {
 		rc := &resourcev1.ResourceClaim{}
 		assert.NoError(t, cl.Get(context.Background(), types.NamespacedName{Name: "my-pcs-0-gpu", Namespace: "ns"}, rc))
 	})
+}
+
+func resourceClaimPCSGOwner() *grovecorev1beta1.PodCliqueScalingGroup {
+	return testutils.NewPodCliqueScalingGroupBuilder(
+		"pcs-2-workers", "default", "pcs", 2,
+	).WithOptions(func(pcsg *grovecorev1beta1.PodCliqueScalingGroup) {
+		pcsg.UID = "pcsg-uid"
+	}).Build()
+}
+
+func resourceClaimWithOwnerReferences(
+	ownerReferences []metav1.OwnerReference,
+	deletionTimestamp *metav1.Time,
+) *resourcev1.ResourceClaim {
+	return &resourcev1.ResourceClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "claim",
+			Namespace:         "default",
+			UID:               "claim-uid",
+			Labels:            map[string]string{"test.grove.io/preserve": "true"},
+			OwnerReferences:   ownerReferences,
+			Finalizers:        []string{"test.grove.io/hold"},
+			DeletionTimestamp: deletionTimestamp,
+		},
+		Spec: resourcev1.ResourceClaimSpec{
+			Devices: resourcev1.DeviceClaim{
+				Requests: []resourcev1.DeviceRequest{{Name: "original-gpu"}},
+			},
+		},
+	}
 }
 
 // Ensure ptr.To works for tests that need int pointer

@@ -16,11 +16,13 @@ package validation
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
-	groveconfigv1alpha1 "github.com/ai-dynamo/grove/operator/api/config/v1alpha1"
-	grovecorev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	"github.com/ai-dynamo/grove/operator/api/common/constants"
+	groveconfigv1beta1 "github.com/ai-dynamo/grove/operator/api/config/v1beta1"
+	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/internal/scheduler"
 	"github.com/ai-dynamo/grove/operator/internal/scheduler/kueue"
 	"github.com/ai-dynamo/grove/operator/internal/scheduler/lpx"
@@ -49,10 +51,10 @@ func TestNewHandler(t *testing.T) {
 		Logger: logr.Discard(),
 	}
 
-	cfg := groveconfigv1alpha1.OperatorConfiguration{
+	cfg := groveconfigv1beta1.OperatorConfiguration{
 		TopologyAwareScheduling: getDefaultTASConfig(),
 		Network:                 getDefaultNetworkConfig(),
-		Scheduler:               groveconfigv1alpha1.SchedulerConfiguration{Profiles: []groveconfigv1alpha1.SchedulerProfile{{Name: groveconfigv1alpha1.SchedulerNameKube}}, DefaultProfileName: string(groveconfigv1alpha1.SchedulerNameKube)},
+		Scheduler:               groveconfigv1beta1.SchedulerConfiguration{Profiles: []groveconfigv1beta1.SchedulerProfile{{Name: groveconfigv1beta1.SchedulerNameKube}}, DefaultProfileName: string(groveconfigv1beta1.SchedulerNameKube)},
 	}
 	handler := NewHandler(mgr, &cfg, testutils.NewDefaultFakeRegistry())
 	require.NotNil(t, handler)
@@ -76,7 +78,7 @@ func TestValidateCreate(t *testing.T) {
 			obj: testutils.NewPodCliqueSetBuilder("test-pcs", "default", uuid.NewUUID()).
 				WithReplicas(1).
 				WithTerminationDelay(4 * time.Hour).
-				WithCliqueStartupType(ptr.To(grovecorev1alpha1.CliqueStartupTypeAnyOrder)).
+				WithCliqueStartupType(ptr.To(grovecorev1beta1.CliqueStartupTypeAnyOrder)).
 				WithPodCliqueTemplateSpec(
 					testutils.NewPodCliqueTemplateSpecBuilder("test").
 						WithReplicas(1).
@@ -88,18 +90,18 @@ func TestValidateCreate(t *testing.T) {
 		},
 		{
 			name: "invalid PodCliqueSet with nil startup type fails validation",
-			obj: &grovecorev1alpha1.PodCliqueSet{
+			obj: &grovecorev1beta1.PodCliqueSet{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-pcs",
 					Namespace: "default",
 				},
-				Spec: grovecorev1alpha1.PodCliqueSetSpec{
-					Template: grovecorev1alpha1.PodCliqueSetTemplateSpec{
+				Spec: grovecorev1beta1.PodCliqueSetSpec{
+					Template: grovecorev1beta1.PodCliqueSetTemplateSpec{
 						StartupType: nil,
-						Cliques: []*grovecorev1alpha1.PodCliqueTemplateSpec{
+						Cliques: []*grovecorev1beta1.PodCliqueTemplateSpec{
 							{
 								Name: "test-pclq",
-								Spec: grovecorev1alpha1.PodCliqueSpec{
+								Spec: grovecorev1beta1.PodCliqueSpec{
 									RoleName: "test-pclq",
 									PodSpec:  testutils.NewPodWithBuilderWithDefaultSpec("test-pclq-xs345", "default").Build().Spec,
 									Replicas: 1,
@@ -123,14 +125,14 @@ func TestValidateCreate(t *testing.T) {
 			obj: testutils.NewPodCliqueSetBuilder("test-pcs", "default", uuid.NewUUID()).
 				WithReplicas(1).
 				WithTerminationDelay(4 * time.Hour).
-				WithCliqueStartupType(ptr.To(grovecorev1alpha1.CliqueStartupTypeAnyOrder)).
+				WithCliqueStartupType(ptr.To(grovecorev1beta1.CliqueStartupTypeAnyOrder)).
 				WithPodCliqueTemplateSpec(
 					testutils.NewPodCliqueTemplateSpecBuilder("test").
 						WithReplicas(1).
 						WithRoleName("test-role").
 						WithMinAvailable(1).
 						WithPodSpec(testutils.NewPodWithBuilderWithDefaultSpec("test-pod", "default").
-							WithSchedulerName(string(groveconfigv1alpha1.SchedulerNameVolcano)).
+							WithSchedulerName(string(groveconfigv1beta1.SchedulerNameVolcano)).
 							Build().Spec).
 						Build()).
 				Build(),
@@ -139,20 +141,20 @@ func TestValidateCreate(t *testing.T) {
 		},
 		{
 			name: "unknown scheduler name returns error without panic",
-			obj: &grovecorev1alpha1.PodCliqueSet{
+			obj: &grovecorev1beta1.PodCliqueSet{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-pcs",
 					Namespace: "default",
 				},
-				Spec: grovecorev1alpha1.PodCliqueSetSpec{
+				Spec: grovecorev1beta1.PodCliqueSetSpec{
 					Replicas: 1,
-					Template: grovecorev1alpha1.PodCliqueSetTemplateSpec{
+					Template: grovecorev1beta1.PodCliqueSetTemplateSpec{
 						TerminationDelay: ptr.To(metav1.Duration{Duration: 4 * time.Hour}),
-						StartupType:      ptr.To(grovecorev1alpha1.CliqueStartupTypeAnyOrder),
-						Cliques: []*grovecorev1alpha1.PodCliqueTemplateSpec{
+						StartupType:      ptr.To(grovecorev1beta1.CliqueStartupTypeAnyOrder),
+						Cliques: []*grovecorev1beta1.PodCliqueTemplateSpec{
 							{
 								Name: "test-pclq",
-								Spec: grovecorev1alpha1.PodCliqueSpec{
+								Spec: grovecorev1beta1.PodCliqueSpec{
 									RoleName:     "test-role",
 									Replicas:     1,
 									MinAvailable: ptr.To(int32(1)),
@@ -172,6 +174,25 @@ func TestValidateCreate(t *testing.T) {
 			expectError:   true,
 			errorContains: "schedulerName must be an enabled scheduler backend",
 		},
+		{
+			name: "empty cliques reports the missing clique without panic",
+			obj: &grovecorev1beta1.PodCliqueSet{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-pcs",
+					Namespace: "default",
+				},
+				Spec: grovecorev1beta1.PodCliqueSetSpec{
+					Replicas: 1,
+					Template: grovecorev1beta1.PodCliqueSetTemplateSpec{
+						TerminationDelay: ptr.To(metav1.Duration{Duration: 4 * time.Hour}),
+						StartupType:      ptr.To(grovecorev1beta1.CliqueStartupTypeAnyOrder),
+						Cliques:          []*grovecorev1beta1.PodCliqueTemplateSpec{},
+					},
+				},
+			},
+			expectError:   true,
+			errorContains: "at least one PodClique must be defined",
+		},
 	}
 
 	for _, tt := range tests {
@@ -183,14 +204,14 @@ func TestValidateCreate(t *testing.T) {
 				Logger: logr.Discard(),
 			}
 
-			cfg := groveconfigv1alpha1.OperatorConfiguration{
+			cfg := groveconfigv1beta1.OperatorConfiguration{
 				TopologyAwareScheduling: getDefaultTASConfig(),
 				Network:                 getDefaultNetworkConfig(),
-				Scheduler: groveconfigv1alpha1.SchedulerConfiguration{
-					Profiles: []groveconfigv1alpha1.SchedulerProfile{
-						{Name: groveconfigv1alpha1.SchedulerNameKube},
+				Scheduler: groveconfigv1beta1.SchedulerConfiguration{
+					Profiles: []groveconfigv1beta1.SchedulerProfile{
+						{Name: groveconfigv1beta1.SchedulerNameKube},
 					},
-					DefaultProfileName: string(groveconfigv1alpha1.SchedulerNameKube),
+					DefaultProfileName: string(groveconfigv1beta1.SchedulerNameKube),
 				},
 			}
 			handler := NewHandler(mgr, &cfg, testutils.NewDefaultFakeRegistry())
@@ -212,16 +233,16 @@ func TestValidateCreate(t *testing.T) {
 }
 
 func TestValidatePodCliqueSetWithLPXBackend(t *testing.T) {
-	profile := groveconfigv1alpha1.SchedulerProfile{Name: groveconfigv1alpha1.SchedulerNameLPX}
+	profile := groveconfigv1beta1.SchedulerProfile{Name: groveconfigv1beta1.SchedulerNameLPX}
 	registry := &testutils.FakeSchedulerRegistry{
 		Backends: map[string]scheduler.Backend{
-			string(groveconfigv1alpha1.SchedulerNameKube): testutils.NewFakeSchedulerBackend(
-				string(groveconfigv1alpha1.SchedulerNameKube),
+			string(groveconfigv1beta1.SchedulerNameKube): testutils.NewFakeSchedulerBackend(
+				string(groveconfigv1beta1.SchedulerNameKube),
 			),
-			string(groveconfigv1alpha1.SchedulerNameLPX): lpx.New(nil, profile,
-				testutils.NewFakeSchedulerBackend(string(groveconfigv1alpha1.SchedulerNameKai))),
+			string(groveconfigv1beta1.SchedulerNameLPX): lpx.New(nil, profile,
+				testutils.NewFakeSchedulerBackend(string(groveconfigv1beta1.SchedulerNameKai))),
 		},
-		DefaultBackend: string(groveconfigv1alpha1.SchedulerNameKube),
+		DefaultBackend: string(groveconfigv1beta1.SchedulerNameKube),
 	}
 	handler := &Handler{schedRegistry: registry}
 	pcs := testutils.NewPodCliqueSetBuilder("test-pcs", "default", uuid.NewUUID()).
@@ -230,7 +251,7 @@ func TestValidatePodCliqueSetWithLPXBackend(t *testing.T) {
 				WithRoleName("worker").
 				WithReplicas(1).
 				WithPodSpec(corev1.PodSpec{
-					SchedulerName: string(groveconfigv1alpha1.SchedulerNameLPX),
+					SchedulerName: string(groveconfigv1beta1.SchedulerNameLPX),
 					Containers: []corev1.Container{{
 						Name:  "worker",
 						Image: "worker",
@@ -240,12 +261,44 @@ func TestValidatePodCliqueSetWithLPXBackend(t *testing.T) {
 		).
 		Build()
 
-	require.NoError(t, handler.validatePodCliqueSetWithBackend(context.Background(), pcs))
+	_, err := handler.validatePodCliqueSetWithBackend(context.Background(), pcs)
+	require.NoError(t, err)
 
-	pcs.Spec.Template.TopologyConstraint = &grovecorev1alpha1.TopologyConstraint{}
-	err := handler.validatePodCliqueSetWithBackend(context.Background(), pcs)
+	pcs.Spec.Template.TopologyConstraint = &grovecorev1beta1.TopologyConstraint{}
+	_, err = handler.validatePodCliqueSetWithBackend(context.Background(), pcs)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "does not support Grove topology constraints")
+}
+
+// warningBackend is a scheduler backend that returns fixed admission warnings and records the old PodCliqueSet it saw.
+type warningBackend struct {
+	scheduler.Backend
+	warnings []string
+	gotOld   *grovecorev1beta1.PodCliqueSet
+}
+
+func (b *warningBackend) WarnPodCliqueSet(_ context.Context, _ *grovecorev1beta1.PodCliqueSet, opts ...scheduler.ValidateOption) []string {
+	b.gotOld = scheduler.NewValidateOptions(opts...).OldPCS
+	return b.warnings
+}
+
+// TestValidatePodCliqueSetWithBackendReturnsWarnings tests that the warnings of a backend implementing
+// scheduler.PodCliqueSetWarner are returned with the backend's options, alongside its validation result.
+func TestValidatePodCliqueSetWithBackendReturnsWarnings(t *testing.T) {
+	backend := &warningBackend{Backend: testutils.NewFakeSchedulerBackend("warner"), warnings: []string{"placed independently"}}
+	handler := &Handler{schedRegistry: &testutils.FakeSchedulerRegistry{
+		Backends:       map[string]scheduler.Backend{"warner": backend},
+		DefaultBackend: "warner",
+	}}
+	pcs := testutils.NewPodCliqueSetBuilder("test-pcs", "default", uuid.NewUUID()).
+		WithPodCliqueTemplateSpec(testutils.NewPodCliqueTemplateSpecBuilder("worker").WithReplicas(1).Build()).
+		Build()
+	oldPCS := pcs.DeepCopy()
+
+	warnings, err := handler.validatePodCliqueSetWithBackend(context.Background(), pcs, scheduler.WithOldPodCliqueSet(oldPCS))
+	require.NoError(t, err)
+	assert.Equal(t, admission.Warnings{"placed independently"}, warnings)
+	assert.Same(t, oldPCS, backend.gotOld)
 }
 
 // TestValidateUpdatePassesOldPodCliqueSetToBackend tests that the scheduler backend sees the PodCliqueSet before an update.
@@ -253,21 +306,21 @@ func TestValidateUpdatePassesOldPodCliqueSetToBackend(t *testing.T) {
 	cl := testutils.NewTestClientBuilder().Build()
 	mgr := &testutils.FakeManager{Client: cl, Scheme: cl.Scheme(), Logger: logr.Discard()}
 	kueueBackend := kueue.New(cl, cl.Scheme(), record.NewFakeRecorder(10),
-		groveconfigv1alpha1.SchedulerProfile{Name: groveconfigv1alpha1.SchedulerNameKueue})
+		groveconfigv1beta1.SchedulerProfile{Name: groveconfigv1beta1.SchedulerNameKueue})
 	require.NoError(t, kueueBackend.Init(nil))
-	cfg := groveconfigv1alpha1.OperatorConfiguration{
+	cfg := groveconfigv1beta1.OperatorConfiguration{
 		TopologyAwareScheduling: getDefaultTASConfig(),
 		Network:                 getDefaultNetworkConfig(),
 	}
 	handler := NewHandler(mgr, &cfg, &testutils.FakeSchedulerRegistry{
-		Backends:       map[string]scheduler.Backend{string(groveconfigv1alpha1.SchedulerNameKueue): kueueBackend},
-		DefaultBackend: string(groveconfigv1alpha1.SchedulerNameKueue),
+		Backends:       map[string]scheduler.Backend{string(groveconfigv1beta1.SchedulerNameKueue): kueueBackend},
+		DefaultBackend: string(groveconfigv1beta1.SchedulerNameKueue),
 	})
-	newPCS := func(queueName string) *grovecorev1alpha1.PodCliqueSet {
+	newPCS := func(queueName string) *grovecorev1beta1.PodCliqueSet {
 		pcs := testutils.NewPodCliqueSetBuilder("test-pcs", "default", uuid.NewUUID()).
 			WithReplicas(1).
 			WithTerminationDelay(4 * time.Hour).
-			WithCliqueStartupType(ptr.To(grovecorev1alpha1.CliqueStartupTypeAnyOrder)).
+			WithCliqueStartupType(ptr.To(grovecorev1beta1.CliqueStartupTypeAnyOrder)).
 			WithPodCliqueTemplateSpec(
 				testutils.NewPodCliqueTemplateSpecBuilder("test").
 					WithReplicas(1).
@@ -285,9 +338,59 @@ func TestValidateUpdatePassesOldPodCliqueSetToBackend(t *testing.T) {
 	require.ErrorContains(t, err, `does not support changing label "kueue.x-k8s.io/queue-name" ("a" -> "b")`)
 }
 
+type rejectingBackend struct {
+	scheduler.Backend
+	err error
+}
+
+func (b *rejectingBackend) ValidatePodCliqueSet(_ context.Context, _ *grovecorev1beta1.PodCliqueSet, _ ...scheduler.ValidateOption) error {
+	return b.err
+}
+
+// TestBackendRejectionReportsOnlyTheReason tests that a scheduler backend's rejection is reported with its reason
+// alone, on create and on update, and that the PodCliqueSet spec is not printed as the rejected value.
+func TestBackendRejectionReportsOnlyTheReason(t *testing.T) {
+	const reason = `PodCliqueSet default/test-pcs must set label "kueue.x-k8s.io/queue-name" for Kueue queue selection`
+	cl := testutils.NewTestClientBuilder().Build()
+	mgr := &testutils.FakeManager{Client: cl, Scheme: cl.Scheme(), Logger: logr.Discard()}
+	cfg := groveconfigv1beta1.OperatorConfiguration{
+		TopologyAwareScheduling: getDefaultTASConfig(),
+		Network:                 getDefaultNetworkConfig(),
+	}
+	handler := NewHandler(mgr, &cfg, &testutils.FakeSchedulerRegistry{
+		Backends:       map[string]scheduler.Backend{"rejecter": &rejectingBackend{Backend: testutils.NewFakeSchedulerBackend("rejecter"), err: errors.New(reason)}},
+		DefaultBackend: "rejecter",
+	})
+	newPCS := func() *grovecorev1beta1.PodCliqueSet {
+		return testutils.NewPodCliqueSetBuilder("test-pcs", "default", uuid.NewUUID()).
+			WithReplicas(1).
+			WithTerminationDelay(4 * time.Hour).
+			WithCliqueStartupType(ptr.To(grovecorev1beta1.CliqueStartupTypeAnyOrder)).
+			WithPodCliqueTemplateSpec(
+				testutils.NewPodCliqueTemplateSpecBuilder("test").
+					WithReplicas(1).
+					WithRoleName("test-role").
+					WithMinAvailable(1).
+					Build()).
+			Build()
+	}
+
+	_, createErr := handler.ValidateCreate(context.Background(), newPCS())
+	_, updateErr := handler.ValidateUpdate(context.Background(), newPCS(), newPCS())
+
+	for name, err := range map[string]error{"create": createErr, "update": updateErr} {
+		t.Run(name, func(t *testing.T) {
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "spec: Invalid value: "+reason)
+			assert.NotContains(t, err.Error(), `"cliques"`)
+			assert.NotContains(t, err.Error(), `"replicas"`)
+		})
+	}
+}
+
 // TestValidateUpdate tests validation of PodCliqueSet update requests.
 func TestValidateUpdate(t *testing.T) {
-	startupType := ptr.To(grovecorev1alpha1.CliqueStartupTypeAnyOrder)
+	startupType := ptr.To(grovecorev1beta1.CliqueStartupTypeAnyOrder)
 	tests := []struct {
 		// name identifies this test case
 		name string
@@ -332,7 +435,7 @@ func TestValidateUpdate(t *testing.T) {
 			newObj: testutils.NewPodCliqueSetBuilder("test", "default", uuid.NewUUID()).
 				WithReplicas(1).
 				WithTerminationDelay(4 * time.Hour).
-				WithCliqueStartupType(ptr.To(grovecorev1alpha1.CliqueStartupTypeAnyOrder)).
+				WithCliqueStartupType(ptr.To(grovecorev1beta1.CliqueStartupTypeAnyOrder)).
 				WithPodCliqueTemplateSpec(
 					testutils.NewPodCliqueTemplateSpecBuilder("test").
 						WithReplicas(1).
@@ -348,7 +451,7 @@ func TestValidateUpdate(t *testing.T) {
 			oldObj: testutils.NewPodCliqueSetBuilder("test", "default", uuid.NewUUID()).
 				WithReplicas(1).
 				WithTerminationDelay(4 * time.Hour).
-				WithCliqueStartupType(ptr.To(grovecorev1alpha1.CliqueStartupTypeAnyOrder)).
+				WithCliqueStartupType(ptr.To(grovecorev1beta1.CliqueStartupTypeAnyOrder)).
 				WithPodCliqueTemplateSpec(
 					testutils.NewPodCliqueTemplateSpecBuilder("test").
 						WithReplicas(1).
@@ -365,7 +468,7 @@ func TestValidateUpdate(t *testing.T) {
 			oldObj: testutils.NewPodCliqueSetBuilder("test-pcs", "default", uuid.NewUUID()).
 				WithReplicas(1).
 				WithTerminationDelay(4 * time.Hour).
-				WithCliqueStartupType(ptr.To(grovecorev1alpha1.CliqueStartupTypeInOrder)).
+				WithCliqueStartupType(ptr.To(grovecorev1beta1.CliqueStartupTypeInOrder)).
 				WithPodCliqueTemplateSpec(
 					testutils.NewPodCliqueTemplateSpecBuilder("test").
 						WithReplicas(1).
@@ -376,7 +479,7 @@ func TestValidateUpdate(t *testing.T) {
 			newObj: testutils.NewPodCliqueSetBuilder("test-pcs", "default", uuid.NewUUID()).
 				WithReplicas(1).
 				WithTerminationDelay(4 * time.Hour).
-				WithCliqueStartupType(ptr.To(grovecorev1alpha1.CliqueStartupTypeAnyOrder)).
+				WithCliqueStartupType(ptr.To(grovecorev1beta1.CliqueStartupTypeAnyOrder)).
 				WithPodCliqueTemplateSpec(
 					testutils.NewPodCliqueTemplateSpecBuilder("test").
 						WithReplicas(1).
@@ -398,14 +501,14 @@ func TestValidateUpdate(t *testing.T) {
 				Logger: logr.Discard(),
 			}
 
-			cfg := groveconfigv1alpha1.OperatorConfiguration{
+			cfg := groveconfigv1beta1.OperatorConfiguration{
 				TopologyAwareScheduling: getDefaultTASConfig(),
 				Network:                 getDefaultNetworkConfig(),
-				Scheduler: groveconfigv1alpha1.SchedulerConfiguration{
-					Profiles: []groveconfigv1alpha1.SchedulerProfile{
-						{Name: groveconfigv1alpha1.SchedulerNameKube},
+				Scheduler: groveconfigv1beta1.SchedulerConfiguration{
+					Profiles: []groveconfigv1beta1.SchedulerProfile{
+						{Name: groveconfigv1beta1.SchedulerNameKube},
 					},
-					DefaultProfileName: string(groveconfigv1alpha1.SchedulerNameKube),
+					DefaultProfileName: string(groveconfigv1beta1.SchedulerNameKube),
 				},
 			}
 			handler := NewHandler(mgr, &cfg, testutils.NewDefaultFakeRegistry())
@@ -435,10 +538,10 @@ func TestValidateDelete(t *testing.T) {
 		Logger: logr.Discard(),
 	}
 
-	cfg := groveconfigv1alpha1.OperatorConfiguration{
+	cfg := groveconfigv1beta1.OperatorConfiguration{
 		TopologyAwareScheduling: getDefaultTASConfig(),
 		Network:                 getDefaultNetworkConfig(),
-		Scheduler:               groveconfigv1alpha1.SchedulerConfiguration{Profiles: []groveconfigv1alpha1.SchedulerProfile{{Name: groveconfigv1alpha1.SchedulerNameKube}}, DefaultProfileName: string(groveconfigv1alpha1.SchedulerNameKube)},
+		Scheduler:               groveconfigv1beta1.SchedulerConfiguration{Profiles: []groveconfigv1beta1.SchedulerProfile{{Name: groveconfigv1beta1.SchedulerNameKube}}, DefaultProfileName: string(groveconfigv1beta1.SchedulerNameKube)},
 	}
 	handler := NewHandler(mgr, &cfg, testutils.NewDefaultFakeRegistry())
 
@@ -447,7 +550,7 @@ func TestValidateDelete(t *testing.T) {
 	pcs := testutils.NewPodCliqueSetBuilder("test", "default", uuid.NewUUID()).
 		WithReplicas(1).
 		WithTerminationDelay(4 * time.Hour).
-		WithCliqueStartupType(ptr.To(grovecorev1alpha1.CliqueStartupTypeAnyOrder)).
+		WithCliqueStartupType(ptr.To(grovecorev1beta1.CliqueStartupTypeAnyOrder)).
 		WithPodCliqueTemplateSpec(
 			testutils.NewPodCliqueTemplateSpecBuilder("test").
 				WithReplicas(1).
@@ -458,6 +561,58 @@ func TestValidateDelete(t *testing.T) {
 	warnings, err := handler.ValidateDelete(ctx, pcs)
 	assert.NoError(t, err)
 	assert.Empty(t, warnings)
+}
+
+// TestDeletingPodCliqueSetWithHPANameCollision tests that a PodCliqueSet admitted before the HPA name collision check,
+// which has an autoscaled PodClique and an autoscaled PodCliqueScalingGroup with the same name, can still be deleted:
+// the delete is admitted, and so is the operator's update that removes the finalizer. Rejecting every collision on
+// update instead of only new ones would leave such a PodCliqueSet stuck on its finalizer.
+func TestDeletingPodCliqueSetWithHPANameCollision(t *testing.T) {
+	cl := testutils.NewTestClientBuilder().Build()
+	mgr := &testutils.FakeManager{
+		Client: cl,
+		Scheme: cl.Scheme(),
+		Logger: logr.Discard(),
+	}
+	cfg := groveconfigv1beta1.OperatorConfiguration{
+		TopologyAwareScheduling: getDefaultTASConfig(),
+		Network:                 getDefaultNetworkConfig(),
+		Scheduler:               groveconfigv1beta1.SchedulerConfiguration{Profiles: []groveconfigv1beta1.SchedulerProfile{{Name: groveconfigv1beta1.SchedulerNameKube}}, DefaultProfileName: string(groveconfigv1beta1.SchedulerNameKube)},
+	}
+	handler := NewHandler(mgr, &cfg, testutils.NewDefaultFakeRegistry())
+	ctx := context.Background()
+
+	scaleConfig := func() *grovecorev1beta1.AutoScalingConfig {
+		return &grovecorev1beta1.AutoScalingConfig{MinReplicas: ptr.To(int32(1)), MaxReplicas: 3}
+	}
+	colliding := createTestPodCliqueSet("inference")
+	prefill := createPodCliqueTemplate("prefill")
+	prefill.Spec.ScaleConfig = scaleConfig()
+	colliding.Spec.Template.Cliques = append(colliding.Spec.Template.Cliques, prefill, createPodCliqueTemplate("pworker"))
+	colliding.Spec.Template.PodCliqueScalingGroupConfigs = []grovecorev1beta1.PodCliqueScalingGroupConfig{{
+		Name:         "prefill",
+		CliqueNames:  []string{"pworker"},
+		Replicas:     ptr.To(int32(1)),
+		MinAvailable: ptr.To(int32(1)),
+		ScaleConfig:  scaleConfig(),
+	}}
+	colliding.Finalizers = []string{constants.FinalizerPodCliqueSet}
+
+	// The check itself still rejects creating this PodCliqueSet.
+	_, err := handler.ValidateCreate(ctx, colliding)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "HorizontalPodAutoscaler inference-<replica>-prefill")
+
+	warnings, err := handler.ValidateDelete(ctx, colliding)
+	assert.NoError(t, err)
+	assert.Empty(t, warnings)
+
+	deleting := colliding.DeepCopy()
+	deleting.DeletionTimestamp = ptr.To(metav1.Now())
+	finalizerRemoved := deleting.DeepCopy()
+	finalizerRemoved.Finalizers = nil
+	_, err = handler.ValidateUpdate(ctx, deleting, finalizerRemoved)
+	assert.NoError(t, err)
 }
 
 // TestCastToPodCliqueSet tests casting runtime.Object to PodCliqueSet.
@@ -475,7 +630,7 @@ func TestCastToPodCliqueSet(t *testing.T) {
 			obj: testutils.NewPodCliqueSetBuilder("test", "default", uuid.NewUUID()).
 				WithReplicas(1).
 				WithTerminationDelay(4 * time.Hour).
-				WithCliqueStartupType(ptr.To(grovecorev1alpha1.CliqueStartupTypeAnyOrder)).
+				WithCliqueStartupType(ptr.To(grovecorev1beta1.CliqueStartupTypeAnyOrder)).
 				WithPodCliqueTemplateSpec(
 					testutils.NewPodCliqueTemplateSpecBuilder("test").
 						WithReplicas(1).
@@ -551,10 +706,10 @@ func TestLogValidatorFunctionInvocation(t *testing.T) {
 				Logger: logr.Discard(),
 			}
 
-			cfg := groveconfigv1alpha1.OperatorConfiguration{
+			cfg := groveconfigv1beta1.OperatorConfiguration{
 				TopologyAwareScheduling: getDefaultTASConfig(),
 				Network:                 getDefaultNetworkConfig(),
-				Scheduler:               groveconfigv1alpha1.SchedulerConfiguration{Profiles: []groveconfigv1alpha1.SchedulerProfile{{Name: groveconfigv1alpha1.SchedulerNameKube}}, DefaultProfileName: string(groveconfigv1alpha1.SchedulerNameKube)},
+				Scheduler:               groveconfigv1beta1.SchedulerConfiguration{Profiles: []groveconfigv1beta1.SchedulerProfile{{Name: groveconfigv1beta1.SchedulerNameKube}}, DefaultProfileName: string(groveconfigv1beta1.SchedulerNameKube)},
 			}
 			handler := NewHandler(mgr, &cfg, testutils.NewDefaultFakeRegistry())
 
@@ -569,15 +724,15 @@ func TestLogValidatorFunctionInvocation(t *testing.T) {
 // ---------------------------- Helper Functions ----------------------------
 
 // getDefaultTASConfig returns a default TAS configuration with TAS disabled.
-func getDefaultTASConfig() groveconfigv1alpha1.TopologyAwareSchedulingConfiguration {
-	return groveconfigv1alpha1.TopologyAwareSchedulingConfiguration{
+func getDefaultTASConfig() groveconfigv1beta1.TopologyAwareSchedulingConfiguration {
+	return groveconfigv1beta1.TopologyAwareSchedulingConfiguration{
 		Enabled: false,
 	}
 }
 
 // getDefaultNetworkConfig returns a default network configuration with MNNVL disabled.
-func getDefaultNetworkConfig() groveconfigv1alpha1.NetworkAcceleration {
-	return groveconfigv1alpha1.NetworkAcceleration{
+func getDefaultNetworkConfig() groveconfigv1beta1.NetworkAcceleration {
+	return groveconfigv1beta1.NetworkAcceleration{
 		AutoMNNVLEnabled: false,
 	}
 }

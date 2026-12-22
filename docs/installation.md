@@ -2,8 +2,14 @@
 
 ## Kubernetes compatibility
 
-The minimum tested Kubernetes version is 1.34. See the
-[compatibility matrix](../README.md#kubernetes-compatibility).
+Grove validates the following Kubernetes minor release lines in CI. The minimum tested version is 1.34.
+
+| Kubernetes | K3s image | CI coverage |
+| :--- | :--- | :--- |
+| `1.34` | `rancher/k3s:v1.34.11-k3s1` | Compatibility smoke suite |
+| `1.35` | `rancher/k3s:v1.35.5-k3s1` | Regular E2E jobs |
+
+The compatibility smoke suite exercises representative installation, scheduling, deletion, update, topology, and resource-sharing paths on the minimum supported version. Full behavioral coverage runs through the regular E2E jobs on Kubernetes 1.35. Scale, AutoMNNVL, startup-ordering, and upgrade tests remain on their dedicated CI targets.
 
 To install Grove, you can choose one of the following options:
 - Install Grove from the published Helm charts under the [GitHub packages section](https://github.com/orgs/ai-dynamo/packages?repo_name=grove).
@@ -103,8 +109,9 @@ You can configure the Grove operator by modifying the [values.yaml](../operator/
 This make target leverages Grove [Helm](https://helm.sh/) charts and [Skaffold](https://skaffold.dev/) to install the following resources to the cluster:
 
 - [CRDs](../operator/charts):
-  - Grove operator CRD - `podcliquesets.grove.io`, `podcliques.grove.io` and `podcliquescalinggroups.grove.io`.
-  - Grove Scheduler CRDs - `podgangs.scheduler.grove.io`.
+  - Grove operator CRDs - `podcliquesets.grove.io`, `podcliques.grove.io`, `podcliquescalinggroups.grove.io`,
+    `clustertopologybindings.grove.io`, and `podgangmaps.grove.io`.
+  - Grove scheduler CRD - `podgangs.scheduler.grove.io`.
 - All Grove operator resources defined as a part of [Grove Helm chart templates](../operator/charts/templates).
 
 ## Certificate Management
@@ -122,6 +129,12 @@ On clusters with NVIDIA MNNVL support, you can enable automatic Multi-Node NVLin
 Follow the instructions in the [quickstart guide](quickstart.md) to deploy a PodCliqueSet and validate your installation.
 
 ## Upgrade Notes
+
+### v0.2.0-beta1: grove.io/v1beta1
+
+v0.2.0-beta1 stores Grove objects as `grove.io/v1beta1` and deprecates `grove.io/v1alpha1`. Existing objects move
+to `v1beta1` the next time they are written. See [Upgrading to v0.2.0-beta1](user-guide/upgrading-to-v1beta1-v0.2.0-beta1.md)
+for the upgrade, its verification, and the downgrade procedure.
 
 ### ClusterTopology renamed to ClusterTopologyBinding
 
@@ -157,10 +170,9 @@ release containing the update that allowed administrators to create
 ## Advanced: `helm template` and GitOps
 
 `helm template` does not render the chart's `crds/` directory unless
-`--include-crds` is passed, so installs via `helm template | kubectl apply`,
-ArgoCD, Flux, or Kustomize fail with missing CRDs by default. Set
-`crdInstaller.enabled=true` to install and upgrade CRDs from an init
-container instead.
+`--include-crds` is passed. Use that flag for a fresh install. The CRD installer
+init container always configures the PodCliqueSet conversion webhook. Set
+`crdInstaller.upgradeCRDs=true` to also upgrade existing CRDs from the operator bundle.
 
 In the same workflows you should also set `webhookServerSecret.enabled=false`:
 the chart otherwise renders an empty `grove-webhook-server-cert` Secret that
@@ -168,16 +180,20 @@ overwrites the auto-generated TLS material on every re-apply or GitOps sync,
 breaking the webhook. With it disabled, the operator creates and manages the
 Secret itself.
 
+> **Note:** Reapplying the generated PodCliqueSet CRD after the operator Pod starts can restore the generated
+> conversion webhook address. Restart the operator Pod after such a sync so that the CRD installer configures
+> the address for the release namespace and `service.name`.
+
 ```bash
 helm template grove oci://ghcr.io/ai-dynamo/grove/grove-charts \
   --version <version> \
-  --set crdInstaller.enabled=true \
+  --include-crds \
+  --set crdInstaller.upgradeCRDs=true \
   --set webhookServerSecret.enabled=false \
   | kubectl apply -f -
 ```
 
-See [GREP-436](proposals/436-crd-upgrader/README.md#note-for-helm-template--gitops-users)
-for the CRD design details and the alternative `--include-crds` workflow.
+See [GREP-436](proposals/436-crd-upgrader/README.md) for the CRD design details.
 
 ## Troubleshooting
 
@@ -289,10 +305,40 @@ If you encounter issues not covered here:
 
 ## Supported Schedulers
 
-Currently the following schedulers support gang scheduling of `PodGang`s created by the Grove operator:
+Grove hands each `PodGang` to a scheduler backend. Enable a backend by listing its profile under `config.scheduler.profiles`
+in the Helm values, and choose the default with `config.scheduler.defaultProfileName`. Install the scheduler itself first.
+
+| Profile | Scheduler | Gang scheduling | Notes |
+| :--- | :--- | :--- | :--- |
+| `kai-scheduler` | [KAI Scheduler](https://github.com/kai-scheduler/kai-scheduler) | Yes | Enabled in the default Helm values. Details below. |
+| `volcano` | [Volcano](https://volcano.sh/) | Yes | Does not support `topologyConstraint`. See [GREP-376](proposals/376-volcano-scheduler-backend/README.md). |
+| `kueue` | [Kueue](https://kueue.sigs.k8s.io/) | Yes, through Kueue admission | Grove creates a prebuilt Kueue `Workload` per `PodGang`. Does not support `autoScalingConfig` on a PodClique; set it on a PodCliqueScalingGroup instead. See [GREP-704](proposals/704-kueue-tas-integration/README.md). |
+| `default-scheduler` | Kubernetes default scheduler | Not yet | Always available. Used when a PodCliqueSet sets no `schedulerName`, unless `defaultProfileName` names another profile. See [Default Kubernetes scheduler](#default-kubernetes-scheduler) below. |
+
+KAI Scheduler requirements:
 
 - [kai-scheduler/kai-scheduler](https://github.com/kai-scheduler/kai-scheduler)
   - Topology Aware Scheduling (TAS) requires [v0.15.2](https://github.com/kai-scheduler/kai-scheduler/releases/tag/v0.15.2)+
-  - Disable KAI stale-gang eviction with
-    `--set-string scheduler.args.default-staleness-grace-period=-1`. KAI's default eviction can terminate a
-    partially scheduled gang before Grove's controller-owned termination delay.
+  - Grove disables KAI stale-gang eviction on the PodGroups it creates, because Grove terminates a gang
+    itself after the PodCliqueSet's `terminationDelay`. This requires
+    [v0.17.0](https://github.com/kai-scheduler/kai-scheduler/releases/tag/v0.17.0)+.
+  - With an older KAI version, disable stale-gang eviction for the whole cluster with
+    `--set-string scheduler.args.default-staleness-grace-period=-1s`.
+  - See the [KAI Scheduler user guide](user-guide/kai-scheduler.md) for the KAI metadata Grove reads from a PodCliqueSet.
+- [Kueue](https://kueue.sigs.k8s.io/) v0.20.1
+  - Kueue reserves quota for a whole PodGang at admission. The scheduler then binds each Pod on its own.
+  - See the [Kueue integration user guide](user-guide/kueue-integration.md).
+
+### Default Kubernetes scheduler
+
+**Current behavior.** The `default-scheduler` backend creates no gang object and is not topology-aware. The scheduler places each pod on its own, so a gang can be partly placed, and `topologyConstraint` is not enforced. Grove still creates the cliques and scaling groups, applies startup order, scales each level, and terminates gangs that stay below their minimums.
+
+**Planned: gang scheduling through the Kubernetes Workload API.** [GREP-531](proposals/531-default-scheduler-hierarchical-scheduling/README.md) maps each PodGang onto the upstream workload-aware scheduling objects, including required topology constraints. It will be opt-in, and needs:
+
+- Kubernetes 1.37 or later.
+- The `GenericWorkload` feature gate on kube-apiserver, kube-scheduler, and kube-controller-manager. It is beta and disabled by default in Kubernetes 1.37.
+- The `CompositePodGroup` and `TopologyAwareWorkloadScheduling` feature gates on kube-apiserver and kube-scheduler. Both are alpha and disabled by default in Kubernetes 1.37.
+
+Per GREP-531, gang scheduling for `default-scheduler` is off by default, and the Grove operator fails at startup if it is enabled without these prerequisites. Managed Kubernetes services often do not allow alpha feature gates.
+
+Tracking: epic [#854](https://github.com/ai-dynamo/grove/issues/854), implementation [#893](https://github.com/ai-dynamo/grove/pull/893), and the Kubernetes 1.37 dependency upgrade [#855](https://github.com/ai-dynamo/grove/pull/855). Upstream: [Kubernetes v1.37 workload-aware scheduling](https://kubernetes.io/blog/2026/09/08/kubernetes-v1-37-advancing-workload-aware-scheduling/).

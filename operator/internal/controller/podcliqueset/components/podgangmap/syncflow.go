@@ -21,9 +21,10 @@ import (
 	"strconv"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
-	grovecorev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
+	"github.com/ai-dynamo/grove/operator/internal/constants"
 	"github.com/ai-dynamo/grove/operator/internal/controller/common/component"
-	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/components/sync"
+	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/sync"
 	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
 	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
 	k8sutils "github.com/ai-dynamo/grove/operator/internal/utils/kubernetes"
@@ -38,12 +39,11 @@ import (
 // It is populated at the start of the synchronization and read-only thereafter.
 type syncSnapshot struct {
 	logger                                   logr.Logger
-	pcs                                      *grovecorev1alpha1.PodCliqueSet
+	pcs                                      *grovecorev1beta1.PodCliqueSet
 	expectedPCSReplicaIndices                []int
-	scaleInPCSReplicaIndices                 []int
-	existingStandalonePCLQsByPCSReplicaIndex map[int][]grovecorev1alpha1.PodClique
-	existingPCSGsByPCSReplicaIndex           map[int][]grovecorev1alpha1.PodCliqueScalingGroup
-	existingPGMsByPCSReplicaIndex            map[int]*grovecorev1alpha1.PodGangMap
+	existingStandalonePCLQsByPCSReplicaIndex map[int][]grovecorev1beta1.PodClique
+	existingPCSGsByPCSReplicaIndex           map[int][]grovecorev1beta1.PodCliqueScalingGroup
+	existingPGMsByPCSReplicaIndex            map[int]*grovecorev1beta1.PodGangMap
 	existingPodGangsByPCSReplicaIndex        map[int][]groveschedulerv1alpha1.PodGang
 	// mvuTemplate is the fixed Minimum Updateable Unit composition for a coherent update. It is computed
 	// once while a coherent update is in progress and is nil otherwise.
@@ -51,12 +51,11 @@ type syncSnapshot struct {
 }
 
 // takeSnapshot queries the live resources and creates a syncSnapshot.
-func (r _resource) takeSnapshot(ctx context.Context, logger logr.Logger, pcs *grovecorev1alpha1.PodCliqueSet, state *pcssync.State) (syncSnap *syncSnapshot, err error) {
+func (r _resource) takeSnapshot(ctx context.Context, logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, state *pcssync.State) (syncSnap *syncSnapshot, err error) {
 	syncSnap = &syncSnapshot{
 		logger:                    logger,
 		pcs:                       pcs,
 		expectedPCSReplicaIndices: state.ExpectedReplicaIndices,
-		scaleInPCSReplicaIndices:  state.ScaleInReplicaIndices,
 	}
 	syncSnap.existingStandalonePCLQsByPCSReplicaIndex, err = r.getExistingStandalonePCLQsByPCSReplicaIndex(ctx, pcs)
 	if err != nil {
@@ -81,7 +80,7 @@ func (r _resource) takeSnapshot(ctx context.Context, logger logr.Logger, pcs *gr
 }
 
 // getExistingStandalonePCLQsByPCSReplicaIndex fetches all standalone PodCliques for the PCS and groups them by PCS replica index.
-func (r _resource) getExistingStandalonePCLQsByPCSReplicaIndex(ctx context.Context, pcs *grovecorev1alpha1.PodCliqueSet) (map[int][]grovecorev1alpha1.PodClique, error) {
+func (r _resource) getExistingStandalonePCLQsByPCSReplicaIndex(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet) (map[int][]grovecorev1beta1.PodClique, error) {
 	standalonePCLQsByPCSReplicaIndex, err := componentutils.GetStandalonePCLQsByPCSReplicaIndex(ctx, r.client, pcs.ObjectMeta)
 	if err != nil {
 		return nil, groveerr.WrapError(err,
@@ -94,7 +93,7 @@ func (r _resource) getExistingStandalonePCLQsByPCSReplicaIndex(ctx context.Conte
 }
 
 // getExistingPCSGsByPCSReplicaIndex fetches all PodCliqueScalingGroups for the PCS and groups them by PCS replica index.
-func (r _resource) getExistingPCSGsByPCSReplicaIndex(ctx context.Context, pcs *grovecorev1alpha1.PodCliqueSet) (map[int][]grovecorev1alpha1.PodCliqueScalingGroup, error) {
+func (r _resource) getExistingPCSGsByPCSReplicaIndex(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet) (map[int][]grovecorev1beta1.PodCliqueScalingGroup, error) {
 	pcsgsByPCSReplicaIndex, err := componentutils.GetPCSGsByPCSReplicaIndex(ctx, r.client, pcs.ObjectMeta)
 	if err != nil {
 		return nil, groveerr.WrapError(err,
@@ -107,7 +106,7 @@ func (r _resource) getExistingPCSGsByPCSReplicaIndex(ctx context.Context, pcs *g
 }
 
 // getExistingPGMsByPCSReplicaIndex fetches all PodGangMaps for the PCS and groups them by PCS replica index.
-func (r _resource) getExistingPGMsByPCSReplicaIndex(ctx context.Context, pcs *grovecorev1alpha1.PodCliqueSet) (map[int]*grovecorev1alpha1.PodGangMap, error) {
+func (r _resource) getExistingPGMsByPCSReplicaIndex(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet) (map[int]*grovecorev1beta1.PodGangMap, error) {
 	existingPGMs, err := componentutils.ListPodGangMapsForPCS(ctx, r.client, pcs.ObjectMeta)
 	if err != nil {
 		return nil, groveerr.WrapError(err,
@@ -119,9 +118,10 @@ func (r _resource) getExistingPGMsByPCSReplicaIndex(ctx context.Context, pcs *gr
 	pgmsByPCSReplicaIndex, err := componentutils.PodGangMapByPCSReplicaIndex(existingPGMs)
 	if err != nil {
 		return nil, groveerr.WrapError(err,
-			errCodeListPodGangMaps,
+			errCodeGroupPodGangMapsByPCSReplicaIndex,
 			component.OperationSync,
-			fmt.Sprintf("Error grouping PodGangMap by replica index for PodCliqueSet: %v", client.ObjectKeyFromObject(pcs)),
+			fmt.Sprintf("Error grouping PodGangMap by replica index for PodCliqueSet: %v",
+				client.ObjectKeyFromObject(pcs)),
 		)
 	}
 	return pgmsByPCSReplicaIndex, nil
@@ -131,7 +131,7 @@ func (r _resource) getExistingPGMsByPCSReplicaIndex(ctx context.Context, pcs *gr
 // replica index. Only PodGangs carrying the grove.io/epoch label are considered. Legacy PodGangs
 // created before the epoch scheme carry no epoch and are not a reconstruction source, so they are
 // skipped and are replaced by the PodGang component during migration.
-func (r _resource) getExistingPodGangsByPCSReplicaIndex(ctx context.Context, pcs *grovecorev1alpha1.PodCliqueSet) (map[int][]groveschedulerv1alpha1.PodGang, error) {
+func (r _resource) getExistingPodGangsByPCSReplicaIndex(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet) (map[int][]groveschedulerv1alpha1.PodGang, error) {
 	existingPodGangs, err := componentutils.GetExistingPodGangs(ctx, r.client, pcs.ObjectMeta, pcs.Namespace)
 	if err != nil {
 		return nil, groveerr.WrapError(err,
@@ -177,7 +177,7 @@ type mvuTemplate struct {
 // computeMVUTemplate builds the mvuTemplate from the in-scope component set that
 // PCS.Status.UpdateProgress froze when the coherent update started. MinAvailable values are read
 // from the PCS spec, which the validating webhook holds unchanged for the duration of the update.
-func computeMVUTemplate(pcs *grovecorev1alpha1.PodCliqueSet) *mvuTemplate {
+func computeMVUTemplate(pcs *grovecorev1beta1.PodCliqueSet) *mvuTemplate {
 	progress := pcs.Status.UpdateProgress
 	inScopeComponentNames := slices.Concat(progress.InScopeStandalonePodCliques, progress.InScopePodCliqueScalingGroups)
 	standalonePCLQs, pcsgs := componentutils.CoherentMinAvailableByComponent(pcs, inScopeComponentNames)
@@ -192,19 +192,21 @@ func computeMVUTemplate(pcs *grovecorev1alpha1.PodCliqueSet) *mvuTemplate {
 //     the same way as a missing PodGangMap so the replica recovers instead of staying empty.
 //  3. A PodGangMap with entries. reconcileEntries re-authors them, advancing an under-update replica
 //     to the current generation hash first.
-func (r _resource) runSyncFlow(ctx context.Context, syncSnap *syncSnapshot) error {
+func (r _resource) runSyncFlow(ctx context.Context, syncSnap *syncSnapshot) (pcssync.Result, error) {
+	result := pcssync.Result{}
 	for _, pcsReplicaIndex := range syncSnap.expectedPCSReplicaIndices {
 		pgm := syncSnap.existingPGMsByPCSReplicaIndex[pcsReplicaIndex]
 
 		var (
-			entries []grovecorev1alpha1.PodGangEntry
-			err     error
+			entries     []grovecorev1beta1.PodGangEntry
+			err         error
+			needsReplan bool
 		)
 		// A coherent update advances an existing PodGangMap one sub-step per reconcile, and only for the
 		// replica the orchestrator has selected. Every other replica, and any replica whose PodGangMap is
 		// missing or empty, is authored through reconcileEntries so it stays frozen or bootstraps.
 		if componentutils.IsPCSReplicaUnderCoherentUpdate(syncSnap.pcs, pcsReplicaIndex) && pgm != nil && len(pgm.Spec.Entries) > 0 {
-			entries, err = r.buildCoherentUpdateEntries(ctx, syncSnap, pcsReplicaIndex, pgm)
+			entries, needsReplan, err = r.buildCoherentUpdateEntries(ctx, syncSnap, pcsReplicaIndex, pgm)
 		} else {
 			entries, err = reconcileEntries(r.clk,
 				syncSnap.pcs, pcsReplicaIndex,
@@ -214,23 +216,32 @@ func (r _resource) runSyncFlow(ctx context.Context, syncSnap *syncSnapshot) erro
 				syncSnap.existingPCSGsByPCSReplicaIndex[pcsReplicaIndex])
 		}
 		if err != nil {
-			return err
+			return pcssync.Result{}, err
+		}
+
+		if needsReplan {
+			result.RequeueAfter = new(constants.ComponentSyncRetryInterval)
+			result.StopAndRequeue = true
+			continue
 		}
 
 		pgmName := apicommon.GeneratePodGangMapName(apicommon.ResourceNameReplica{Name: syncSnap.pcs.Name, Replica: pcsReplicaIndex})
 		if err = r.createOrPatchPodGangMap(ctx, syncSnap.pcs, pgmName, pcsReplicaIndex, entries); err != nil {
-			return err
+			return pcssync.Result{}, err
 		}
 	}
-	return r.deleteOrphanedPodGangMaps(ctx, syncSnap)
+	if err := r.deleteOrphanedPodGangMaps(ctx, syncSnap); err != nil {
+		return pcssync.Result{}, err
+	}
+	return result, nil
 }
 
 // createOrPatchPodGangMap creates or patches the named PodGangMap with the given entries.
 func (r _resource) createOrPatchPodGangMap(ctx context.Context,
-	pcs *grovecorev1alpha1.PodCliqueSet,
+	pcs *grovecorev1beta1.PodCliqueSet,
 	pgmName string,
 	pcsReplicaIndex int,
-	entries []grovecorev1alpha1.PodGangEntry) error {
+	entries []grovecorev1beta1.PodGangEntry) error {
 	pgm := emptyPodGangMap(client.ObjectKey{Namespace: pcs.Namespace, Name: pgmName})
 	if _, err := k8sutils.CreateOrPatchSpec(ctx, r.client, pgm, func() error {
 		return r.buildResource(pgm, pcs, pcsReplicaIndex, entries)

@@ -18,7 +18,7 @@ import (
 	"time"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
-	grovecorev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 
 	groveschedulerv1alpha1 "github.com/ai-dynamo/grove/scheduler/api/core/v1alpha1"
 	"github.com/samber/lo"
@@ -105,7 +105,7 @@ func (b *PodGangBuilder) WithDeletionTimestamp() *PodGangBuilder {
 // UID (not just name) can be exercised.
 func (b *PodGangBuilder) WithOwnerReference(kind, name string, uid types.UID) *PodGangBuilder {
 	b.pg.OwnerReferences = append(b.pg.OwnerReferences, metav1.OwnerReference{
-		APIVersion: grovecorev1alpha1.SchemeGroupVersion.String(),
+		APIVersion: grovecorev1beta1.SchemeGroupVersion.String(),
 		Kind:       kind,
 		Name:       name,
 		UID:        uid,
@@ -135,6 +135,14 @@ func (b *PodGangBuilder) WithPodGroupPods(name string, podNames ...string) *PodG
 		return groveschedulerv1alpha1.NamespacedName{Namespace: b.pg.Namespace, Name: podName}
 	})
 	b.pg.Spec.PodGroups = append(b.pg.Spec.PodGroups, groveschedulerv1alpha1.PodGroup{Name: name, PodReferences: refs})
+	return b
+}
+
+// WithOptions applies option functions to customize the PodGang.
+func (b *PodGangBuilder) WithOptions(opts ...func(*groveschedulerv1alpha1.PodGang)) *PodGangBuilder {
+	for _, opt := range opts {
+		opt(b.pg)
+	}
 	return b
 }
 
