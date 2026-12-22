@@ -16,6 +16,7 @@ package volcano
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
@@ -67,19 +68,23 @@ func TestBackend_Init(t *testing.T) {
 		name    string
 		objects []client.Object
 		wantErr string
+		// wantEvent is the start of the event Init is expected to record; empty means no event.
+		wantEvent string
 	}{
 		{
 			name:    "PodGroup CRD exposes subGroupPolicy",
 			objects: []client.Object{testutils.NewVolcanoPodGroupCRD(true)},
 		},
 		{
-			name:    "PodGroup CRD missing",
-			wantErr: "failed to get CRD",
+			name:      "PodGroup CRD missing",
+			wantErr:   "failed to get CRD",
+			wantEvent: "Warning VolcanoCapabilityUnavailable volcano scheduler backend requires Volcano 1.14 or newer",
 		},
 		{
-			name:    "PodGroup CRD does not expose subGroupPolicy",
-			objects: []client.Object{testutils.NewVolcanoPodGroupCRD(false)},
-			wantErr: "requires Volcano 1.14 or newer",
+			name:      "PodGroup CRD does not expose subGroupPolicy",
+			objects:   []client.Object{testutils.NewVolcanoPodGroupCRD(false)},
+			wantErr:   "requires Volcano 1.14 or newer",
+			wantEvent: "Warning VolcanoCapabilityUnavailable volcano scheduler backend requires Volcano 1.14 or newer",
 		},
 	}
 
@@ -91,6 +96,12 @@ func TestBackend_Init(t *testing.T) {
 			b := New(cl, cl.Scheme(), recorder, profile)
 
 			err := b.Init(cl)
+			if tt.wantEvent == "" {
+				assert.Empty(t, recorder.Events)
+			} else {
+				require.Len(t, recorder.Events, 1)
+				assert.True(t, strings.HasPrefix(<-recorder.Events, tt.wantEvent))
+			}
 			if tt.wantErr != "" {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tt.wantErr)
