@@ -163,7 +163,7 @@ func TestReplicaIndicesWithRemainingResources(t *testing.T) {
 			t.Parallel()
 
 			cl := testutils.NewTestClientBuilder().WithObjects(tc.pgms...).Build()
-			operator := New(cl, cl.Scheme(), clocktesting.NewFakeClock(time.Unix(1, 0)))
+			operator := New(cl, cl.Scheme(), nil, clocktesting.NewFakeClock(time.Unix(1, 0)))
 			observer, ok := operator.(component.PCSReplicaResourceObserver)
 			require.True(t, ok)
 
@@ -231,7 +231,7 @@ func TestReplicaIndicesWithRemainingResourcesSkipsListingForEmptyPCSReplicaIndic
 					listError,
 				).
 				Build()
-			operator := New(cl, cl.Scheme(), clocktesting.NewFakeClock(time.Unix(1, 0)))
+			operator := New(cl, cl.Scheme(), nil, clocktesting.NewFakeClock(time.Unix(1, 0)))
 			observer, ok := operator.(component.PCSReplicaResourceObserver)
 			require.True(t, ok)
 
@@ -259,7 +259,7 @@ func TestReplicaIndicesWithRemainingResourcesPropagatesListError(t *testing.T) {
 			listError,
 		).
 		Build()
-	operator := New(cl, cl.Scheme(), clocktesting.NewFakeClock(time.Unix(1, 0)))
+	operator := New(cl, cl.Scheme(), nil, clocktesting.NewFakeClock(time.Unix(1, 0)))
 	observer, ok := operator.(component.PCSReplicaResourceObserver)
 	require.True(t, ok)
 
@@ -334,7 +334,7 @@ func TestSyncReportsListAndGroupingErrors(t *testing.T) {
 					tc.listError,
 				).
 				Build()
-			operator := New(cl, cl.Scheme(), clocktesting.NewFakeClock(time.Unix(1, 0)))
+			operator := New(cl, cl.Scheme(), nil, clocktesting.NewFakeClock(time.Unix(1, 0)))
 			state := &pcssync.State{
 				ExpectedReplicaIndices: []int{0},
 				ScaleInReplicaIndices:  []int{1},
@@ -366,7 +366,7 @@ func TestSyncBootstrapsPodGangMapForFreshReplica(t *testing.T) {
 		Build()
 
 	cl := testutils.CreateDefaultFakeClient([]client.Object{pcs})
-	operator := New(cl, groveclientscheme.Scheme, clocktesting.NewFakeClock(time.Unix(0, 1000)))
+	operator := New(cl, groveclientscheme.Scheme, nil, clocktesting.NewFakeClock(time.Unix(0, 1000)))
 
 	_, err := operator.Sync(context.Background(), logr.Discard(), pcs, &pcssync.State{ExpectedReplicaIndices: lo.Range(int(pcs.Spec.Replicas))})
 	require.NoError(t, err)
@@ -404,7 +404,7 @@ func TestSyncReusesEpochFromExistingPodGangsWhenPodGangMapIsMissing(t *testing.T
 
 	cl := testutils.CreateDefaultFakeClient([]client.Object{pcs, anchorPodGang})
 	// A clock at 9999 would assign a different epoch, so reusing 1500 proves the epoch came from the PodGang.
-	operator := New(cl, groveclientscheme.Scheme, clocktesting.NewFakeClock(time.Unix(0, 9999)))
+	operator := New(cl, groveclientscheme.Scheme, nil, clocktesting.NewFakeClock(time.Unix(0, 9999)))
 
 	_, err := operator.Sync(context.Background(), logr.Discard(), pcs, &pcssync.State{ExpectedReplicaIndices: lo.Range(int(pcs.Spec.Replicas))})
 	require.NoError(t, err)
@@ -431,7 +431,7 @@ func TestSyncReconstructsScaledOutPCSGWhenPodGangMapIsMissing(t *testing.T) {
 	scaleOutPodGang := podGangForReplica(t, "pcs-0-1502-sg-1", 0, "1502", grovecorev1beta1.PodGangEntryRoleScaleOut)
 
 	cl := testutils.CreateDefaultFakeClient([]client.Object{pcs, pcsg, anchorPodGang, scaleOutPodGang})
-	operator := New(cl, groveclientscheme.Scheme, clocktesting.NewFakeClock(time.Unix(0, 9999)))
+	operator := New(cl, groveclientscheme.Scheme, nil, clocktesting.NewFakeClock(time.Unix(0, 9999)))
 
 	_, err := operator.Sync(context.Background(), logr.Discard(), pcs, &pcssync.State{ExpectedReplicaIndices: lo.Range(int(pcs.Spec.Replicas))})
 	require.NoError(t, err)
@@ -462,7 +462,7 @@ func TestSyncReconstructsScaledOutPCSGWithoutExistingScaleOutPodGang(t *testing.
 	anchorPodGang := podGangForReplica(t, "pcs-0-1500", 0, "1500", grovecorev1beta1.PodGangEntryRoleAnchor)
 
 	cl := testutils.CreateDefaultFakeClient([]client.Object{pcs, pcsg, anchorPodGang})
-	operator := New(cl, groveclientscheme.Scheme, clocktesting.NewFakeClock(time.Unix(0, 9999)))
+	operator := New(cl, groveclientscheme.Scheme, nil, clocktesting.NewFakeClock(time.Unix(0, 9999)))
 
 	_, err := operator.Sync(context.Background(), logr.Discard(), pcs, &pcssync.State{ExpectedReplicaIndices: lo.Range(int(pcs.Spec.Replicas))})
 	require.NoError(t, err)
@@ -488,7 +488,7 @@ func TestSyncReconstructsScaledStandalonePCLQWhenPodGangMapIsMissing(t *testing.
 	anchorPodGang := podGangForReplica(t, "pcs-0-1500", 0, "1500", grovecorev1beta1.PodGangEntryRoleAnchor)
 
 	cl := testutils.CreateDefaultFakeClient([]client.Object{pcs, pclq, anchorPodGang})
-	operator := New(cl, groveclientscheme.Scheme, clocktesting.NewFakeClock(time.Unix(0, 9999)))
+	operator := New(cl, groveclientscheme.Scheme, nil, clocktesting.NewFakeClock(time.Unix(0, 9999)))
 
 	_, err := operator.Sync(context.Background(), logr.Discard(), pcs, &pcssync.State{ExpectedReplicaIndices: lo.Range(int(pcs.Spec.Replicas))})
 	require.NoError(t, err)
@@ -512,7 +512,7 @@ func TestSyncIgnoresLegacyPodGangsWithoutEpochLabelWhenPodGangMapIsMissing(t *te
 		Build()
 
 	cl := testutils.CreateDefaultFakeClient([]client.Object{pcs, legacyPodGang})
-	operator := New(cl, groveclientscheme.Scheme, clocktesting.NewFakeClock(time.Unix(0, 1000)))
+	operator := New(cl, groveclientscheme.Scheme, nil, clocktesting.NewFakeClock(time.Unix(0, 1000)))
 
 	_, err := operator.Sync(context.Background(), logr.Discard(), pcs, &pcssync.State{ExpectedReplicaIndices: lo.Range(int(pcs.Spec.Replicas))})
 	require.NoError(t, err)
@@ -535,7 +535,7 @@ func TestSyncRebuildsAnchorWhenPodGangMapHasNoEntries(t *testing.T) {
 	emptyPGM := testutils.NewPodGangMapBuilder("pcs", "default", types.UID("uid"), 0).Build()
 
 	cl := testutils.CreateDefaultFakeClient([]client.Object{pcs, emptyPGM})
-	operator := New(cl, groveclientscheme.Scheme, clocktesting.NewFakeClock(time.Unix(0, 1000)))
+	operator := New(cl, groveclientscheme.Scheme, nil, clocktesting.NewFakeClock(time.Unix(0, 1000)))
 
 	_, err := operator.Sync(context.Background(), logr.Discard(), pcs, &pcssync.State{ExpectedReplicaIndices: lo.Range(int(pcs.Spec.Replicas))})
 	require.NoError(t, err)
@@ -560,7 +560,7 @@ func TestSyncDeletesOrphanedPodGangMaps(t *testing.T) {
 		Build()
 
 	cl := testutils.CreateDefaultFakeClient([]client.Object{pcs, orphan})
-	operator := New(cl, groveclientscheme.Scheme, clocktesting.NewFakeClock(time.Unix(0, 1000)))
+	operator := New(cl, groveclientscheme.Scheme, nil, clocktesting.NewFakeClock(time.Unix(0, 1000)))
 
 	_, err := operator.Sync(context.Background(), logr.Discard(), pcs, &pcssync.State{ExpectedReplicaIndices: lo.Range(int(pcs.Spec.Replicas))})
 	require.NoError(t, err)
@@ -582,7 +582,7 @@ func TestSyncUsesSparsePCSReplicaIndices(t *testing.T) {
 		WithEntries(testutils.NewPodGangEntryBuilder("hash1", "400").WithRole(grovecorev1beta1.PodGangEntryRoleAnchor).Build()).
 		Build()
 	cl := testutils.CreateDefaultFakeClient([]client.Object{pcs, scaleInPGM, highIndexPGM})
-	operator := New(cl, groveclientscheme.Scheme, clocktesting.NewFakeClock(time.Unix(0, 1000)))
+	operator := New(cl, groveclientscheme.Scheme, nil, clocktesting.NewFakeClock(time.Unix(0, 1000)))
 	state := &pcssync.State{ExpectedReplicaIndices: []int{0, 2, 4}, ScaleInReplicaIndices: []int{1}}
 
 	result, err := operator.Sync(context.Background(), logr.Discard(), pcs, state)
@@ -624,7 +624,7 @@ func TestSyncAdvancesGenerationHashForAllReplicas(t *testing.T) {
 	existing1 := oldHashPodGangMap("pcs", "default", 1)
 
 	cl := testutils.CreateDefaultFakeClient([]client.Object{pcs, existing0, existing1})
-	operator := New(cl, groveclientscheme.Scheme, clocktesting.NewFakeClock(time.Unix(0, 1000)))
+	operator := New(cl, groveclientscheme.Scheme, nil, clocktesting.NewFakeClock(time.Unix(0, 1000)))
 
 	_, err := operator.Sync(context.Background(), logr.Discard(), pcs, &pcssync.State{ExpectedReplicaIndices: lo.Range(int(pcs.Spec.Replicas))})
 	require.NoError(t, err)
@@ -644,7 +644,7 @@ func TestDeleteRemovesAllPodGangMapsOfPCS(t *testing.T) {
 	pgm1 := testutils.NewPodGangMapBuilder("pcs", "default", types.UID("uid"), 1).Build()
 
 	cl := testutils.CreateDefaultFakeClient([]client.Object{pgm0, pgm1})
-	operator := New(cl, groveclientscheme.Scheme, clocktesting.NewFakeClock(time.Unix(0, 1000)))
+	operator := New(cl, groveclientscheme.Scheme, nil, clocktesting.NewFakeClock(time.Unix(0, 1000)))
 
 	err := operator.Delete(context.Background(), logr.Discard(), pcs.ObjectMeta)
 	require.NoError(t, err)
@@ -659,7 +659,7 @@ func TestGetExistingResourceNames(t *testing.T) {
 	otherPGM := testutils.NewPodGangMapBuilder("other-pcs", "default", types.UID("other-uid"), 0).Build()
 
 	cl := testutils.CreateDefaultFakeClient([]client.Object{pgm0, otherPGM})
-	operator := New(cl, groveclientscheme.Scheme, clocktesting.NewFakeClock(time.Unix(0, 1000)))
+	operator := New(cl, groveclientscheme.Scheme, nil, clocktesting.NewFakeClock(time.Unix(0, 1000)))
 
 	actual, err := operator.GetExistingResourceNames(context.Background(), logr.Discard(), pcs.ObjectMeta)
 	require.NoError(t, err)

@@ -345,6 +345,12 @@ type RollingUpdateConfiguration struct {
 	// breaches and its update can wait indefinitely for progress.
 	// +optional
 	ProgressDeadline *metav1.Duration `json:"progressDeadline,omitempty"`
+	// MinReadyDuration is the continuous readiness duration before replacement capacity
+	// replenishes this component's disruption budget. Readiness is per Pod for a standalone
+	// PodClique and per replica for a PodCliqueScalingGroup. Nil or zero disables the wait.
+	// Negative durations are invalid. This does not delay PCS replica completion.
+	// +optional
+	MinReadyDuration *metav1.Duration `json:"minReadyDuration,omitempty"`
 }
 
 // PodCliqueSetTemplateSpec defines a template spec for a PodGang.

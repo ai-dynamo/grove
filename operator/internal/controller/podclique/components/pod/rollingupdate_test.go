@@ -253,7 +253,9 @@ func TestProcessPendingUpdates(t *testing.T) {
 		pclq := pclqUpdating(2, 1)
 		pods := []*corev1.Pod{readyPod("new-0", testNewHash, 2), readyPod("new-1", testNewHash, 1)}
 		r, cl := newResource(pclq, pods)
-		ss := &syncSnapshot{pcs: pcsWithMaxUnavailable(1), pclq: pclq, cliqueName: testCliqueName, expectedPodTemplateHash: testNewHash, existingPCLQPods: pods}
+		pcs := pcsWithMaxUnavailable(1)
+		pcs.Spec.Template.Cliques[0].RollingUpdate.MinReadyDuration = &metav1.Duration{Duration: time.Minute}
+		ss := &syncSnapshot{pcs: pcs, pclq: pclq, cliqueName: testCliqueName, expectedPodTemplateHash: testNewHash, existingPCLQPods: pods, isStandalonePCLQ: true}
 
 		require.NoError(t, r.processPendingUpdates(context.Background(), logr.Discard(), ss))
 		persistedPCLQ := &grovecorev1beta1.PodClique{}
@@ -264,6 +266,28 @@ func TestProcessPendingUpdates(t *testing.T) {
 		assert.Equal(t, testNewHash, *persistedPCLQ.Status.CurrentPodTemplateHash)
 		require.NotNil(t, persistedPCLQ.Status.CurrentPodCliqueSetGenerationHash)
 		assert.Equal(t, "generation-1", *persistedPCLQ.Status.CurrentPodCliqueSetGenerationHash)
+	})
+
+	t.Run("freshly ready replacement cannot replenish the disruption budget", func(t *testing.T) {
+		pcs := pcsWithMaxUnavailable(1)
+		pcs.Spec.Template.Cliques[0].RollingUpdate.MinReadyDuration = &metav1.Duration{Duration: time.Minute}
+		pclq := pclqUpdating(2, 1)
+		replacement := readyPod("replacement", testNewHash, 2)
+		replacement.Status.Conditions[0].LastTransitionTime = metav1.Now()
+		old := readyPod("old", testOldHash, 3)
+		pods := []*corev1.Pod{replacement, old}
+		r, cl := newResource(pclq, pods)
+		ss := &syncSnapshot{pcs: pcs, pclq: pclq, cliqueName: testCliqueName, expectedPodTemplateHash: testNewHash, existingPCLQPods: pods, isStandalonePCLQ: true}
+
+		err := r.processPendingUpdates(t.Context(), logr.Discard(), ss)
+		wait, requeue := groveerr.GetRequeueAfter(err)
+		require.True(t, requeue)
+		assert.Positive(t, wait)
+		assert.ElementsMatch(t, []string{"replacement", "old"}, remainingPodNames(t, cl))
+
+		replacement.Status.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-2 * time.Minute))
+		assert.True(t, groveerr.IsContinueReconcileAndRequeue(r.processPendingUpdates(t.Context(), logr.Discard(), ss)))
+		assert.Equal(t, []string{"replacement"}, remainingPodNames(t, cl))
 	})
 
 	t.Run("completes when replacements are ready even if an old pod is stuck terminating", func(t *testing.T) {

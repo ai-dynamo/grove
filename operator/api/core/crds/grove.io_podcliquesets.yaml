@@ -215,6 +215,13 @@ spec:
                                     RollingUpdateConfiguration on any component when the strategy is OnDelete.
                               format: int32
                               type: integer
+                            minReadyDuration:
+                              description: |-
+                                MinReadyDuration is the continuous readiness duration before replacement capacity
+                                replenishes this component's disruption budget. Readiness is per Pod for a standalone
+                                PodClique and per replica for a PodCliqueScalingGroup. Nil or zero disables the wait.
+                                Negative durations are invalid. This does not delay PCS replica completion.
+                              type: string
                             progressDeadline:
                               description: |-
                                 ProgressDeadline tracks the progress of this component's rolling update. If the component,
@@ -9657,6 +9664,13 @@ spec:
                                     RollingUpdateConfiguration on any component when the strategy is OnDelete.
                               format: int32
                               type: integer
+                            minReadyDuration:
+                              description: |-
+                                MinReadyDuration is the continuous readiness duration before replacement capacity
+                                replenishes this component's disruption budget. Readiness is per Pod for a standalone
+                                PodClique and per replica for a PodCliqueScalingGroup. Nil or zero disables the wait.
+                                Negative durations are invalid. This does not delay PCS replica completion.
+                              type: string
                             progressDeadline:
                               description: |-
                                 ProgressDeadline tracks the progress of this component's rolling update. If the component,
@@ -11765,6 +11779,13 @@ spec:
                                     RollingUpdateConfiguration on any component when the strategy is OnDelete.
                               format: int32
                               type: integer
+                            minReadyDuration:
+                              description: |-
+                                MinReadyDuration is the continuous readiness duration before replacement capacity
+                                replenishes this component's disruption budget. Readiness is per Pod for a standalone
+                                PodClique and per replica for a PodCliqueScalingGroup. Nil or zero disables the wait.
+                                Negative durations are invalid. This does not delay PCS replica completion.
+                              type: string
                             progressDeadline:
                               description: |-
                                 ProgressDeadline tracks the progress of this component's rolling update. If the component,
@@ -21189,6 +21210,13 @@ spec:
                                     RollingUpdateConfiguration on any component when the strategy is OnDelete.
                               format: int32
                               type: integer
+                            minReadyDuration:
+                              description: |-
+                                MinReadyDuration is the continuous readiness duration before replacement capacity
+                                replenishes this component's disruption budget. Readiness is per Pod for a standalone
+                                PodClique and per replica for a PodCliqueScalingGroup. Nil or zero disables the wait.
+                                Negative durations are invalid. This does not delay PCS replica completion.
+                              type: string
                             progressDeadline:
                               description: |-
                                 ProgressDeadline tracks the progress of this component's rolling update. If the component,
