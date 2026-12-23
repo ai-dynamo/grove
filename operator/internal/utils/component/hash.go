@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package podcliquesetreplica
+package component
 
 import (
 	"fmt"
@@ -46,15 +46,15 @@ type pcsSchedulingConfig struct {
 	podCliqueScalingGroups []resourceSchedulingInfo
 }
 
-// computeGenerationHash calculates the combined content and scheduling hash of a PodCliqueSet.
-func computeGenerationHash(pcs *grovecorev1beta1.PodCliqueSet) string {
-	_, _, generationHash := computePCSHashes(pcs)
+// ComputePCSGenerationHash calculates the combined content and scheduling hash of a PodCliqueSet.
+func ComputePCSGenerationHash(pcs *grovecorev1beta1.PodCliqueSet) string {
+	_, _, generationHash := ComputePCSHashes(pcs)
 	return generationHash
 }
 
-// computePCSHashes computes the legacy generation, scheduling configuration,
+// ComputePCSHashes computes the legacy generation, scheduling configuration,
 // and combined generation hashes from the current PodCliqueSet specification.
-func computePCSHashes(pcs *grovecorev1beta1.PodCliqueSet) (
+func ComputePCSHashes(pcs *grovecorev1beta1.PodCliqueSet) (
 	legacyGenerationHash string,
 	schedulingConfigurationHash string,
 	generationHash string,
@@ -64,6 +64,22 @@ func computePCSHashes(pcs *grovecorev1beta1.PodCliqueSet) (
 	schedulingConfigurationHash = computeSchedulingConfigurationHash(schedulingConfig)
 	generationHash = computePCSConfigurationHash("generation-v1", legacyGenerationHash, schedulingConfigurationHash)
 	return
+}
+
+// computeLegacyGenerationHash calculates the generation hash used before scheduling configuration hashing was introduced.
+func computeLegacyGenerationHash(pcs *grovecorev1beta1.PodCliqueSet) string {
+	podTemplateSpecs := lo.Map(pcs.Spec.Template.Cliques, func(pclqTemplateSpec *grovecorev1beta1.PodCliqueTemplateSpec, _ int) *corev1.PodTemplateSpec {
+		podTemplateSpec := &corev1.PodTemplateSpec{
+			ObjectMeta: metav1.ObjectMeta{
+				Labels:      pclqTemplateSpec.Labels,
+				Annotations: pclqTemplateSpec.Annotations,
+			},
+			Spec: pclqTemplateSpec.Spec.PodSpec,
+		}
+		podTemplateSpec.Spec.PriorityClassName = pcs.Spec.Template.PriorityClassName
+		return podTemplateSpec
+	})
+	return k8sutils.ComputeHash(podTemplateSpecs...)
 }
 
 // buildPCSSchedulingConfig creates a stable, name-ordered representation of the scheduling configuration.
@@ -98,22 +114,6 @@ func buildPCSSchedulingConfig(pcs *grovecorev1beta1.PodCliqueSet) pcsSchedulingC
 
 func (r resourceSchedulingInfo) less(other resourceSchedulingInfo) bool {
 	return r.name < other.name
-}
-
-// computeLegacyGenerationHash calculates the generation hash used before scheduling configuration hashing was introduced.
-func computeLegacyGenerationHash(pcs *grovecorev1beta1.PodCliqueSet) string {
-	podTemplateSpecs := lo.Map(pcs.Spec.Template.Cliques, func(pclqTemplateSpec *grovecorev1beta1.PodCliqueTemplateSpec, _ int) *corev1.PodTemplateSpec {
-		podTemplateSpec := &corev1.PodTemplateSpec{
-			ObjectMeta: metav1.ObjectMeta{
-				Labels:      pclqTemplateSpec.Labels,
-				Annotations: pclqTemplateSpec.Annotations,
-			},
-			Spec: pclqTemplateSpec.Spec.PodSpec,
-		}
-		podTemplateSpec.Spec.PriorityClassName = pcs.Spec.Template.PriorityClassName
-		return podTemplateSpec
-	})
-	return k8sutils.ComputeHash(podTemplateSpecs...)
 }
 
 // computeSchedulingConfigurationHash hashes the named, sorted effective minima without Go type metadata.
