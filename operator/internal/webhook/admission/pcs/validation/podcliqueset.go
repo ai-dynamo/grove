@@ -532,7 +532,8 @@ func (v *pcsValidator) validatePodCliqueTemplateName(
 
 // validatePodCliqueTemplateSpec validates a single PodClique template specification including metadata and spec.
 func (v *pcsValidator) validatePodCliqueTemplateSpec(cliqueTemplateSpec *grovecorev1beta1.PodCliqueTemplateSpec,
-	fldPath *field.Path, scalingGroupCliqueNames sets.Set[string]) ([]string, field.ErrorList) {
+	fldPath *field.Path, scalingGroupCliqueNames sets.Set[string],
+) ([]string, field.ErrorList) {
 	allErrs := field.ErrorList{}
 
 	allErrs = append(allErrs, v.validatePodCliqueTemplateName(cliqueTemplateSpec, fldPath, scalingGroupCliqueNames)...)
@@ -604,26 +605,39 @@ func (v *pcsValidator) updateStrategyType() grovecorev1beta1.UpdateStrategyType 
 // caps disruption to the replicas that actually remain.
 func (v *pcsValidator) validateRollingUpdateConfiguration(rollingUpdate *grovecorev1beta1.RollingUpdateConfiguration, minAvailable int32, fldPath *field.Path) field.ErrorList {
 	allErrs := field.ErrorList{}
-	if v.updateStrategyType() == grovecorev1beta1.OnDeleteStrategy {
-		if rollingUpdate != nil {
-			allErrs = append(allErrs, field.Forbidden(fldPath, "rollingUpdate must not be set when the update strategy is OnDelete"))
-		}
-		return allErrs
-	}
+
 	if rollingUpdate == nil {
 		return allErrs
 	}
+
+	strategy := v.updateStrategyType()
+	rules := componentutils.NewRollingUpdateRules(strategy)
+
+	if !rules.AllowsRollingUpdate() {
+		allErrs = append(allErrs, field.Forbidden(fldPath, fmt.Sprintf("rollingUpdate must not be set when the update strategy is %s", string(strategy))))
+		return allErrs
+	}
+
 	if rollingUpdate.MaxUnavailable != nil {
-		switch {
-		case *rollingUpdate.MaxUnavailable <= 0:
+		if *rollingUpdate.MaxUnavailable <= 0 {
+			// This continues to be handled as its own case to preserve the existing error message,
+			// although it could be handled as part of the inclusiveLowerBoundMaxUnavailable check.
 			allErrs = append(allErrs, field.Invalid(fldPath.Child("maxUnavailable"), *rollingUpdate.MaxUnavailable, "must be greater than 0"))
-		case v.updateStrategyType() == grovecorev1beta1.CoherentStrategy && *rollingUpdate.MaxUnavailable < minAvailable:
-			allErrs = append(allErrs, field.Invalid(fldPath.Child("maxUnavailable"), *rollingUpdate.MaxUnavailable, fmt.Sprintf("must not be less than minAvailable (%d) under the Coherent update strategy", minAvailable)))
+		} else {
+			inclusiveLowerBoundMaxUnavailable := rules.InclusiveLowerBoundMaxUnavailable(minAvailable)
+			if *rollingUpdate.MaxUnavailable < inclusiveLowerBoundMaxUnavailable {
+				allErrs = append(allErrs, field.Invalid(fldPath.Child("maxUnavailable"), *rollingUpdate.MaxUnavailable, fmt.Sprintf("must not be less than minAvailable (%d) under the %s update strategy", inclusiveLowerBoundMaxUnavailable, string(strategy))))
+			}
 		}
 	}
-	if rollingUpdate.ProgressDeadline != nil && rollingUpdate.ProgressDeadline.Duration <= 0 {
-		allErrs = append(allErrs, field.Invalid(fldPath.Child("progressDeadline"), rollingUpdate.ProgressDeadline.Duration.String(), "must be greater than 0"))
+
+	if rollingUpdate.ProgressDeadline != nil {
+		exclusiveLowerBoundProgressDeadline := rules.ExclusiveLowerBoundProgressDeadline()
+		if rollingUpdate.ProgressDeadline.Duration <= exclusiveLowerBoundProgressDeadline {
+			allErrs = append(allErrs, field.Invalid(fldPath.Child("progressDeadline"), rollingUpdate.ProgressDeadline.Duration.String(), fmt.Sprintf("must be greater than %d", exclusiveLowerBoundProgressDeadline)))
+		}
 	}
+
 	return allErrs
 }
 
@@ -1197,12 +1211,14 @@ func (v *pcsValidator) validatePodCliqueUpdate(oldPCS *grovecorev1beta1.PodCliqu
 func validateMinAvailableUpdate(
 	oldPCS *grovecorev1beta1.PodCliqueSet,
 	oldMinAvailable, newMinAvailable int32,
-	fldPath *field.Path) field.ErrorList {
+	fldPath *field.Path,
+) field.ErrorList {
 	if oldPCS.Status.AppliedSchedulingConfigurationHash != nil || oldMinAvailable == newMinAvailable {
 		return nil
 	}
-	return field.ErrorList{field.Forbidden(
-		fldPath, "scheduling configuration is not initialized yet. Retry after Grove initializes it"),
+	return field.ErrorList{
+		field.Forbidden(
+			fldPath, "scheduling configuration is not initialized yet. Retry after Grove initializes it"),
 	}
 }
 

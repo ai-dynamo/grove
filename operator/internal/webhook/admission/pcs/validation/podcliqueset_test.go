@@ -2348,12 +2348,14 @@ func TestValidateRollingUpdateConfiguration(t *testing.T) {
 		rollingUpdate  *grovecorev1beta1.RollingUpdateConfiguration
 		minAvailable   int32
 		wantErrType    *field.ErrorType
+		wantErrDetail  string
 	}{
 		{
 			description:    "OnDelete rejects RollingUpdate when set",
 			updateStrategy: grovecorev1beta1.OnDeleteStrategy,
 			rollingUpdate:  &grovecorev1beta1.RollingUpdateConfiguration{MaxUnavailable: ptr.To[int32](1)},
 			wantErrType:    ptr.To(field.ErrorTypeForbidden),
+			wantErrDetail:  "rollingUpdate must not be set when the update strategy is OnDelete",
 		},
 		{
 			description:    "OnDelete accepts nil RollingUpdate",
@@ -2370,24 +2372,28 @@ func TestValidateRollingUpdateConfiguration(t *testing.T) {
 			updateStrategy: grovecorev1beta1.RollingRecreateStrategy,
 			rollingUpdate:  &grovecorev1beta1.RollingUpdateConfiguration{MaxUnavailable: ptr.To[int32](0)},
 			wantErrType:    ptr.To(field.ErrorTypeInvalid),
+			wantErrDetail:  "must be greater than 0",
 		},
 		{
 			description:    "MaxUnavailable negative rejected",
 			updateStrategy: grovecorev1beta1.RollingRecreateStrategy,
 			rollingUpdate:  &grovecorev1beta1.RollingUpdateConfiguration{MaxUnavailable: ptr.To[int32](-1)},
 			wantErrType:    ptr.To(field.ErrorTypeInvalid),
+			wantErrDetail:  "must be greater than 0",
 		},
 		{
 			description:    "ProgressDeadline zero rejected",
 			updateStrategy: grovecorev1beta1.RollingRecreateStrategy,
 			rollingUpdate:  &grovecorev1beta1.RollingUpdateConfiguration{ProgressDeadline: &metav1.Duration{Duration: 0}},
 			wantErrType:    ptr.To(field.ErrorTypeInvalid),
+			wantErrDetail:  "must be greater than 0",
 		},
 		{
 			description:    "ProgressDeadline negative rejected",
 			updateStrategy: grovecorev1beta1.RollingRecreateStrategy,
 			rollingUpdate:  &grovecorev1beta1.RollingUpdateConfiguration{ProgressDeadline: &metav1.Duration{Duration: -time.Minute}},
 			wantErrType:    ptr.To(field.ErrorTypeInvalid),
+			wantErrDetail:  "must be greater than 0",
 		},
 		{
 			description:    "valid MaxUnavailable and ProgressDeadline accepted",
@@ -2408,6 +2414,7 @@ func TestValidateRollingUpdateConfiguration(t *testing.T) {
 			rollingUpdate:  &grovecorev1beta1.RollingUpdateConfiguration{MaxUnavailable: ptr.To[int32](1)},
 			minAvailable:   2,
 			wantErrType:    ptr.To(field.ErrorTypeInvalid),
+			wantErrDetail:  "must not be less than minAvailable (2) under the Coherent update strategy",
 		},
 		{
 			description:    "coherent MaxUnavailable equal to minAvailable accepted",
@@ -2451,6 +2458,7 @@ func TestValidateRollingUpdateConfiguration(t *testing.T) {
 			}
 			require.Len(t, errs, 1)
 			assert.Equal(t, *tc.wantErrType, errs[0].Type)
+			assert.Equal(t, tc.wantErrDetail, errs[0].Detail)
 		})
 	}
 }
