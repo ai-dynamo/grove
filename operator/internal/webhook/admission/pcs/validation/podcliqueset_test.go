@@ -2349,6 +2349,10 @@ func TestValidateRollingUpdateConfiguration(t *testing.T) {
 		minAvailable   int32
 		wantErrType    *field.ErrorType
 	}{
+		{description: "negative readiness duration rejected", rollingUpdate: &grovecorev1beta1.RollingUpdateConfiguration{MinReadyDuration: &metav1.Duration{Duration: -time.Second}}, wantErrType: ptr.To(field.ErrorTypeInvalid)},
+		{description: "zero readiness duration disables wait", rollingUpdate: &grovecorev1beta1.RollingUpdateConfiguration{MinReadyDuration: &metav1.Duration{Duration: 0}}},
+		{description: "positive readiness duration accepted", rollingUpdate: &grovecorev1beta1.RollingUpdateConfiguration{MinReadyDuration: &metav1.Duration{Duration: time.Second}}},
+		{description: "OnDelete rejects readiness duration", updateStrategy: grovecorev1beta1.OnDeleteStrategy, rollingUpdate: &grovecorev1beta1.RollingUpdateConfiguration{MinReadyDuration: &metav1.Duration{Duration: time.Second}}, wantErrType: ptr.To(field.ErrorTypeForbidden)},
 		{
 			description:    "OnDelete rejects RollingUpdate when set",
 			updateStrategy: grovecorev1beta1.OnDeleteStrategy,

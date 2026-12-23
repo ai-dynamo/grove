@@ -621,6 +621,9 @@ func (v *pcsValidator) validateRollingUpdateConfiguration(rollingUpdate *groveco
 			allErrs = append(allErrs, field.Invalid(fldPath.Child("maxUnavailable"), *rollingUpdate.MaxUnavailable, fmt.Sprintf("must not be less than minAvailable (%d) under the Coherent update strategy", minAvailable)))
 		}
 	}
+	if rollingUpdate.MinReadyDuration != nil && rollingUpdate.MinReadyDuration.Duration < 0 {
+		allErrs = append(allErrs, field.Invalid(fldPath.Child("minReadyDuration"), rollingUpdate.MinReadyDuration.Duration.String(), "must not be negative"))
+	}
 	if rollingUpdate.ProgressDeadline != nil && rollingUpdate.ProgressDeadline.Duration <= 0 {
 		allErrs = append(allErrs, field.Invalid(fldPath.Child("progressDeadline"), rollingUpdate.ProgressDeadline.Duration.String(), "must be greater than 0"))
 	}

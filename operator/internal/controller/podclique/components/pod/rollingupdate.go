@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"time"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
@@ -51,7 +52,10 @@ type updateWork struct {
 	// oldTemplateHashUncategorizedPods are old-hash Pods in an unrecognized state.
 	oldTemplateHashUncategorizedPods []*corev1.Pod
 	// newReadyPodCount is the number of new-hash Pods that are Ready and not already being deleted.
-	newReadyPodCount int
+	newReadyPodCount  int
+	stabilizationWait time.Duration
+	// stabilizingPods are Ready but still charged against the disruption budget.
+	stabilizingPods int
 	// oldHashPodsAwaitingReplacement is the number of old-hash Pods still awaiting replacement, i.e. whose
 	// deletion has not yet been triggered. Terminating Pods (and Pods with a recorded delete expectation)
 	// are not counted, so a Pod stuck terminating does not block completion once its replacement is Ready.
@@ -85,6 +89,9 @@ func (r _resource) processPendingUpdates(ctx context.Context, logger logr.Logger
 	// No Ready old-hash Pods to disrupt this reconcile means replacements are still in flight. Requeue
 	// and wait for them to become Ready.
 	if len(uw.oldTemplateHashReadyPods) == 0 {
+		if uw.stabilizationWait > 0 {
+			return r.waitForReplacementPods(ss, uw.stabilizationWait)
+		}
 		return groveerr.NewContinueReconcileAndRequeue(
 			component.OperationSync,
 			fmt.Sprintf("rolling update of PodClique %v waiting for in-flight replacement Pods to become Ready, requeuing", client.ObjectKeyFromObject(ss.pclq)),
@@ -93,10 +100,13 @@ func (r _resource) processPendingUpdates(ctx context.Context, logger logr.Logger
 
 	// Compute the disruption budget against the current desired count. allowedBudget is the MaxUnavailable
 	// headroom for this reconcile.
-	numReadyPods := len(uw.oldTemplateHashReadyPods) + uw.newReadyPodCount
+	numReadyPods := len(uw.oldTemplateHashReadyPods) + uw.newReadyPodCount - uw.stabilizingPods
 	effectiveMaxUnavailable := componentutils.EffectiveMaxUnavailable(rollingUpdateConfigForPCLQ(ss), componentutils.ResolveUpdateStrategyType(ss.pcs), lo.FromPtrOr(ss.pclq.Spec.MinAvailable, 1))
 	allowedBudget := componentutils.ComputeAllowedBudget(desiredNumPods, numReadyPods, effectiveMaxUnavailable)
 	if allowedBudget == 0 {
+		if uw.stabilizationWait > 0 {
+			return r.waitForReplacementPods(ss, uw.stabilizationWait)
+		}
 		return groveerr.NewContinueReconcileAndRequeue(
 			component.OperationSync,
 			fmt.Sprintf("rolling update of PodClique %v paused, disruption budget exhausted, requeuing", client.ObjectKeyFromObject(ss.pclq)),
@@ -121,6 +131,12 @@ func (r _resource) processPendingUpdates(ctx context.Context, logger logr.Logger
 		component.OperationSync,
 		fmt.Sprintf("deleted %d Ready Pod(s) for rolling update of PodClique %v, requeuing", len(podsToUpdate), client.ObjectKeyFromObject(ss.pclq)),
 	)
+}
+
+func (r _resource) waitForReplacementPods(ss *syncSnapshot, remaining time.Duration) error {
+	message := fmt.Sprintf("Waiting %s for replacement Pods to stabilize", remaining.Round(time.Second))
+	r.eventRecorder.Event(ss.pclq, corev1.EventTypeNormal, componentutils.ReasonRolloutStabilizing, message)
+	return groveerr.NewRequeueAfter(component.OperationSync, message, remaining)
 }
 
 // selectOldestPods returns up to n Pods from the given slice, oldest first by creation timestamp.
@@ -149,6 +165,11 @@ func rollingUpdateConfigForPCLQ(ss *syncSnapshot) *grovecorev1beta1.RollingUpdat
 // Old-hash Pods: Pending, Unhealthy, Starting, Uncategorized, or Ready. New-hash Pods: Ready only.
 func (r _resource) computeUpdateWork(logger logr.Logger, ss *syncSnapshot) *updateWork {
 	work := &updateWork{}
+	window := time.Duration(0)
+	if ss.isStandalonePCLQ {
+		window = componentutils.MinReadyDuration(rollingUpdateConfigForPCLQ(ss))
+	}
+	now := time.Now()
 	for _, pod := range ss.existingPCLQPods {
 		isNewHash := pod.Labels[apicommon.LabelPodTemplateHash] == ss.expectedPodTemplateHash
 		deletionTriggered := r.hasPodDeletionBeenTriggered(ss, pod)
@@ -157,6 +178,20 @@ func (r _resource) computeUpdateWork(logger logr.Logger, ss *syncSnapshot) *upda
 			// New-hash Pods need no rolling-update action. Track only those that are Ready and not
 			// being deleted, since they are what completion and the budget count as available.
 			if !deletionTriggered && k8sutils.IsPodReady(pod) {
+				if window > 0 {
+					readySince := componentutils.PodReadySince(pod)
+					if readySince.IsZero() {
+						work.newReadyPodCount++
+						work.stabilizingPods++
+						continue
+					}
+					if remaining := readySince.Add(window).Sub(now); remaining > 0 {
+						work.newReadyPodCount++
+						work.stabilizingPods++
+						work.stabilizationWait = componentutils.EarliestRolloutWait(work.stabilizationWait, remaining)
+						continue
+					}
+				}
 				work.newReadyPodCount++
 			}
 			continue

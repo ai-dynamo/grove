@@ -31,6 +31,7 @@ import (
 	"github.com/samber/lo"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -58,17 +59,19 @@ var (
 )
 
 type _resource struct {
-	client client.Client
-	scheme *runtime.Scheme
-	clk    clock.Clock
+	client        client.Client
+	scheme        *runtime.Scheme
+	clk           clock.Clock
+	eventRecorder record.EventRecorder
 }
 
 // New creates a new instance of the PodGangMap component operator.
-func New(cl client.Client, scheme *runtime.Scheme, clk clock.Clock) component.Operator[grovecorev1beta1.PodCliqueSet, pcssync.State, pcssync.Result] {
+func New(cl client.Client, scheme *runtime.Scheme, recorder record.EventRecorder, clk clock.Clock) component.Operator[grovecorev1beta1.PodCliqueSet, pcssync.State, pcssync.Result] {
 	return &_resource{
-		client: cl,
-		scheme: scheme,
-		clk:    clk,
+		client:        cl,
+		scheme:        scheme,
+		clk:           clk,
+		eventRecorder: recorder,
 	}
 }
 

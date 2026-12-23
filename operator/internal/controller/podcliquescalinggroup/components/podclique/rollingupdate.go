@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"time"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
@@ -29,6 +30,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/samber/lo"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -47,12 +49,13 @@ type updateWork struct {
 	// budget to the live replica count rather than a readiness delta.
 	existingReplicas int
 	// newNotReadyReplicas is the number of new-configuration replicas that have not finished rolling out
-	// and become Ready (in-flight replacements). It is subtracted from the disruption budget so a
+	// and become Ready, or whose readiness duration has not elapsed. It is subtracted from the disruption budget so a
 	// reconcile does not disrupt more than desired - effectiveMaxUnavailable allows.
 	newNotReadyReplicas int
 	// numUpdatedReadyReplicas is the number of replicas that are fully updated to the expected
 	// configuration and Ready. The rolling update is complete only when this reaches the desired count.
 	numUpdatedReadyReplicas int
+	stabilizationWait       time.Duration
 }
 
 // isComplete reports whether every desired replica is fully updated and Ready.
@@ -66,7 +69,7 @@ func (uw *updateWork) isComplete(desiredReplicas int) bool {
 // the disruption budget (see computeDisruptionBudget). The update completes only when the
 // desired number of replicas are fully updated and Ready.
 func (r _resource) processPendingUpdates(ctx context.Context, logger logr.Logger, sc *syncSnapshot) error {
-	uw, err := r.computePendingUpdateWork(sc)
+	uw, err := r.computePendingUpdateWork(ctx, sc)
 	if err != nil {
 		return groveerr.WrapError(err,
 			errCodeComputePendingPodCliqueScalingGroupUpdateWork,
@@ -81,6 +84,11 @@ func (r _resource) processPendingUpdates(ctx context.Context, logger logr.Logger
 
 	replicaIndicesToUpdate, err := selectReplicasToUpdate(sc, uw)
 	if err != nil {
+		if uw.stabilizationWait > 0 {
+			message := fmt.Sprintf("Waiting %s for replacement replicas to stabilize", uw.stabilizationWait.Round(time.Second))
+			r.eventRecorder.Event(sc.pcsg, corev1.EventTypeNormal, componentutils.ReasonRolloutStabilizing, message)
+			return groveerr.NewRequeueAfter(component.OperationSync, message, uw.stabilizationWait)
+		}
 		return err
 	}
 
@@ -181,8 +189,10 @@ func (r _resource) markUpdateEnd(ctx context.Context, logger logr.Logger, pcsg *
 
 // computePendingUpdateWork categorizes replicas by configuration and Ready state and records the
 // counts that drive the disruption budget and the completion check.
-func (r _resource) computePendingUpdateWork(ss *syncSnapshot) (*updateWork, error) {
+func (r _resource) computePendingUpdateWork(ctx context.Context, ss *syncSnapshot) (*updateWork, error) {
 	uw := &updateWork{}
+	window := componentutils.MinReadyDuration(rollingUpdateConfigForPCSG(ss))
+	now := time.Now()
 	existingPCLQsByReplicaIndex, err := componentutils.GroupPCLQsByPCSGReplicaIndex(ss.existingPCLQs)
 	if err != nil {
 		return nil, err
@@ -213,13 +223,26 @@ func (r _resource) computePendingUpdateWork(ss *syncSnapshot) (*updateWork, erro
 			continue
 		}
 
-		// New configuration: done once its rollout is confirmed and it is Ready, otherwise an in-flight
-		// replacement that blocks completion and reduces the disruption budget.
+		// Completion uses confirmed rollout and current readiness. Budget eligibility additionally
+		// requires the readiness duration, without adding a wait at PCS replica handoff.
 		if isReplicaUpdated(ss, pcsgReplicaIndex, memberPCLQs) && state == componentutils.PCSGReplicaStateReady {
 			uw.numUpdatedReadyReplicas++
-		} else {
-			uw.newNotReadyReplicas++
+			if window <= 0 {
+				continue
+			}
+			observation, err := componentutils.ObservePCSGReplicaReadiness(ctx, r.client, ss.pcs, ss.pcsg, pcsgReplicaIndex, memberPCLQs, "", now)
+			if err != nil {
+				return nil, err
+			}
+			if since := componentutils.ReplicaReadySince(observation); !since.IsZero() {
+				remaining := since.Add(window).Sub(now)
+				if remaining <= 0 {
+					continue
+				}
+				uw.stabilizationWait = componentutils.EarliestRolloutWait(uw.stabilizationWait, remaining)
+			}
 		}
+		uw.newNotReadyReplicas++
 	}
 	return uw, nil
 }
