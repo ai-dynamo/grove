@@ -249,7 +249,7 @@ func TestDelete(t *testing.T) {
 		sa = &corev1.ServiceAccount{}
 		err = cl.Get(context.Background(), client.ObjectKey{Name: "test-pcs", Namespace: "default"}, sa)
 		assert.Error(t, err)
-		assert.True(t, client.IgnoreNotFound(err) == nil)
+		assert.NoError(t, client.IgnoreNotFound(err))
 	})
 
 	// Test deleting non-existent service account

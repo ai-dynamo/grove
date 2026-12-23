@@ -124,7 +124,7 @@ func TestListExistingPartialObjectMetadata(t *testing.T) {
 				assert.Error(t, err)
 			} else {
 				assert.NoError(t, err)
-				assert.Equal(t, tc.expectedCount, len(items))
+				assert.Len(t, items, tc.expectedCount)
 			}
 		})
 	}

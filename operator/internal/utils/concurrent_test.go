@@ -127,9 +127,9 @@ func TestRunConcurrentlyWithSlowStart(t *testing.T) {
 			tasks := createTasks(tc.taskConfigs)
 			actualRunResult := RunConcurrentlyWithSlowStart(context.Background(), logr.Discard(), tc.initialBatchSize, tasks)
 
-			assert.Equal(t, tc.expectedSuccessfulTasks, len(actualRunResult.SuccessfulTasks))
-			assert.Equal(t, tc.expectedFailedTasks, len(actualRunResult.FailedTasks))
-			assert.Equal(t, tc.expectedSkippedTasks, len(actualRunResult.SkippedTasks))
+			assert.Len(t, actualRunResult.SuccessfulTasks, tc.expectedSuccessfulTasks)
+			assert.Len(t, actualRunResult.FailedTasks, tc.expectedFailedTasks)
+			assert.Len(t, actualRunResult.SkippedTasks, tc.expectedSkippedTasks)
 		})
 	}
 }
