@@ -366,8 +366,8 @@ func injectPCSResourceClaimRefs(podSpec *corev1.PodSpec, pcs *grovecorev1beta1.P
 		return
 	}
 	resourceSharers := resourceclaim.ResourceSharersFromPCS(pcs.Spec.Template.ResourceSharing)
-	resourceclaim.InjectResourceClaimRefs(podSpec, pcs.Name, resourceSharers, nil, matchNames...)
-	resourceclaim.InjectResourceClaimRefs(podSpec, pcs.Name, resourceSharers, &replicaIndex, matchNames...)
+	resourceclaim.InjectResourceClaimRefs(podSpec, pcs.Name, resourceSharers, resourceclaim.AllReplicas(), matchNames...)
+	resourceclaim.InjectResourceClaimRefs(podSpec, pcs.Name, resourceSharers, resourceclaim.PerReplica(replicaIndex), matchNames...)
 }
 
 func injectPCSGResourceClaimRefs(podSpec *corev1.PodSpec, pcsgConfig *grovecorev1beta1.PodCliqueScalingGroupConfig, pcsgName string, replicaIndex int, cliqueName string) {
@@ -375,8 +375,8 @@ func injectPCSGResourceClaimRefs(podSpec *corev1.PodSpec, pcsgConfig *grovecorev
 		return
 	}
 	resourceSharers := resourceclaim.ResourceSharersFromPCSG(pcsgConfig.ResourceSharing)
-	resourceclaim.InjectResourceClaimRefs(podSpec, pcsgName, resourceSharers, nil, cliqueName)
-	resourceclaim.InjectResourceClaimRefs(podSpec, pcsgName, resourceSharers, &replicaIndex, cliqueName)
+	resourceclaim.InjectResourceClaimRefs(podSpec, pcsgName, resourceSharers, resourceclaim.AllReplicas(), cliqueName)
+	resourceclaim.InjectResourceClaimRefs(podSpec, pcsgName, resourceSharers, resourceclaim.PerReplica(replicaIndex), cliqueName)
 }
 
 func injectPCLQResourceClaimRefs(podSpec *corev1.PodSpec, pclqName string, resourceSharing []grovecorev1beta1.ResourceSharingSpec, podIndex int) {
@@ -384,8 +384,8 @@ func injectPCLQResourceClaimRefs(podSpec *corev1.PodSpec, pclqName string, resou
 		return
 	}
 	resourceSharers := resourceclaim.ResourceSharersFromPCLQ(resourceSharing)
-	resourceclaim.InjectResourceClaimRefs(podSpec, pclqName, resourceSharers, nil)
-	resourceclaim.InjectResourceClaimRefs(podSpec, pclqName, resourceSharers, &podIndex)
+	resourceclaim.InjectResourceClaimRefs(podSpec, pclqName, resourceSharers, resourceclaim.AllReplicas())
+	resourceclaim.InjectResourceClaimRefs(podSpec, pclqName, resourceSharers, resourceclaim.PerReplica(podIndex))
 }
 
 // Delete removes all Pods associated with the specified PodClique
