@@ -95,6 +95,54 @@ func TestBackend_PreparePod_Defaults(t *testing.T) {
 	assert.NotContains(t, pod.Annotations, "kueue.x-k8s.io/retriable-in-group")
 }
 
+func TestBackend_Init_Config(t *testing.T) {
+	tests := []struct {
+		name          string
+		config        *runtime.RawExtension
+		wantScheduler string
+		wantErr       string // substring of the expected error; empty means valid
+	}{
+		{name: "absent config", wantScheduler: "default-scheduler"},
+		{name: "empty raw config", config: &runtime.RawExtension{}, wantScheduler: "default-scheduler"},
+		{name: "empty object", config: &runtime.RawExtension{Raw: []byte(`{}`)}, wantScheduler: "default-scheduler"},
+		{
+			name:          "known fields",
+			config:        &runtime.RawExtension{Raw: []byte(`{"underlyingSchedulerName":"custom-scheduler","enablePodSetGroupTopology":true}`)},
+			wantScheduler: "custom-scheduler",
+		},
+		{
+			name:    "unknown field is rejected",
+			config:  &runtime.RawExtension{Raw: []byte(`{"enablePodSetGroupTopolgy":true}`)},
+			wantErr: `unknown field "enablePodSetGroupTopolgy"`,
+		},
+		{
+			name:    "unknown field next to a known field is rejected",
+			config:  &runtime.RawExtension{Raw: []byte(`{"underlyingSchedulerName":"custom-scheduler","queue":"x"}`)},
+			wantErr: `unknown field "queue"`,
+		},
+		{
+			name:    "malformed json",
+			config:  &runtime.RawExtension{Raw: []byte(`{nope`)},
+			wantErr: "invalid kueue scheduler config",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cl := testutils.CreateDefaultFakeClient(nil)
+			profile := configv1beta1.SchedulerProfile{Name: configv1beta1.SchedulerNameKueue, Config: tt.config}
+			b := New(cl, cl.Scheme(), record.NewFakeRecorder(10), profile).(*schedulerBackend)
+
+			err := b.Init(nil)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantScheduler, b.config.UnderlyingSchedulerName)
+		})
+	}
+}
+
 func TestBackend_RemovePodFinalizers(t *testing.T) {
 	const otherFinalizer = "example.com/other"
 	newPod := func(finalizers ...string) *corev1.Pod {

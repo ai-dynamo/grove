@@ -17,6 +17,7 @@
 package kueue
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -115,8 +116,11 @@ func (b *schedulerBackend) Init(directClient client.Client) error {
 	if b.profile.Config == nil || len(b.profile.Config.Raw) == 0 {
 		return nil
 	}
-	if err := json.Unmarshal(b.profile.Config.Raw, &b.config); err != nil {
-		return fmt.Errorf("failed to unmarshal kueue scheduler config: %w", err)
+	// Unknown fields are rejected so that a misspelled option does not silently fall back to a default.
+	dec := json.NewDecoder(bytes.NewReader(b.profile.Config.Raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&b.config); err != nil {
+		return fmt.Errorf("invalid kueue scheduler config: %w", err)
 	}
 	b.config = withDefaults(b.config)
 	return nil
