@@ -180,6 +180,27 @@ Each pod waits behind a scheduling gate until its PodGang exists and lists it. P
 
 You can scale each level on its own: `kubectl scale pcs` copies the whole system, `kubectl scale pcsg` adds prefill instances, and `kubectl scale pclq` adds pods to one role. A decode stage would be one more scaling group in the same spec.
 
+### Why is a Pod still gated?
+
+Run `kubectl get pod <pod> -n <namespace> -o yaml` and check `status.conditions`.
+When a Pod still waits on `grove.io/podgang-pending-creation` about 30 seconds after
+its creation, Grove records the first unmet prerequisite in `grove.io/SchedulingGated=True`.
+Shorter waits are normal during a rollout and are not recorded.
+Grove emits a Normal event when the explanation changes. Check recent events
+with `kubectl describe pod <pod> -n <namespace>`.
+
+| Reason | What to check |
+| --- | --- |
+| `WaitingForPodGangLabel` | Does the Pod have a `grove.io/podgang` label? |
+| `WaitingForPodGang` | Does the named PodGang exist in this namespace? |
+| `WaitingForPodReference` | Does the PodGroup in the PodGang list this Pod? |
+| `WaitingForEpoch` | Does the PodGang have a `grove.io/epoch` label that matches a PodGangMap entry? |
+| `WaitingForDependency` | Have all PodGangs in the indicated dependency epoch been scheduled at least once? |
+
+Grove removes its condition when it releases its gate. Other gates, such as
+Kueue admission, can still keep the Pod pending. Check `spec.schedulingGates`
+and the scheduler's `PodScheduled` condition for those waits.
+
 ## Run it on another scheduler
 
 Backends support different parts of the API, so the spec above, written for KAI Scheduler, needs a few changes on another backend:

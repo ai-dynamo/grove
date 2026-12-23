@@ -23,6 +23,7 @@ import (
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	"github.com/ai-dynamo/grove/operator/api/common/constants"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
+	internalconstants "github.com/ai-dynamo/grove/operator/internal/constants"
 	componentutils "github.com/ai-dynamo/grove/operator/internal/controller/podclique/expectations"
 	"github.com/ai-dynamo/grove/operator/internal/expect"
 	"github.com/ai-dynamo/grove/operator/internal/scheduler"
@@ -113,45 +114,48 @@ func TestIsPodInPodReferences(t *testing.T) {
 	}
 }
 
-// TestCanRemoveSchedulingGate verifies the gate is liftable only when the pod's PodGang exists,
-// records the pod in its PodReferences, and that PodGang's epoch dependencies are satisfied.
-func TestCanRemoveSchedulingGate(t *testing.T) {
-	podGangName := podGangNameForEpoch(testAnchor0Epoch)
-	pod := gatedPod("pod-a", podGangName)
-	podGangWithPod := testutils.NewPodGangBuilder(podGangName, testNamespace).
+func TestSchedulingGateHold(t *testing.T) {
+	name := podGangNameForEpoch(testAnchor0Epoch)
+	pod := gatedPod("pod-a", name)
+	gang := testutils.NewPodGangBuilder(name, testNamespace).
 		WithLabels(map[string]string{apicommon.LabelEpoch: testAnchor0Epoch}).
-		WithPodGroupPods(testCliqueName, "pod-a").
+		WithPodGroupPods(testCliqueName, pod.Name).
 		Build()
-	podGangWithoutPod := testutils.NewPodGangBuilder(podGangName, testNamespace).
-		WithLabels(map[string]string{apicommon.LabelEpoch: testAnchor0Epoch}).
-		WithPodGroupPods(testCliqueName).
-		Build()
+	noLabel := pod.DeepCopy()
+	delete(noLabel.Labels, apicommon.LabelPodGang)
+	noEpoch := gang.DeepCopy()
+	delete(noEpoch.Labels, apicommon.LabelEpoch)
+	ready := map[string]gateHold{testAnchor0Epoch: {}}
+	wait := gateHold{internalconstants.ReasonWaitingForDependency, "waiting for epoch 123"}
 
-	tests := []struct {
-		name                       string
-		podGangByName              map[string]*groveschedulerv1alpha1.PodGang
-		dependencySatisfiedByEpoch map[string]bool
-		expected                   bool
+	for _, tc := range []struct {
+		name           string
+		pod            *corev1.Pod
+		gang           *groveschedulerv1alpha1.PodGang
+		holds          map[string]gateHold
+		reason, detail string
 	}{
-		{"pod recorded and epoch dependencies satisfied", map[string]*groveschedulerv1alpha1.PodGang{podGangName: podGangWithPod}, map[string]bool{testAnchor0Epoch: true}, true},
-		{"PodGang not found", map[string]*groveschedulerv1alpha1.PodGang{podGangName: nil}, map[string]bool{testAnchor0Epoch: true}, false},
-		{"pod not recorded in PodReferences", map[string]*groveschedulerv1alpha1.PodGang{podGangName: podGangWithoutPod}, map[string]bool{testAnchor0Epoch: true}, false},
-		{"epoch dependencies not satisfied", map[string]*groveschedulerv1alpha1.PodGang{podGangName: podGangWithPod}, map[string]bool{testAnchor0Epoch: false}, false},
-		{"epoch absent from dependency map", map[string]*groveschedulerv1alpha1.PodGang{podGangName: podGangWithPod}, map[string]bool{}, false},
-	}
-	for _, tc := range tests {
+		{"ready", pod, gang, ready, "", ""},
+		{"missing label", noLabel, gang, ready, internalconstants.ReasonWaitingForPodGangLabel, apicommon.LabelPodGang},
+		{"missing PodGang", pod, nil, ready, internalconstants.ReasonWaitingForPodGang, name},
+		{"missing reference", gatedPod("other", name), gang, ready, internalconstants.ReasonWaitingForPodReference, testCliqueName},
+		{"missing epoch label", pod, noEpoch, ready, internalconstants.ReasonWaitingForEpoch, apicommon.LabelEpoch},
+		{"unknown epoch", pod, gang, nil, internalconstants.ReasonWaitingForEpoch, testAnchor0Epoch},
+		{"pending dependency", pod, gang, map[string]gateHold{testAnchor0Epoch: wait}, wait.reason, wait.message},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			actual := canRemoveSchedulingGate(logr.Discard(), pod, testCliqueName, tc.podGangByName, tc.dependencySatisfiedByEpoch)
-			assert.Equal(t, tc.expected, actual)
+			hold := schedulingGateHold(tc.pod, testCliqueName, map[string]*groveschedulerv1alpha1.PodGang{name: tc.gang}, tc.holds)
+			assert.Equal(t, tc.reason, hold.reason)
+			assert.Contains(t, hold.message, tc.detail)
 		})
 	}
 }
 
-// TestResolveDependencySatisfiedByEpoch verifies each PodGangMap entry's epoch is marked satisfied
+// TestResolveDependencyHolds verifies each PodGangMap entry's epoch is marked satisfied
 // only when every epoch it directly DependsOn has all its PodGangs scheduled. Scheduling is
 // monotonic, so a direct-dependency check suffices for the transitive chain. A dependency epoch may
 // belong to an anchor or a tail; the resolution does not depend on the role.
-func TestResolveDependencySatisfiedByEpoch(t *testing.T) {
+func TestResolveDependencyHolds(t *testing.T) {
 	tests := []struct {
 		name            string
 		entries         []grovecorev1beta1.PodGangEntry
@@ -232,9 +236,13 @@ func TestResolveDependencySatisfiedByEpoch(t *testing.T) {
 			r := &_resource{client: cl}
 			ss := &syncSnapshot{pcs: pcs(), pcsReplicaIndex: testPCSReplicaIndex, pgm: pgmWithEntries(tc.entries...)}
 
-			actual, err := r.resolveDependencySatisfiedByEpoch(context.Background(), ss)
+			holds, err := r.resolveDependencyHolds(context.Background(), ss)
 			require.NoError(t, err)
-			assert.Equal(t, tc.expected, actual)
+			require.Len(t, holds, len(tc.expected))
+			for epoch, satisfied := range tc.expected {
+				require.Contains(t, holds, epoch)
+				assert.Equal(t, satisfied, holds[epoch].reason == "", "epoch %s", epoch)
+			}
 		})
 	}
 }

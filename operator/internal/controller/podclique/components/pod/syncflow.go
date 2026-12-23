@@ -21,6 +21,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"sync"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
@@ -505,54 +506,84 @@ func (ss *syncSnapshot) getExpectedPodTemplateHash() string {
 // entry whose DependsOn epochs must all be scheduled before the gate is lifted. This works whether
 // the PodClique's pods belong to one PodGang or several.
 func (r _resource) checkAndRemovePodSchedulingGates(ctx context.Context, logger logr.Logger, ss *syncSnapshot) ([]string, error) {
-	skippedScheduleGatedPods := make([]string, 0, len(ss.existingPCLQPods))
+	// Pods that need another reconcile: those still gated, and those that changed since they were read.
+	var pendingPods []string
+	var pendingMu sync.Mutex
+	retryLater := func(pod *corev1.Pod) {
+		logger.V(1).Info("409-conflict when updating the scheduling gate of a Pod, re-queueing", "podObjectKey", client.ObjectKeyFromObject(pod))
+		pendingMu.Lock()
+		defer pendingMu.Unlock()
+		pendingPods = append(pendingPods, pod.Name)
+	}
 
-	gatedPods := lo.Filter(ss.existingPCLQPods, func(pod *corev1.Pod, _ int) bool {
-		return hasPodGangSchedulingGate(pod)
-	})
+	var conditionTasks []utils.Task
+	var gatedPods []*corev1.Pod
+	for _, pod := range ss.existingPCLQPods {
+		if hasPodGangSchedulingGate(pod) {
+			gatedPods = append(gatedPods, pod)
+		} else {
+			// A previous reconcile may have released the gate but failed to clear its condition.
+			conditionTasks = r.appendGateConditionTask(conditionTasks, pod, gateHold{}, retryLater)
+		}
+	}
 	if len(gatedPods) == 0 {
-		return skippedScheduleGatedPods, nil
+		err := syncGateConditions(ctx, logger, conditionTasks)
+		return pendingPods, err
 	}
 
 	podGangByName, err := r.fetchPodGangsForGatedPods(ctx, gatedPods, ss.pclq.Namespace)
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(err, syncGateConditions(ctx, logger, conditionTasks))
 	}
-	dependencySatisfiedByEpoch, err := r.resolveDependencySatisfiedByEpoch(ctx, ss)
+	dependencyHolds, err := r.resolveDependencyHolds(ctx, ss)
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(err, syncGateConditions(ctx, logger, conditionTasks))
 	}
 
-	tasks := make([]utils.Task, 0, len(gatedPods))
+	var tasks []utils.Task
 	for i, pod := range gatedPods {
-		if !canRemoveSchedulingGate(logger, pod, ss.pclq.Name, podGangByName, dependencySatisfiedByEpoch) {
-			skippedScheduleGatedPods = append(skippedScheduleGatedPods, pod.Name)
+		hold := schedulingGateHold(pod, ss.pclq.Name, podGangByName, dependencyHolds)
+		conditionTasks = r.appendGateConditionTask(conditionTasks, pod, hold, retryLater)
+		if !hold.released() {
+			if log := logger.V(1); log.Enabled() {
+				log.Info("Waiting to remove PodGang scheduling gate", "podObjectKey", client.ObjectKeyFromObject(pod), "reason", hold.reason, "message", hold.message)
+			}
+			pendingPods = append(pendingPods, pod.Name)
 			continue
 		}
 		tasks = append(tasks, utils.Task{
 			Name: fmt.Sprintf("RemoveSchedulingGate-%s-%d", pod.Name, i),
 			Fn: func(ctx context.Context) error {
-				podClone := pod.DeepCopy()
+				updated := pod.DeepCopy()
 				// Remove only the Grove PodGang gate. Other controllers may add their own scheduling
 				// gates on the same Pod; clearing the whole list would wipe those and let the Pod
 				// schedule before those owners have released it.
-				if !removePodGangSchedulingGate(pod) {
+				if !removePodGangSchedulingGate(updated) {
 					return nil
 				}
-				if err := client.IgnoreNotFound(r.client.Patch(ctx, pod, client.MergeFrom(podClone))); err != nil {
-					return err
+				patch := client.MergeFromWithOptions(pod, client.MergeFromWithOptimisticLock{})
+				if err := r.client.Patch(ctx, updated, patch); err != nil {
+					if apierrors.IsConflict(err) {
+						// Not a failure, so that the slow start keeps releasing the other Pods.
+						retryLater(pod)
+						return nil
+					}
+					return client.IgnoreNotFound(err)
 				}
+				// Cleanup uses the resource version returned by the spec patch.
+				*pod = *updated
 				logger.Info("Removed Grove PodGang scheduling gate from pod", "podObjectKey", client.ObjectKeyFromObject(pod))
 				return nil
 			},
 		})
 	}
 
+	var releaseErr error
 	if len(tasks) > 0 {
 		if runResult := utils.RunConcurrentlyWithSlowStart(ctx, logger, 1, tasks); runResult.HasErrors() {
 			err := runResult.GetAggregatedError()
 			logger.Error(err, "failed to remove scheduling gates from pods for PCLQ", "runSummary", runResult.GetSummary())
-			return skippedScheduleGatedPods, groveerr.WrapError(err,
+			releaseErr = groveerr.WrapError(err,
 				errCodeRemovePodSchedulingGate,
 				component.OperationSync,
 				fmt.Sprintf("failed to remove scheduling gates from Pods for PodClique %v", client.ObjectKeyFromObject(ss.pclq)),
@@ -560,7 +591,8 @@ func (r _resource) checkAndRemovePodSchedulingGates(ctx context.Context, logger 
 		}
 	}
 
-	return skippedScheduleGatedPods, nil
+	conditionErr := syncGateConditions(ctx, logger, conditionTasks)
+	return pendingPods, errors.Join(releaseErr, conditionErr)
 }
 
 // fetchPodGangsForGatedPods fetches, once each, the distinct PodGangs the gated pods reference by
@@ -594,14 +626,14 @@ func (r _resource) fetchPodGangsForGatedPods(ctx context.Context, gatedPods []*c
 	return podGangByName, nil
 }
 
-// resolveDependencySatisfiedByEpoch returns, keyed by each PodGangMap entry's epoch, whether every
-// epoch that entry DependsOn has all its PodGangs scheduled. An entry with no DependsOn is trivially
-// satisfied. Each distinct dependency epoch is resolved with a single List, memoized across entries.
-func (r _resource) resolveDependencySatisfiedByEpoch(ctx context.Context, ss *syncSnapshot) (map[string]bool, error) {
+// resolveDependencyHolds records the first unscheduled dependency for each known
+// epoch. A zero value means all dependencies are satisfied. Each distinct
+// dependency epoch is resolved with a single List, memoized across entries.
+func (r _resource) resolveDependencyHolds(ctx context.Context, ss *syncSnapshot) (map[string]gateHold, error) {
 	epochScheduled := make(map[string]bool)
-	satisfiedByEpoch := make(map[string]bool, len(ss.pgm.Spec.Entries))
+	holds := make(map[string]gateHold, len(ss.pgm.Spec.Entries))
 	for _, entry := range ss.pgm.Spec.Entries {
-		satisfied := true
+		var hold gateHold
 		for _, dependencyEpoch := range entry.DependsOn {
 			scheduled, ok := epochScheduled[dependencyEpoch]
 			if !ok {
@@ -613,42 +645,37 @@ func (r _resource) resolveDependencySatisfiedByEpoch(ctx context.Context, ss *sy
 				epochScheduled[dependencyEpoch] = scheduled
 			}
 			if !scheduled {
-				satisfied = false
+				hold = gateHold{constants.ReasonWaitingForDependency, fmt.Sprintf("Waiting for PodGangs in dependency epoch %q to be scheduled before epoch %q", dependencyEpoch, entry.Epoch)}
 				break
 			}
 		}
-		satisfiedByEpoch[entry.Epoch] = satisfied
+		holds[entry.Epoch] = hold
 	}
-	return satisfiedByEpoch, nil
+	return holds, nil
 }
 
-// canRemoveSchedulingGate reports whether pod's Grove PodGang gate can be lifted. Its PodGang must
-// exist, record the pod in its PodReferences, and the dependencies of its PodGang's epoch must be
-// satisfied. It reads only prefetched maps and makes no API calls. A PodGang epoch absent from
-// dependencySatisfiedByEpoch (a transient PodGangMap and PodGang divergence) resolves to false, so
-// the pod is skipped and the reconcile requeues.
-func canRemoveSchedulingGate(logger logr.Logger, pod *corev1.Pod, pclqName string, podGangByName map[string]*groveschedulerv1alpha1.PodGang, dependencySatisfiedByEpoch map[string]bool) bool {
-	podObjectKey := client.ObjectKeyFromObject(pod)
+// schedulingGateHold explains the first unmet prerequisite using only prefetched data.
+func schedulingGateHold(pod *corev1.Pod, pclqName string, podGangByName map[string]*groveschedulerv1alpha1.PodGang, dependencyHolds map[string]gateHold) gateHold {
 	podGangName, ok := pod.Labels[apicommon.LabelPodGang]
 	if !ok {
-		logger.Info("Pod has no PodGang label yet, skipping gate removal", "podObjectKey", podObjectKey)
-		return false
+		return gateHold{constants.ReasonWaitingForPodGangLabel, "Waiting for the " + apicommon.LabelPodGang + " label on the Pod"}
 	}
-
 	podGang := podGangByName[podGangName]
 	if podGang == nil {
-		logger.Info("PodGang not found yet, skipping gate removal", "podObjectKey", podObjectKey, "podGangName", podGangName)
-		return false
+		return gateHold{constants.ReasonWaitingForPodGang, fmt.Sprintf("Waiting for PodGang %q to be created", podGangName)}
 	}
 	if !isPodInPodReferences(podGang, pclqName, pod.Name) {
-		logger.Info("Pod not yet recorded in PodGang PodReferences, skipping gate removal", "podObjectKey", podObjectKey, "podGangName", podGangName)
-		return false
+		return gateHold{constants.ReasonWaitingForPodReference, fmt.Sprintf("Waiting for PodGang %q to reference this Pod in PodGroup %q", podGangName, pclqName)}
 	}
-	if !dependencySatisfiedByEpoch[podGang.Labels[apicommon.LabelEpoch]] {
-		logger.Info("Pod's PodGang epoch dependencies not yet scheduled, skipping gate removal", "podObjectKey", podObjectKey, "podGangName", podGangName)
-		return false
+	epoch, ok := podGang.Labels[apicommon.LabelEpoch]
+	if !ok {
+		return gateHold{constants.ReasonWaitingForEpoch, fmt.Sprintf("Waiting for the %s label on PodGang %q", apicommon.LabelEpoch, podGangName)}
 	}
-	return true
+	hold, known := dependencyHolds[epoch]
+	if !known {
+		return gateHold{constants.ReasonWaitingForEpoch, fmt.Sprintf("Waiting for the PodGangMap to include epoch %q of PodGang %q", epoch, podGangName)}
+	}
+	return hold
 }
 
 // isPodInPodReferences reports whether podName appears in the PodGroup for pclqFQN in podGang.
@@ -742,7 +769,7 @@ type syncSnapshot struct {
 
 // syncFlowResult captures the result of a sync flow run.
 type syncFlowResult struct {
-	// scheduleGatedPods are the pods that were created but are still schedule gated.
+	// scheduleGatedPods are the pods that are still schedule gated, or whose gate update must be retried.
 	scheduleGatedPods []string
 	// errs are the list of errors during the sync flow run.
 	errs []error
