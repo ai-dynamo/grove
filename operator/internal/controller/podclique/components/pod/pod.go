@@ -64,7 +64,6 @@ const (
 	errCodeGetPodCliqueSetReplicaIndex         grovecorev1beta1.ErrorCode = "ERR_GET_PODCLIQUESET_REPLICA_INDEX"
 	errCodeSetControllerReference              grovecorev1beta1.ErrorCode = "ERR_SET_CONTROLLER_REFERENCE"
 	errCodeBuildPodResource                    grovecorev1beta1.ErrorCode = "ERR_BUILD_POD_RESOURCE"
-	errCodeMissingPodCliqueTemplate            grovecorev1beta1.ErrorCode = "ERR_MISSING_PODCLIQUE_TEMPLATE"
 	errCodeGetPodCliqueTemplate                grovecorev1beta1.ErrorCode = "ERR_GET_PODCLIQUE_TEMPLATE"
 	errCodeGetPCSGPodIndex                     grovecorev1beta1.ErrorCode = "ERR_GET_PCSG_POD_INDEX"
 	errCodeUpdatePCSGPodIndexLabel             grovecorev1beta1.ErrorCode = "ERR_UPDATE_PCSG_POD_INDEX_LABEL"
