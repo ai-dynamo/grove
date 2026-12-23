@@ -15,6 +15,7 @@
 package utils
 
 import (
+	"maps"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -284,11 +285,27 @@ func TestGetAvailableIndices(t *testing.T) {
 			occupiedIndices: sets.New(0, 1, 2),
 			want:            []int{},
 		},
+		{
+			name:            "negative count",
+			occupiedIndices: sets.New(0, 1, 2),
+			count:           -1,
+			want:            []int{},
+		},
+		{
+			name:  "nil occupied indices",
+			count: 3,
+			want:  []int{0, 1, 2},
+		},
+		{
+			name:  "nil occupied indices and negative count",
+			count: -1,
+			want:  []int{},
+		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			occupiedBefore := test.occupiedIndices.Clone()
+			occupiedBefore := maps.Clone(test.occupiedIndices)
 			got := GetAvailableIndices(test.occupiedIndices, test.count)
 			assert.Equal(t, test.want, got)
 			assert.Equal(t, occupiedBefore, test.occupiedIndices)
