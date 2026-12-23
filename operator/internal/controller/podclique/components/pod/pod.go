@@ -84,6 +84,7 @@ var (
 )
 
 type _resource struct {
+	apiReader         client.Reader
 	client            client.Client
 	scheme            *runtime.Scheme
 	eventRecorder     record.EventRecorder
@@ -92,7 +93,7 @@ type _resource struct {
 }
 
 // New creates a new Pod operator for managing Pod resources within PodCliques
-func New(client client.Client,
+func New(kubeClient client.Client, apiReader client.Reader,
 	scheme *runtime.Scheme,
 	eventRecorder record.EventRecorder,
 	expectationsStore *expect.ExpectationsStore,
@@ -107,7 +108,8 @@ func New(client client.Client,
 		)
 	}
 	return &_resource{
-		client:            client,
+		client:            kubeClient,
+		apiReader:         apiReader,
 		scheme:            scheme,
 		eventRecorder:     eventRecorder,
 		expectationsStore: expectationsStore,

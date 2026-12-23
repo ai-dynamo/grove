@@ -45,6 +45,8 @@ const (
 	// AnnotationDisableManagedResourceProtection is an annotation set by an operator on a PodCliqueSet to explicitly
 	// disable protection of managed resources for a PodCliqueSet.
 	AnnotationDisableManagedResourceProtection = "grove.io/disable-managed-resource-protection"
+	// AnnotationSidecarUpdate authorizes a single drained Pod for an OnDelete sidecar image update.
+	AnnotationSidecarUpdate = "grove.io/in-place-sidecar-update"
 	// AnnotationReconcileTrigger is an annotation set on a PodCliqueSet to explicitly trigger a reconcile without changing its spec.
 	AnnotationReconcileTrigger = "grove.io/reconcile-trigger"
 	// AnnotationOnDeletePodCliqueSetGenerationHash records the parent PodCliqueSet generation hash

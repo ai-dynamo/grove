@@ -78,6 +78,8 @@ func (m *mockManager) GetClient() client.Client {
 	return m.client
 }
 
+func (m *mockManager) GetAPIReader() client.Reader { return m.client }
+
 func (m *mockManager) GetScheme() *runtime.Scheme {
 	return m.scheme
 }
