@@ -67,7 +67,7 @@ func TestSyncTopologyCreatesKueueTopology(t *testing.T) {
 func TestCheckTopologyDrift(t *testing.T) {
 	ctx := context.Background()
 	ct := testClusterTopology()
-	topology, err := buildKueueTopology(ct.Name, ct, testutils.CreateDefaultFakeClient(nil).Scheme())
+	topology, err := buildKueueTopology(ct, testutils.CreateDefaultFakeClient(nil).Scheme())
 	require.NoError(t, err)
 	cl := testutils.NewTestClientBuilder().WithObjects(ct, topology).Build()
 	b := newKueueBackend(cl)
