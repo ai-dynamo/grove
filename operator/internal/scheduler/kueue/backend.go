@@ -33,16 +33,20 @@ import (
 
 	groveschedulerv1alpha1 "github.com/ai-dynamo/grove/scheduler/api/core/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueuepod "sigs.k8s.io/kueue/pkg/util/pod"
+	kueueresource "sigs.k8s.io/kueue/pkg/util/resource"
 )
 
 const (
@@ -569,8 +573,14 @@ func (b *schedulerBackend) ValidatePodCliqueSet(_ context.Context, pcs *grovecor
 	}
 	// Neither Grove nor Kueue moves an existing Workload of a serving pod group to another queue, so only new
 	// Workloads would use the new queue.
-	if oldPCS := scheduler.NewValidateOptions(opts...).OldPCS; oldPCS != nil && oldPCS.Labels[queueNameLabel] != queueName {
+	oldPCS := scheduler.NewValidateOptions(opts...).OldPCS
+	if oldPCS != nil && oldPCS.Labels[queueNameLabel] != queueName {
 		return fmt.Errorf("kueue backend does not support changing label %q (%q -> %q) because existing Kueue Workloads stay in their queue; recreate the PodCliqueSet to move it to another queue", queueNameLabel, oldPCS.Labels[queueNameLabel], queueName)
+	}
+	if oldPCS != nil {
+		if err := validateSchedulingUpdate(oldPCS, pcs); err != nil {
+			return err
+		}
 	}
 
 	// Grove materializes an HPA per clique declaring autoScalingConfig, which would scale the PodClique
@@ -653,6 +663,84 @@ func (b *schedulerBackend) ValidatePodCliqueSet(_ context.Context, pcs *grovecor
 		return fmt.Errorf("kueue backend with enablePodSetGroupTopology enabled cannot honour a required PodCliqueScalingGroup topology constraint: %s", strings.Join(errs, "; "))
 	}
 	return nil
+}
+
+// RollingRecreate and OnDelete replace Pods within the same PodGang. Its Workload keeps the
+// original PodSets, so replacement Pods must still fit the same quota and placement.
+func validateSchedulingUpdate(oldPCS, pcs *grovecorev1beta1.PodCliqueSet) error {
+	strategy := componentutils.ResolveUpdateStrategyType(pcs)
+	if strategy == grovecorev1beta1.CoherentStrategy {
+		return nil
+	}
+	// The stored Coherent template can already contain new requests while the old
+	// Workload still serves Pods. Switching strategies now would keep that Workload.
+	if componentutils.IsCoherentStrategy(oldPCS) &&
+		(!ptr.Equal(oldPCS.Status.ObservedGeneration, &oldPCS.Generation) || componentutils.IsCoherentUpdateInProgress(oldPCS)) {
+		return fmt.Errorf("kueue backend cannot switch from Coherent to %s until Grove has observed the current PodCliqueSet generation and finished the Coherent update; recreate the PodCliqueSet if the update cannot finish", strategy)
+	}
+	if oldPCS.Spec.Template.PriorityClassName != pcs.Spec.Template.PriorityClassName {
+		return fmt.Errorf("kueue backend does not support changing spec.template.priorityClassName with %s because the Workload keeps its original PodSets; recreate the PodCliqueSet to change the priority class", strategy)
+	}
+
+	oldSpecs := make(map[string]*corev1.PodSpec, len(oldPCS.Spec.Template.Cliques))
+	for _, clique := range oldPCS.Spec.Template.Cliques {
+		if clique != nil {
+			oldSpecs[clique.Name] = &clique.Spec.PodSpec
+		}
+	}
+	for _, clique := range pcs.Spec.Template.Cliques {
+		if clique == nil {
+			continue
+		}
+		// The PodCliqueSet webhook validates changes to clique membership.
+		oldSpec := oldSpecs[clique.Name]
+		if oldSpec == nil {
+			continue
+		}
+		if fields := changedSchedulingFields(oldSpec, &clique.Spec.PodSpec); len(fields) > 0 {
+			return fmt.Errorf("kueue backend does not support changing %s of PodClique %q with %s because the Workload keeps its original PodSets; recreate the PodCliqueSet to change these fields", strings.Join(fields, ", "), clique.Name, strategy)
+		}
+	}
+	return nil
+}
+
+func changedSchedulingFields(oldSpec, newSpec *corev1.PodSpec) []string {
+	before, after := schedulingShape(oldSpec), schedulingShape(newSpec)
+	// Pod-level resources can be present on only one side of the update.
+	fields := sets.KeySet(before).Union(sets.KeySet(after))
+	for key := range fields {
+		if apiequality.Semantic.DeepEqual(before[key], after[key]) {
+			fields.Delete(key)
+		}
+	}
+	return sets.List(fields)
+}
+
+// Match Kueue's UseLimitsAsMissingRequestsInPod before comparing Pod templates.
+// An explicit request takes precedence over the limit for that resource.
+func schedulingShape(spec *corev1.PodSpec) map[string]any {
+	spec = spec.DeepCopy()
+	fillRequests := func(res *corev1.ResourceRequirements) {
+		res.Requests = kueueresource.MergeResourceListKeepFirst(res.Requests, res.Limits)
+	}
+	for i := range spec.Containers {
+		fillRequests(&spec.Containers[i].Resources)
+	}
+	if spec.Resources != nil {
+		fillRequests(spec.Resources)
+	}
+	// Kubernetes counts restartable init containers alongside the regular containers.
+	sidecars := make([]bool, len(spec.InitContainers))
+	for i := range spec.InitContainers {
+		fillRequests(&spec.InitContainers[i].Resources)
+		sidecars[i] = ptr.Deref(spec.InitContainers[i].RestartPolicy, "") == corev1.ContainerRestartPolicyAlways
+	}
+	shape := kueuepod.SpecShape(spec)
+	// The rollout hash uses the PCS priority class, but replacement Pods and
+	// the original Workload's PodSets copy the clique's PodSpec directly.
+	shape["priorityClassName"] = spec.PriorityClassName
+	shape["initContainers[].restartPolicy"] = sidecars
+	return shape
 }
 
 // podGangTopologyPreview lays out pcs's topology constraints the way the PodCliqueSet controller lays them out on a
