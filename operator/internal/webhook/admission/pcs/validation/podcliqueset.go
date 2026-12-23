@@ -696,9 +696,9 @@ func (v *pcsValidator) validatePodCliqueSpec(name string, cliqueSpec grovecorev1
 	return warnings, allErrs
 }
 
-// isStartupTypeExplicit returns true if the startup type is Explicit.
+// isStartupTypeExplicit returns true if the startup type takes the startup order from the startsAfter of each clique.
 func (v *pcsValidator) isStartupTypeExplicit() bool {
-	return v.pcs.Spec.Template.StartupType != nil && *v.pcs.Spec.Template.StartupType == grovecorev1beta1.CliqueStartupTypeExplicit
+	return componentutils.StartupOrderingFor(v.pcs.Spec.Template.StartupType).ReadsStartsAfter()
 }
 
 // validateScaleConfig validates autoscaling configuration ensuring minReplicas and maxReplicas are properly set relative to minAvailable.
@@ -1135,7 +1135,7 @@ func resolveEffectiveTopologyNameFieldErrors(pcs *grovecorev1beta1.PodCliqueSet)
 
 // requiresOrderValidation checks if the StartupType requires clique order validation.
 func requiresOrderValidation(startupType *grovecorev1beta1.CliqueStartupType) bool {
-	return startupType != nil && (*startupType == grovecorev1beta1.CliqueStartupTypeInOrder || *startupType == grovecorev1beta1.CliqueStartupTypeExplicit)
+	return componentutils.StartupOrderingFor(startupType).FixesCliqueOrder()
 }
 
 // validatePodCliqueUpdate validates that PodClique updates maintain composition, order (when required), and immutable fields.
