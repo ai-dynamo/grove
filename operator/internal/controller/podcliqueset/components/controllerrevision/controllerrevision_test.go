@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
@@ -28,6 +29,7 @@ import (
 	pcsexpectations "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/expectations"
 	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/sync"
 	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
+	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
 	revisionutils "github.com/ai-dynamo/grove/operator/internal/utils/controllerrevision"
 	testutils "github.com/ai-dynamo/grove/operator/test/utils"
 
@@ -93,6 +95,7 @@ func TestSyncRenumbersRevisionOnRollbackAndRequeues(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, initialRevisions, 1)
 	rev1Name := initialRevisions[0].Name
+	rev1DataBefore := slices.Clone(initialRevisions[0].Data.Raw)
 
 	// Edit template -> create rev 2.
 	pcs.Spec.Template.PriorityClassName = "high"
@@ -124,6 +127,96 @@ func TestSyncRenumbersRevisionOnRollbackAndRequeues(t *testing.T) {
 	promoted := &appsv1.ControllerRevision{}
 	require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKey{Namespace: pcs.Namespace, Name: rev1Name}, promoted))
 	assert.Equal(t, int64(3), promoted.Revision)
+	assert.Equal(t, rev1DataBefore, promoted.Data.Raw)
+}
+
+func TestSyncRollbackPreservesOriginalIdentities(t *testing.T) {
+	t.Parallel()
+	pcs := newTestPCS()
+	rev1Config := revisionutils.BuildRevisionConfig(&pcs.Spec.Template)
+	rev1Identities := &revisionutils.RevisionIdentities{
+		PCSGenerationHash: "synthetic-pre-upgrade-gen-1",
+		PodTemplateHashes: map[string]string{"worker": "synthetic-pre-upgrade-worker-1"},
+	}
+	rev1 := mustBuildRevision(t, pcs, rev1Config, rev1Identities, 1)
+
+	pcs.Spec.Template.PriorityClassName = "high"
+	rev2Config := revisionutils.BuildRevisionConfig(&pcs.Spec.Template)
+	rev2Identities := &revisionutils.RevisionIdentities{
+		PCSGenerationHash: "synthetic-gen-2",
+		PodTemplateHashes: map[string]string{"worker": "synthetic-worker-2"},
+	}
+	rev2 := mustBuildRevision(t, pcs, rev2Config, rev2Identities, 2)
+
+	// Roll back to rev1's config; even though live hash computation would produce different hashes,
+	// rev1 must be renumbered with its Data (config + original identities) byte-for-byte untouched.
+	pcs.Spec.Template.PriorityClassName = ""
+	rev1RawBefore := slices.Clone(rev1.Data.Raw)
+	fakeClient := testutils.SetupFakeClient(pcs, rev1, rev2)
+	op := New(fakeClient, fakeClient, &pcsexpectations.ControllerRevisions{})
+
+	res, err := op.Sync(t.Context(), logr.Discard(), pcs, &pcssync.State{})
+	require.NoError(t, err)
+	assert.True(t, res.StopAndRequeue)
+
+	res, err = op.Sync(t.Context(), logr.Discard(), pcs, &pcssync.State{})
+	require.NoError(t, err)
+	assert.False(t, res.StopAndRequeue)
+
+	stored := &appsv1.ControllerRevision{}
+	require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(rev1), stored))
+	assert.Equal(t, int64(3), stored.Revision)
+	assert.Equal(t, rev1RawBefore, stored.Data.Raw)
+	decoded, err := revisionutils.DecodeRevisionData(stored.Data.Raw)
+	require.NoError(t, err)
+	assert.Equal(t, *rev1Identities, decoded.Identities)
+}
+
+func TestSyncLiveOnlyEditsDoNotCreateRevision(t *testing.T) {
+	t.Parallel()
+	pcs := testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, uuid.NewUUID()).
+		WithReplicas(2).
+		WithPodCliqueTemplateSpec(testutils.NewPodCliqueTemplateSpecBuilder("worker").WithReplicas(2).WithMinAvailable(1).Build()).
+		WithScalingGroupConfig("sg-a", []string{"member"}, 2, 1).
+		Build()
+	for _, clique := range pcs.Spec.Template.Cliques {
+		clique.Spec.MinAvailable = new(int32(1))
+	}
+	fakeClient := testutils.SetupFakeClient(pcs)
+	op := New(fakeClient, fakeClient, &pcsexpectations.ControllerRevisions{})
+
+	res, err := op.Sync(t.Context(), logr.Discard(), pcs, &pcssync.State{})
+	require.NoError(t, err)
+	require.True(t, res.StopAndRequeue)
+	res, err = op.Sync(t.Context(), logr.Discard(), pcs, &pcssync.State{})
+	require.NoError(t, err)
+	require.False(t, res.StopAndRequeue)
+	before, err := revisionutils.ListOwned(t.Context(), fakeClient, pcs)
+	require.NoError(t, err)
+	require.Len(t, before, 1)
+
+	// Apply live-only operational, scaling, and metadata edits.
+	pcs.Labels = map[string]string{"external": "true"}
+	pcs.Annotations = map[string]string{"note": "live-edit"}
+	pcs.Spec.Replicas = 5
+	pcs.Spec.UpdateStrategy = &grovecorev1beta1.PodCliqueSetUpdateStrategy{Type: grovecorev1beta1.CoherentStrategy}
+	pcs.Spec.RevisionHistoryLimit = new(int32(4))
+	pcs.Spec.Template.TerminationDelay = &metav1.Duration{Duration: 2 * time.Minute}
+	pcs.Spec.Template.Cliques[0].RollingUpdate = &grovecorev1beta1.RollingUpdateConfiguration{MaxUnavailable: new(int32(2))}
+	pcs.Spec.Template.Cliques[0].Spec.Replicas = 4
+	pcs.Spec.Template.Cliques[0].Spec.ScaleConfig = &grovecorev1beta1.AutoScalingConfig{MaxReplicas: 6}
+	pcs.Spec.Template.PodCliqueScalingGroupConfigs[0].Replicas = new(int32(3))
+	pcs.Spec.Template.PodCliqueScalingGroupConfigs[0].Annotations = map[string]string{"sg": "annot"}
+	pcs.Spec.Template.PodCliqueScalingGroupConfigs[0].RollingUpdate = &grovecorev1beta1.RollingUpdateConfiguration{MaxUnavailable: new(int32(1))}
+
+	res, err = op.Sync(t.Context(), logr.Discard(), pcs, &pcssync.State{})
+	require.NoError(t, err)
+	assert.False(t, res.StopAndRequeue)
+	after, err := revisionutils.ListOwned(t.Context(), fakeClient, pcs)
+	require.NoError(t, err)
+	require.Len(t, after, 1)
+	assert.Equal(t, before[0].Name, after[0].Name)
+	assert.Equal(t, []int64{1}, ownedRevisionNumbers(t, fakeClient, pcs))
 }
 
 func TestSyncWaitsWhileExpectationIsUnsatisfied(t *testing.T) {
@@ -145,7 +238,7 @@ func TestPruneRevisionHistoryKeepsTenOldRevisions(t *testing.T) {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
 			pcs, controllerRevisions := newRevisionHistory(t, count)
 			// Matching labels alone must not allow deleting another owner's revision.
-			foreign := buildResource(pcs, []byte(`{}`), 1, 0)
+			foreign := buildResource(pcs, []byte(`{}`), []byte(`{}`), 1, 0)
 			foreign.Name = "foreign"
 			foreign.OwnerReferences[0].UID = uuid.NewUUID()
 			fakeClient := testutils.SetupFakeClient(toClientObjects(pcs, controllerRevisions, foreign)...)
@@ -337,8 +430,9 @@ func TestCreateOrReuseRevisionCreatesMissingRevision(t *testing.T) {
 	pcs := newTestPCS()
 	cl := testutils.SetupFakeClient(pcs)
 	r := &_resource{client: cl, apiReader: cl}
+	desiredConfig := revisionutils.BuildRevisionConfig(&pcs.Spec.Template)
 
-	controllerRevision, err := r.createOrReuseRevision(t.Context(), pcs, 1)
+	controllerRevision, err := r.createOrReuseRevision(t.Context(), logr.Discard(), pcs, nil, desiredConfig, 1)
 	require.NoError(t, err)
 	owned, err := revisionutils.ListOwned(t.Context(), cl, pcs)
 	require.NoError(t, err)
@@ -351,9 +445,13 @@ func TestCreateOrReuseRevisionCreatesMissingRevision(t *testing.T) {
 	assert.Equal(t, apicommon.LabelComponentNameControllerRevision, owned[0].Labels[apicommon.LabelComponentKey])
 	assert.Empty(t, owned[0].Annotations)
 	assert.True(t, metav1.IsControlledBy(&owned[0], pcs))
-	template, err := revisionutils.DecodeTemplate(owned[0].Data.Raw)
+	decoded, err := revisionutils.DecodeRevisionData(owned[0].Data.Raw)
 	require.NoError(t, err)
-	assert.Equal(t, *revisionutils.NormalizeTemplate(&pcs.Spec.Template), *template)
+	assert.Equal(t, *desiredConfig, decoded.Config)
+	assert.Equal(t, componentutils.ComputePCSGenerationHash(pcs), decoded.Identities.PCSGenerationHash)
+	assert.Equal(t, map[string]string{
+		"worker": componentutils.ComputePCLQPodTemplateHash(pcs.Spec.Template.Cliques[0], pcs.Spec.Template.PriorityClassName),
+	}, decoded.Identities.PodTemplateHashes)
 }
 
 func TestCreateOrReuseRevisionIsIdempotent(t *testing.T) {
@@ -361,17 +459,18 @@ func TestCreateOrReuseRevisionIsIdempotent(t *testing.T) {
 	pcs := newTestPCS()
 	cl := testutils.SetupFakeClient(pcs)
 	r := &_resource{client: cl, apiReader: cl}
+	desiredConfig := revisionutils.BuildRevisionConfig(&pcs.Spec.Template)
 
-	first, err := r.createOrReuseRevision(t.Context(), pcs, 1)
+	first, err := r.createOrReuseRevision(t.Context(), logr.Discard(), pcs, nil, desiredConfig, 1)
 	require.NoError(t, err)
-	second, err := r.createOrReuseRevision(t.Context(), pcs, 2)
+	second, err := r.createOrReuseRevision(t.Context(), logr.Discard(), pcs, nil, desiredConfig, 2)
 	require.NoError(t, err)
 	assert.Equal(t, first.Name, second.Name)
 	assert.Equal(t, first.Revision, second.Revision, "collision reuse does not renumber the existing object")
 	assert.Equal(t, []int64{1}, ownedRevisionNumbers(t, cl, pcs))
 }
 
-// Semantically equal templates reuse the existing revision without a write/requeue.
+// Semantically equal configs reuse the existing revision without a write/requeue.
 func TestSyncReusesSemanticallyEqualRevision(t *testing.T) {
 	t.Parallel()
 	pcs := newTestPCS()
@@ -401,7 +500,49 @@ func TestSyncReusesSemanticallyEqualRevision(t *testing.T) {
 	assert.Equal(t, []int64{1}, ownedRevisionNumbers(t, cl, pcs))
 }
 
+func TestCreateOrReuseRevisionReusesConfigMatchingRevisionWithDifferentIdentities(t *testing.T) {
+	t.Parallel()
+	pcs := newTestPCS()
+	desiredConfig := revisionutils.BuildRevisionConfig(&pcs.Spec.Template)
+	persistedIDs := &revisionutils.RevisionIdentities{
+		PCSGenerationHash: "persisted-custom-gen",
+		PodTemplateHashes: map[string]string{"worker": "persisted-custom-worker"},
+	}
+	existing := mustBuildRevision(t, pcs, desiredConfig, persistedIDs, 1)
+	delete(existing.Labels, apicommon.LabelPartOfKey)
+	storage := testutils.SetupFakeClient(pcs, existing)
+	cachedClient := interceptor.NewClient(storage, interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if key.Name == existing.Name {
+				return apierrors.NewNotFound(schema.GroupResource{Group: "apps", Resource: "controllerrevisions"}, key.Name)
+			}
+			return cl.Get(ctx, key, obj, opts...)
+		},
+	})
+	r := &_resource{client: cachedClient, apiReader: storage}
+
+	reused, err := r.createOrReuseRevision(t.Context(), logr.Discard(), pcs, nil, desiredConfig, 2)
+	require.NoError(t, err)
+	assert.Equal(t, existing.Name, reused.Name)
+	assert.Equal(t, int64(1), reused.Revision)
+	assert.Equal(t, getLabels(pcs.Name, existing.Name), reused.Labels)
+
+	decoded, err := revisionutils.DecodeRevisionData(reused.Data.Raw)
+	require.NoError(t, err)
+	assert.Equal(t, *persistedIDs, decoded.Identities, "must preserve existing immutable identities")
+	assert.Equal(t, []int64{1}, ownedRevisionNumbers(t, storage, pcs))
+}
+
 func TestCreateOrReuseRevisionRecoversFromNameCollision(t *testing.T) {
+	now := metav1.Now()
+	otherPCS := newTestPCS()
+	otherPCS.Spec.Template.PriorityClassName = "different"
+	otherData, err := revisionutils.EncodeRevisionData(
+		revisionutils.BuildRevisionConfig(&otherPCS.Spec.Template),
+		computeFreshIdentities(otherPCS),
+	)
+	require.NoError(t, err)
+
 	for _, tc := range []struct {
 		name   string
 		mutate func(*appsv1.ControllerRevision)
@@ -409,28 +550,36 @@ func TestCreateOrReuseRevisionRecoversFromNameCollision(t *testing.T) {
 		{name: "foreign owner with identical data", mutate: func(controllerRevision *appsv1.ControllerRevision) {
 			controllerRevision.OwnerReferences[0].UID = uuid.NewUUID()
 		}},
-		{name: "same owner with different data", mutate: func(controllerRevision *appsv1.ControllerRevision) {
+		{name: "terminating owned revision", mutate: func(controllerRevision *appsv1.ControllerRevision) {
+			controllerRevision.DeletionTimestamp = &now
+			controllerRevision.Finalizers = []string{"grove.io/test"}
+		}},
+		{name: "same owner with undecodable data", mutate: func(controllerRevision *appsv1.ControllerRevision) {
 			controllerRevision.Data.Raw = []byte("{}")
+		}},
+		{name: "same owner with different config", mutate: func(controllerRevision *appsv1.ControllerRevision) {
+			controllerRevision.Data.Raw = otherData
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			pcs := newTestPCS()
-			data, err := revisionutils.EncodeTemplate(&pcs.Spec.Template)
+			desiredConfig := revisionutils.BuildRevisionConfig(&pcs.Spec.Template)
+			configBytes, err := revisionutils.EncodeRevisionConfig(desiredConfig)
 			require.NoError(t, err)
-			colliding := buildResource(pcs, data, 1, 0)
+			colliding := mustBuildRevision(t, pcs, desiredConfig, computeFreshIdentities(pcs), 1)
 			tc.mutate(colliding)
 			cl := testutils.SetupFakeClient(pcs, colliding)
 			r := &_resource{client: cl, apiReader: cl}
 
-			controllerRevision, err := r.createOrReuseRevision(t.Context(), pcs, 2)
+			controllerRevision, err := r.createOrReuseRevision(t.Context(), logr.Discard(), pcs, nil, desiredConfig, 2)
 			require.NoError(t, err)
-			assert.Equal(t, generateRevisionName(pcs.Name, computeRevisionHash(data, 1)), controllerRevision.Name)
+			assert.Equal(t, generateRevisionName(pcs.Name, computeRevisionHash(configBytes, 1)), controllerRevision.Name)
 			assert.Equal(t, int64(2), controllerRevision.Revision)
 			assert.True(t, metav1.IsControlledBy(controllerRevision, pcs))
-			template, err := revisionutils.DecodeTemplate(controllerRevision.Data.Raw)
+			decoded, err := revisionutils.DecodeRevisionData(controllerRevision.Data.Raw)
 			require.NoError(t, err)
-			assert.Equal(t, *revisionutils.NormalizeTemplate(&pcs.Spec.Template), *template)
+			assert.Equal(t, *desiredConfig, decoded.Config)
 		})
 	}
 }
@@ -449,9 +598,8 @@ func TestCreateOrReuseRevisionReadsCacheFirst(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			pcs := newTestPCS()
-			data, err := revisionutils.EncodeTemplate(&pcs.Spec.Template)
-			require.NoError(t, err)
-			existing := buildResource(pcs, data, 1, 0)
+			desiredConfig := revisionutils.BuildRevisionConfig(&pcs.Spec.Template)
+			existing := mustBuildRevision(t, pcs, desiredConfig, computeFreshIdentities(pcs), 1)
 			if tc.foreign {
 				existing.Labels = nil
 				existing.OwnerReferences = nil
@@ -474,7 +622,7 @@ func TestCreateOrReuseRevisionReadsCacheFirst(t *testing.T) {
 			})
 			r := &_resource{client: cachedClient, apiReader: apiReader}
 
-			controllerRevision, err := r.createOrReuseRevision(t.Context(), pcs, 1)
+			controllerRevision, err := r.createOrReuseRevision(t.Context(), logr.Discard(), pcs, nil, desiredConfig, 1)
 			require.NoError(t, err)
 			assert.Equal(t, tc.wantAPIReads, apiReads)
 			if tc.foreign {
@@ -492,9 +640,10 @@ func TestCreateOrRenumberRevisionWaitsForCollisionReuse(t *testing.T) {
 	cl := testutils.SetupFakeClient(toClientObjects(pcs, controllerRevisions)...)
 	exp := &pcsexpectations.ControllerRevisions{}
 	r := &_resource{client: cl, apiReader: cl, expectations: exp}
+	desiredConfig := revisionutils.BuildRevisionConfig(&pcs.Spec.Template)
 
 	// A previous cached LIST missed the revision, but the collision GET sees it.
-	result, err := r.createOrRenumberRevision(t.Context(), logr.Discard(), pcs, nil, 1)
+	result, err := r.createOrRenumberRevision(t.Context(), logr.Discard(), pcs, nil, desiredConfig, nil, 1)
 	require.NoError(t, err)
 	assert.True(t, result.StopAndRequeue)
 	assert.False(t, exp.ClearIfSatisfied(pcs.ObjectMeta, nil))
@@ -554,9 +703,8 @@ func TestCreateOrReuseRevisionRestoresMissingLabels(t *testing.T) {
 		t.Run("missing "+removedLabel, func(t *testing.T) {
 			t.Parallel()
 			pcs := newTestPCS()
-			data, err := revisionutils.EncodeTemplate(&pcs.Spec.Template)
-			require.NoError(t, err)
-			existing := buildResource(pcs, data, 1, 0)
+			desiredConfig := revisionutils.BuildRevisionConfig(&pcs.Spec.Template)
+			existing := mustBuildRevision(t, pcs, desiredConfig, computeFreshIdentities(pcs), 1)
 			delete(existing.Labels, removedLabel)
 			storage := testutils.SetupFakeClient(pcs, existing)
 			cachedClient := interceptor.NewClient(storage, interceptor.Funcs{
@@ -569,7 +717,7 @@ func TestCreateOrReuseRevisionRestoresMissingLabels(t *testing.T) {
 			})
 			r := &_resource{client: cachedClient, apiReader: storage}
 
-			reused, err := r.createOrReuseRevision(t.Context(), pcs, 1)
+			reused, err := r.createOrReuseRevision(t.Context(), logr.Discard(), pcs, nil, desiredConfig, 1)
 			require.NoError(t, err)
 			assert.Equal(t, existing.Name, reused.Name)
 			assert.Equal(t, getLabels(pcs.Name, existing.Name), reused.Labels)
@@ -584,30 +732,32 @@ func TestCreateOrReuseRevisionRestoresMissingLabels(t *testing.T) {
 func TestCreateOrReuseRevisionExhaustsCollisionRetries(t *testing.T) {
 	t.Parallel()
 	pcs := newTestPCS()
-	data, err := revisionutils.EncodeTemplate(&pcs.Spec.Template)
+	desiredConfig := revisionutils.BuildRevisionConfig(&pcs.Spec.Template)
+	configBytes, err := revisionutils.EncodeRevisionConfig(desiredConfig)
+	require.NoError(t, err)
+	data, err := revisionutils.EncodeRevisionData(desiredConfig, computeFreshIdentities(pcs))
 	require.NoError(t, err)
 	objects := []client.Object{pcs}
 	for count := range maxRevisionNameAttempts {
-		colliding := buildResource(pcs, data, 1, count)
+		colliding := buildResource(pcs, configBytes, data, 1, count)
 		colliding.OwnerReferences[0].UID = uuid.NewUUID()
 		objects = append(objects, colliding)
 	}
 	cl := testutils.SetupFakeClient(objects...)
 	r := &_resource{client: cl, apiReader: cl}
 
-	_, err = r.createOrReuseRevision(t.Context(), pcs, 2)
+	_, err = r.createOrReuseRevision(t.Context(), logr.Discard(), pcs, nil, desiredConfig, 2)
 	require.Error(t, err)
 	var groveError *groveerr.GroveError
 	require.ErrorAs(t, err, &groveError)
 	assert.Equal(t, errCodeRevisionNameCollisionExhausted, groveError.Code)
 }
 
-func TestFindMatchingRevisionSkipsAndLogsUndecodableRevision(t *testing.T) {
+func TestDecodeRevisionHistorySkipsAndLogsUndecodableRevision(t *testing.T) {
 	t.Parallel()
 	pcs := newTestPCS()
-	data, err := revisionutils.EncodeTemplate(&pcs.Spec.Template)
-	require.NoError(t, err)
-	valid := buildResource(pcs, data, 1, 0)
+	desiredConfig := revisionutils.BuildRevisionConfig(&pcs.Spec.Template)
+	valid := mustBuildRevision(t, pcs, desiredConfig, computeFreshIdentities(pcs), 1)
 	corrupt := &appsv1.ControllerRevision{
 		ObjectMeta: metav1.ObjectMeta{Name: "pcs-corrupt", Namespace: pcs.Namespace},
 		Data:       runtime.RawExtension{Raw: []byte(`not-json`)},
@@ -619,7 +769,8 @@ func TestFindMatchingRevisionSkipsAndLogsUndecodableRevision(t *testing.T) {
 		logged = append(logged, args)
 	}, funcr.Options{Verbosity: 1})
 
-	matched := findMatchingRevision(logger, []appsv1.ControllerRevision{*valid, *corrupt}, &pcs.Spec.Template)
+	history := decodeRevisionHistory(logger, []appsv1.ControllerRevision{*valid, *corrupt})
+	matched := findMatchingRevision(history, desiredConfig)
 	require.NotNil(t, matched)
 	assert.Equal(t, valid.Name, matched.Name)
 	require.Len(t, logged, 1)
@@ -631,6 +782,23 @@ func newTestPCS() *grovecorev1beta1.PodCliqueSet {
 	return testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, uuid.NewUUID()).
 		WithPodCliqueParameters("worker", 1, nil).
 		Build()
+}
+
+func mustBuildRevision(
+	t *testing.T,
+	pcs *grovecorev1beta1.PodCliqueSet,
+	config *revisionutils.RevisionConfig,
+	identities *revisionutils.RevisionIdentities,
+	revisionNumber int64,
+) *appsv1.ControllerRevision {
+	t.Helper()
+	configBytes, err := revisionutils.EncodeRevisionConfig(config)
+	require.NoError(t, err)
+	data, err := revisionutils.EncodeRevisionData(config, identities)
+	require.NoError(t, err)
+	rev := buildResource(pcs, configBytes, data, revisionNumber, 0)
+	rev.UID = uuid.NewUUID()
+	return rev
 }
 
 // newRevisionHistory returns a converged PodCliqueSet and its ControllerRevisions numbered 1 to count.
@@ -646,10 +814,8 @@ func newRevisionHistory(t *testing.T, count int64) (*grovecorev1beta1.PodCliqueS
 	controllerRevisions := make([]*appsv1.ControllerRevision, 0, count)
 	for number := int64(1); number <= count; number++ {
 		pcs.Spec.Template.PriorityClassName = fmt.Sprintf("priority-%d", number)
-		data, err := revisionutils.EncodeTemplate(&pcs.Spec.Template)
-		require.NoError(t, err)
-		controllerRevision := buildResource(pcs, data, number, 0)
-		controllerRevision.UID = uuid.NewUUID()
+		config := revisionutils.BuildRevisionConfig(&pcs.Spec.Template)
+		controllerRevision := mustBuildRevision(t, pcs, config, computeFreshIdentities(pcs), number)
 		controllerRevisions = append(controllerRevisions, controllerRevision)
 	}
 	return pcs, controllerRevisions
