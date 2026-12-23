@@ -105,7 +105,7 @@ func hasGPUInContainers(containers []corev1.Container) bool {
 }
 
 // containerHasGPU checks if a single container requests GPU resources.
-// TODO: This check is incomplete - it only looks at Resources.Limits and Resources.Requests.
+// TODO(#1073): This check is incomplete - it only looks at Resources.Limits and Resources.Requests.
 // Pods can also require GPUs via resourceClaims (Dynamic Resource Allocation).
 // This should be extended in a future PR to handle all GPU requirement patterns.
 func containerHasGPU(container *corev1.Container) bool {
