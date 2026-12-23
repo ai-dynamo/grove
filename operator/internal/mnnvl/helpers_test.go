@@ -337,7 +337,7 @@ func TestHasGPUInPodSpec(t *testing.T) {
 			podSpec: &corev1.PodSpec{
 				ResourceClaims: []corev1.PodResourceClaim{
 					{
-						Name: "gpu",
+						Name:              "gpu",
 						ResourceClaimName: ptr.To("gpu-claim"),
 					},
 				},
