@@ -34,7 +34,7 @@ import (
 func PCSGScopedExpectationsStoreKey(pcsgObjectMeta metav1.ObjectMeta) (string, error) {
 	key, err := cache.MetaNamespaceKeyFunc(&grovecorev1beta1.PodCliqueScalingGroup{ObjectMeta: pcsgObjectMeta})
 	if err != nil {
-		return "", fmt.Errorf("error getting key for object %s/%s: %v", pcsgObjectMeta.Namespace, pcsgObjectMeta.Name, err)
+		return "", fmt.Errorf("error getting key for object %s/%s: %w", pcsgObjectMeta.Namespace, pcsgObjectMeta.Name, err)
 	}
 	return key, nil
 }
