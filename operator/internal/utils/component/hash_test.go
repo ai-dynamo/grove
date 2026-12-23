@@ -12,10 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package podcliquesetreplica
+package component
 
 import (
 	"testing"
+	"time"
 
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	testutils "github.com/ai-dynamo/grove/operator/test/utils"
@@ -25,33 +26,33 @@ import (
 	"k8s.io/utils/ptr"
 )
 
-func TestComputeGenerationHash(t *testing.T) {
-	pcs := testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, uuid.NewUUID()).
+func TestComputePCSGenerationHash(t *testing.T) {
+	pcs := testutils.NewPodCliqueSetBuilder("test-pcs", "default", uuid.NewUUID()).
 		WithPodCliqueTemplateSpec(testutils.NewPodCliqueTemplateSpecBuilder("worker").WithReplicas(3).WithMinAvailable(2).Build()).
 		Build()
 	legacyHash := computeLegacyGenerationHash(pcs)
-	generationHash := computeGenerationHash(pcs)
+	generationHash := ComputePCSGenerationHash(pcs)
 
 	schedulingChange := pcs.DeepCopy()
 	schedulingChange.Spec.Template.Cliques[0].Spec.MinAvailable = ptr.To[int32](1)
 	assert.Equal(t, legacyHash, computeLegacyGenerationHash(schedulingChange))
-	assert.NotEqual(t, generationHash, computeGenerationHash(schedulingChange))
+	assert.NotEqual(t, generationHash, ComputePCSGenerationHash(schedulingChange))
 
 	contentChange := pcs.DeepCopy()
 	contentChange.Spec.Template.Cliques[0].Annotations = map[string]string{"revision": "new"}
 	assert.NotEqual(t, legacyHash, computeLegacyGenerationHash(contentChange))
-	assert.NotEqual(t, generationHash, computeGenerationHash(contentChange))
+	assert.NotEqual(t, generationHash, ComputePCSGenerationHash(contentChange))
 
 	pcsgChange := pcs.DeepCopy()
 	pcsgChange.Spec.Template.PodCliqueScalingGroupConfigs = []grovecorev1beta1.PodCliqueScalingGroupConfig{{
 		Name:         "workers",
 		MinAvailable: ptr.To[int32](2),
 	}}
-	assert.NotEqual(t, generationHash, computeGenerationHash(pcsgChange))
+	assert.NotEqual(t, generationHash, ComputePCSGenerationHash(pcsgChange))
 }
 
 func TestBuildPCSSchedulingConfig(t *testing.T) {
-	pcs := testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, uuid.NewUUID()).
+	pcs := testutils.NewPodCliqueSetBuilder("test-pcs", "default", uuid.NewUUID()).
 		WithPodCliqueTemplateSpec(testutils.NewPodCliqueTemplateSpecBuilder("worker-b").WithReplicas(3).Build()).
 		WithPodCliqueTemplateSpec(testutils.NewPodCliqueTemplateSpecBuilder("worker-a").WithReplicas(4).WithMinAvailable(2).Build()).
 		WithPodCliqueScalingGroupConfig(grovecorev1beta1.PodCliqueScalingGroupConfig{Name: "group-b", MinAvailable: ptr.To[int32](2)}).
@@ -80,7 +81,7 @@ func TestBuildPCSSchedulingConfig(t *testing.T) {
 	explicitDefaults.Spec.Template.Cliques[0].Spec.MinAvailable = ptr.To(explicitDefaults.Spec.Template.Cliques[0].Spec.Replicas)
 	explicitDefaults.Spec.Template.PodCliqueScalingGroupConfigs[1].MinAvailable = ptr.To[int32](1)
 	assert.Equal(t, want, buildPCSSchedulingConfig(explicitDefaults))
-	assert.Equal(t, computeGenerationHash(pcs), computeGenerationHash(explicitDefaults))
+	assert.Equal(t, ComputePCSGenerationHash(pcs), ComputePCSGenerationHash(explicitDefaults))
 }
 
 // TestComputePCSHashesStableEncoding pins the released legacy hash and the value-only new hash formats.
@@ -88,7 +89,7 @@ func TestComputePCSHashesStableEncoding(t *testing.T) {
 	pcs := testutils.NewPodCliqueSetBuilder("hash-contract", "default", "uid").
 		WithPodCliqueTemplateSpec(testutils.NewPodCliqueTemplateSpecBuilder("worker").WithReplicas(3).WithMinAvailable(2).Build()).
 		WithPodCliqueScalingGroupConfig(grovecorev1beta1.PodCliqueScalingGroupConfig{Name: "workers"}).Build()
-	legacyHash, schedulingHash, generationHash := computePCSHashes(pcs)
+	legacyHash, schedulingHash, generationHash := ComputePCSHashes(pcs)
 	assert.Equal(t, "58fdfc6fb659d4f6c595", legacyHash)
 	assert.Equal(t, "57dcdc4d75ddcfb49bcf", schedulingHash)
 	assert.Equal(t, "56cd9fc675f8b959f78", generationHash)
@@ -96,10 +97,13 @@ func TestComputePCSHashesStableEncoding(t *testing.T) {
 
 func TestComputePCSHashesIgnoresPCSReplicaCount(t *testing.T) {
 	t.Parallel()
-	pcs := generationTestPCS()
-	legacyHash, schedulingHash, generationHash := computePCSHashes(pcs)
+	pcs := testutils.NewPodCliqueSetBuilder("test-pcs", "default", "uid").
+		WithReplicas(2).WithTerminationDelay(time.Minute).
+		WithPodCliqueTemplateSpec(testutils.NewPodCliqueTemplateSpecBuilder("worker").WithReplicas(3).WithMinAvailable(2).Build()).
+		WithUpdateStrategy(&grovecorev1beta1.PodCliqueSetUpdateStrategy{Type: grovecorev1beta1.RollingRecreateStrategy}).Build()
+	legacyHash, schedulingHash, generationHash := ComputePCSHashes(pcs)
 	pcs.Spec.Replicas = 0
-	scaledLegacyHash, scaledSchedulingHash, scaledGenerationHash := computePCSHashes(pcs)
+	scaledLegacyHash, scaledSchedulingHash, scaledGenerationHash := ComputePCSHashes(pcs)
 	assert.Equal(t, legacyHash, scaledLegacyHash)
 	assert.Equal(t, schedulingHash, scaledSchedulingHash)
 	assert.Equal(t, generationHash, scaledGenerationHash)

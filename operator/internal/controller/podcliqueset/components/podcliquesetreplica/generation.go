@@ -32,7 +32,7 @@ import (
 // A true result means baseline metadata was initialized and must be persisted before further planning.
 // A false result can still include a newly prepared update. This method does not persist either result.
 func (r *_resource) preparePCSGenerationChange(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, reconcileTime metav1.Time) (bool, error) {
-	legacyGenerationHash, schedulingConfigurationHash, combinedGenerationHash := computePCSHashes(pcs)
+	legacyGenerationHash, schedulingConfigurationHash, combinedGenerationHash := componentutils.ComputePCSHashes(pcs)
 	if initializePCSGenerationBaseline(pcs, schedulingConfigurationHash, combinedGenerationHash) {
 		return true, nil
 	}
