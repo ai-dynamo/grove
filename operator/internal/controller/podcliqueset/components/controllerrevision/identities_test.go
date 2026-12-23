@@ -17,6 +17,8 @@ package controllerrevision
 import (
 	"testing"
 
+	apicommon "github.com/ai-dynamo/grove/operator/api/common"
+	apiconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/internal/controller/common/component"
 	pcsexpectations "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/expectations"
@@ -29,6 +31,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -179,6 +182,132 @@ func TestPriorityClassChangeMintsFreshPodTemplateHashesForAllCliques(t *testing.
 	assert.NotEqual(t, "gen-1", newest.data.Identities.PCSGenerationHash)
 	assert.NotEqual(t, "hash-frontend-1", newest.data.Identities.PodTemplateHashes["frontend"])
 	assert.NotEqual(t, "hash-decode-1", newest.data.Identities.PodTemplateHashes["decode"])
+}
+
+func TestLegacyAdoptionStandaloneAndPCSG(t *testing.T) {
+	t.Parallel()
+	pcs := testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, uuid.NewUUID()).
+		WithReplicas(1).
+		WithPodCliqueParameters("frontend", 1, nil).
+		WithScalingGroupConfig("sg-decode", []string{"decode"}, 1, 1).
+		Build()
+	pcs.Status.CurrentGenerationHash = new("G_IDLE")
+
+	// Standalone PodClique without pod-template-hash label falls back to status.currentPodTemplateHash.
+	frontend := testutils.NewPodCliqueBuilder(pcs.Name, pcs.UID, "frontend", pcs.Namespace, 0).Build()
+	frontend.Status.CurrentPodTemplateHash = new("H_FRONTEND_IDLE")
+
+	pcsgName := apicommon.GeneratePodCliqueScalingGroupName(apicommon.ResourceNameReplica{Name: pcs.Name, Replica: 0}, "sg-decode")
+	pcsg := testutils.NewPodCliqueScalingGroupBuilder(pcsgName, pcs.Namespace, pcs.Name, 0).
+		WithCliqueNames([]string{"decode"}).
+		WithOwnerReference(apiconstants.KindPodCliqueSet, pcs.Name, pcs.UID).
+		Build()
+	pcsg.UID = uuid.NewUUID()
+
+	decodeFQN := apicommon.GeneratePodCliqueName(apicommon.ResourceNameReplica{Name: pcsgName, Replica: 0}, "decode")
+	decode := testutils.NewPCSGPodCliqueBuilder(decodeFQN, pcs.Namespace, pcs.Name, pcsgName, 0, 0).
+		WithOwnerReference(apiconstants.KindPodCliqueScalingGroup, pcsg.Name, pcsg.UID).
+		WithLabels(map[string]string{
+			apicommon.LabelPodTemplateHash: "H_DECODE_IDLE",
+		}).Build()
+
+	cl := testutils.SetupFakeClient(pcs, frontend, pcsg, decode)
+	op := New(cl, cl, &pcsexpectations.ControllerRevisions{})
+	syncUntilSettled(t, op, pcs)
+
+	newest := newestDecodedRevision(t, cl, pcs)
+	assert.Equal(t, "G_IDLE", newest.data.Identities.PCSGenerationHash)
+	assert.Equal(t, map[string]string{
+		"frontend": "H_FRONTEND_IDLE",
+		"decode":   "H_DECODE_IDLE",
+	}, newest.data.Identities.PodTemplateHashes)
+}
+
+func TestLegacyAdoptionPrefersNonTerminatingPodClique(t *testing.T) {
+	t.Parallel()
+	pcs := newTestPCS()
+	pcs.Spec.Replicas = 2
+	pcs.Status.CurrentGenerationHash = new("G_IDLE")
+
+	now := metav1.Now()
+	terminating := testutils.NewPodCliqueBuilder(pcs.Name, pcs.UID, "worker", pcs.Namespace, 0).
+		WithLabels(map[string]string{apicommon.LabelPodTemplateHash: "H_TERMINATING"}).Build()
+	terminating.DeletionTimestamp = &now
+	terminating.Finalizers = []string{"grove.io/test"}
+
+	active := testutils.NewPodCliqueBuilder(pcs.Name, pcs.UID, "worker", pcs.Namespace, 1).
+		WithLabels(map[string]string{apicommon.LabelPodTemplateHash: "H_ACTIVE"}).Build()
+
+	cl := testutils.SetupFakeClient(pcs, terminating, active)
+	op := New(cl, cl, &pcsexpectations.ControllerRevisions{})
+	syncUntilSettled(t, op, pcs)
+
+	newest := newestDecodedRevision(t, cl, pcs)
+	assert.Equal(t, "G_IDLE", newest.data.Identities.PCSGenerationHash)
+	assert.Equal(t, map[string]string{"worker": "H_ACTIVE"}, newest.data.Identities.PodTemplateHashes)
+}
+
+func TestLegacyAdoptionZeroReplicas(t *testing.T) {
+	t.Parallel()
+	pcs := newTestPCS()
+	pcs.Spec.Replicas = 0
+	pcs.Status.CurrentGenerationHash = new("G_ZERO")
+
+	cl := testutils.SetupFakeClient(pcs)
+	op := New(cl, cl, &pcsexpectations.ControllerRevisions{})
+	syncUntilSettled(t, op, pcs)
+
+	newest := newestDecodedRevision(t, cl, pcs)
+	assert.Equal(t, "G_ZERO", newest.data.Identities.PCSGenerationHash)
+	assert.Equal(t, map[string]string{
+		"worker": componentutils.ComputePCLQPodTemplateHash(pcs.Spec.Template.Cliques[0], pcs.Spec.Template.PriorityClassName),
+	}, newest.data.Identities.PodTemplateHashes)
+}
+
+func TestLegacyAdoptionIgnoresForeignOwnedPodCliquesAndPCSGs(t *testing.T) {
+	t.Parallel()
+	pcs := testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, uuid.NewUUID()).
+		WithReplicas(1).
+		WithPodCliqueParameters("frontend", 1, nil).
+		WithScalingGroupConfig("sg-decode", []string{"decode"}, 1, 1).
+		Build()
+	pcs.Status.CurrentGenerationHash = new("G_IDLE")
+
+	// Foreign standalone PodClique with matching labels but different owner UID.
+	foreignStandalone := testutils.NewPodCliqueBuilder(pcs.Name, uuid.NewUUID(), "frontend", pcs.Namespace, 0).
+		WithLabels(map[string]string{
+			apicommon.LabelPodTemplateHash: "H_FOREIGN_STANDALONE",
+		}).Build()
+
+	// Foreign PCSG and its member PodClique with matching labels.
+	pcsgName := apicommon.GeneratePodCliqueScalingGroupName(apicommon.ResourceNameReplica{Name: pcs.Name, Replica: 0}, "sg-decode")
+	foreignPCSG := testutils.NewPodCliqueScalingGroupBuilder(pcsgName, pcs.Namespace, pcs.Name, 0).
+		WithCliqueNames([]string{"decode"}).
+		WithOwnerReference(apiconstants.KindPodCliqueSet, pcs.Name, uuid.NewUUID()).
+		Build()
+	foreignPCSG.UID = uuid.NewUUID()
+
+	decodeFQN := apicommon.GeneratePodCliqueName(apicommon.ResourceNameReplica{Name: pcsgName, Replica: 0}, "decode")
+	foreignMember := testutils.NewPCSGPodCliqueBuilder(decodeFQN, pcs.Namespace, pcs.Name, pcsgName, 0, 0).
+		WithOwnerReference(apiconstants.KindPodCliqueScalingGroup, foreignPCSG.Name, foreignPCSG.UID).
+		WithLabels(map[string]string{
+			apicommon.LabelPodTemplateHash: "H_FOREIGN_MEMBER",
+		}).Build()
+
+	cl := testutils.SetupFakeClient(pcs, foreignStandalone, foreignPCSG, foreignMember)
+	op := New(cl, cl, &pcsexpectations.ControllerRevisions{})
+	syncUntilSettled(t, op, pcs)
+
+	newest := newestDecodedRevision(t, cl, pcs)
+	assert.Equal(t, "G_IDLE", newest.data.Identities.PCSGenerationHash)
+	assert.Equal(t,
+		componentutils.ComputePCLQPodTemplateHash(findCliqueTemplate(t, pcs, "frontend"), pcs.Spec.Template.PriorityClassName),
+		newest.data.Identities.PodTemplateHashes["frontend"],
+	)
+	assert.Equal(t,
+		componentutils.ComputePCLQPodTemplateHash(findCliqueTemplate(t, pcs, "decode"), pcs.Spec.Template.PriorityClassName),
+		newest.data.Identities.PodTemplateHashes["decode"],
+	)
 }
 
 func newMultiCliquePCS() *grovecorev1beta1.PodCliqueSet {

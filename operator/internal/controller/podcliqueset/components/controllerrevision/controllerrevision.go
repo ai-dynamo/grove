@@ -52,6 +52,7 @@ import (
 
 const (
 	errCodeListControllerRevisions        grovecorev1beta1.ErrorCode = "ERR_LIST_CONTROLLER_REVISIONS"
+	errCodeListLegacyChildResources       grovecorev1beta1.ErrorCode = "ERR_LIST_LEGACY_CHILD_RESOURCES"
 	errCodeDeleteControllerRevisions      grovecorev1beta1.ErrorCode = "ERR_DELETE_CONTROLLER_REVISIONS"
 	errCodeEncodeRevisionData             grovecorev1beta1.ErrorCode = "ERR_ENCODE_REVISION_DATA"
 	errCodeCreateControllerRevision       grovecorev1beta1.ErrorCode = "ERR_CREATE_CONTROLLER_REVISION"
