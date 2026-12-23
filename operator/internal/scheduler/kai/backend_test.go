@@ -300,9 +300,10 @@ func TestBackend_SyncPodGang_IncompletePodGangMapPreservesReplicaPodGroupWithout
 		Spec: kaischedulingv2alpha2.PodGroupSpec{Queue: "preserve-me"},
 	}
 
-	cl := testutils.NewTestClientBuilder().WithObjects(pcs, pgm, podGang, existing).Build()
+	cl := testutils.NewTestClientBuilder().WithObjects(pcs, pgm, podGang).Build()
 	b := New(cl, cl.Scheme(), record.NewFakeRecorder(10), configv1beta1.SchedulerProfile{Name: configv1beta1.SchedulerNameKai})
 	initTestBackend(t, b, cl)
+	require.NoError(t, cl.Create(t.Context(), existing))
 
 	err := b.SyncPodGang(context.Background(), podGang)
 	assert.True(t, apierrors.IsNotFound(err))
@@ -454,9 +455,10 @@ func TestBackend_SyncPodGang_DeletesScaledInReplicaPodGroupBeforeFinalizerRemova
 	podGang := terminatingPodGang(pcs)
 	podGang.Labels[apicommon.LabelPodCliqueSetReplicaIndex] = "1"
 	replicaPodGroup := ownedReplicaPodGroup(pcs, 1)
-	cl := testutils.NewTestClientBuilder().WithObjects(pcs, podGang, replicaPodGroup).Build()
+	cl := testutils.NewTestClientBuilder().WithObjects(pcs, podGang).Build()
 	b := New(cl, cl.Scheme(), record.NewFakeRecorder(10), configv1beta1.SchedulerProfile{Name: configv1beta1.SchedulerNameKai})
 	initTestBackend(t, b, cl)
+	require.NoError(t, cl.Create(t.Context(), replicaPodGroup))
 
 	require.NoError(t, b.SyncPodGang(context.Background(), podGang))
 	assert.True(t, apierrors.IsNotFound(cl.Get(context.Background(), client.ObjectKeyFromObject(replicaPodGroup), &kaischedulingv2alpha2.PodGroup{})))
@@ -472,9 +474,10 @@ func TestBackend_SyncPodGang_HoldsScaledInReplicaPodGroupWhileActivePodsRemain(t
 	replicaPodGroup := ownedReplicaPodGroup(pcs, 1)
 	pod := legacyPodGangPod(pcs, podGang, "worker")
 	pod.Labels[apicommon.LabelPodCliqueSetReplicaIndex] = "1"
-	cl := testutils.NewTestClientBuilder().WithObjects(pcs, podGang, replicaPodGroup, pod).Build()
+	cl := testutils.NewTestClientBuilder().WithObjects(pcs, podGang, pod).Build()
 	b := New(cl, cl.Scheme(), record.NewFakeRecorder(10), configv1beta1.SchedulerProfile{Name: configv1beta1.SchedulerNameKai})
 	initTestBackend(t, b, cl)
+	require.NoError(t, cl.Create(t.Context(), replicaPodGroup))
 
 	require.ErrorContains(t, b.SyncPodGang(context.Background(), podGang), "waiting for 1 Pods")
 	require.NoError(t, cl.Get(context.Background(), client.ObjectKeyFromObject(replicaPodGroup), &kaischedulingv2alpha2.PodGroup{}))
@@ -491,9 +494,10 @@ func TestBackend_SyncPodGang_KeepsReplicaPodGroupForRetainedSparseReplica(t *tes
 	podGang := terminatingPodGang(pcs)
 	podGang.Labels[apicommon.LabelPodCliqueSetReplicaIndex] = "1"
 	replicaPodGroup := ownedReplicaPodGroup(pcs, 1)
-	cl := testutils.NewTestClientBuilder().WithObjects(pcs, podGang, replicaPodGroup).Build()
+	cl := testutils.NewTestClientBuilder().WithObjects(pcs, podGang).Build()
 	b := New(cl, cl.Scheme(), record.NewFakeRecorder(10), configv1beta1.SchedulerProfile{Name: configv1beta1.SchedulerNameKai})
 	initTestBackend(t, b, cl)
+	require.NoError(t, cl.Create(t.Context(), replicaPodGroup))
 
 	require.ErrorContains(t, b.SyncPodGang(context.Background(), podGang), "get PodGangMap")
 	require.NoError(t, cl.Get(context.Background(), client.ObjectKeyFromObject(replicaPodGroup), &kaischedulingv2alpha2.PodGroup{}))
