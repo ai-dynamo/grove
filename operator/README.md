@@ -47,7 +47,7 @@ apiVersion: grove.io/v1beta1
 kind: PodCliqueSet
 spec:
   template:
-    podCliqueScalingGroupConfigs:
+    podCliqueScalingGroups:
     - name: "database-cluster"
       replicas: 5
       minAvailable: 3
@@ -65,7 +65,7 @@ apiVersion: grove.io/v1beta1
 kind: PodCliqueSet
 spec:
   template:
-    podCliqueScalingGroupConfigs:
+    podCliqueScalingGroups:
     - name: "ml-training"
       replicas: 8
       minAvailable: 4
