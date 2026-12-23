@@ -24,6 +24,7 @@ import (
 	"time"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
+	apicommonconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
 	configv1beta1 "github.com/ai-dynamo/grove/operator/api/config/v1beta1"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/internal/podgangmigrator"
@@ -1341,4 +1342,51 @@ func TestBackend_InvalidPreemptibility(t *testing.T) {
 	assert.Empty(t, podGroup.Spec.Preemptibility)
 	require.Len(t, recorder.Events, 1)
 	assert.Contains(t, <-recorder.Events, "Warning InvalidKAIPreemptibility")
+}
+
+func TestGetTopologyName(t *testing.T) {
+	tests := []struct {
+		name        string
+		annotations map[string]string
+		want        string
+	}{
+		{
+			name:        "Grove annotation",
+			annotations: map[string]string{apicommonconstants.AnnotationTopologyName: "grove-topology"},
+			want:        "grove-topology",
+		},
+		{
+			name:        "legacy KAI annotation",
+			annotations: map[string]string{annotationKeyTopology: "kai-topology"},
+			want:        "kai-topology",
+		},
+		{
+			name: "both set prefers Grove annotation",
+			annotations: map[string]string{
+				apicommonconstants.AnnotationTopologyName: "grove-topology",
+				annotationKeyTopology:                     "kai-topology",
+			},
+			want: "grove-topology",
+		},
+		{
+			name: "neither set with nil annotations",
+			want: "",
+		},
+		{
+			name:        "neither set with non-nil annotations",
+			annotations: map[string]string{"other": "value"},
+			want:        "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			podGang := &groveschedulerv1alpha1.PodGang{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: tt.annotations,
+				},
+			}
+			assert.Equal(t, tt.want, getTopologyName(podGang))
+		})
+	}
 }
