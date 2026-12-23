@@ -1216,8 +1216,9 @@ func validateMinAvailableUpdate(
 //
 // After the separators and reservedReplicaIndexDigits for each index, the names may use 49 characters together
 // in a PodCliqueScalingGroup and 54 for a standalone PodClique. The PodClique name (the hostname without the pod
-// index) is then also a valid label value. Pod names, which append a random suffix to the PodClique name, may be
-// longer than 63 characters; that is allowed because Grove sets the hostname explicitly.
+// index) is then also a valid label value. Pod names do not need to fit this budget because Grove sets the hostname
+// explicitly. Pods are created with the GenerateName "<podclique-name>-", and the API server keeps at most 58
+// characters of that prefix, so the name of a Pod does not always start with the full PodClique name.
 func validatePodNameConstraints(pcsName, pcsgName, pclqName string) error {
 	resourceNameLength := len(pcsName) + len(pclqName)
 	replicaIndices := 2

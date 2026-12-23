@@ -16,6 +16,7 @@ package podclique
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
@@ -24,12 +25,14 @@ import (
 	"github.com/ai-dynamo/grove/operator/internal/expect"
 	testutils "github.com/ai-dynamo/grove/operator/test/utils"
 
+	groveschedulerv1alpha1 "github.com/ai-dynamo/grove/scheduler/api/core/v1alpha1"
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	utilrand "k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -508,4 +511,80 @@ func TestMapPodGangMapToPCLQs(t *testing.T) {
 		{NamespacedName: types.NamespacedName{Namespace: ns, Name: "pcs-0-backend"}},
 	}
 	assert.ElementsMatch(t, expected, actual)
+}
+
+// TestMapPodGangToPCLQs verifies that a PodGang maps to the PodCliques named by its PodGroups, including
+// a PodClique whose name is long enough that the API server truncates the GenerateName prefix of its Pods.
+func TestMapPodGangToPCLQs(t *testing.T) {
+	const ns = "default"
+	// A standalone PodClique whose PodCliqueSet and clique names use the full 54-character budget allowed
+	// by the webhook, in PodCliqueSet replica 10. Its name is 58 characters long.
+	longPCLQName := apicommon.GeneratePodCliqueName(
+		apicommon.ResourceNameReplica{Name: strings.Repeat("p", 47), Replica: 10}, "prefill")
+	require.Len(t, longPCLQName, 58)
+
+	tests := []struct {
+		name      string
+		podGroups []groveschedulerv1alpha1.PodGroup
+		expected  []reconcile.Request
+	}{
+		{
+			name: "short PodClique names",
+			podGroups: []groveschedulerv1alpha1.PodGroup{
+				newPodGroup("pcs-0-frontend", generatedPodName("pcs-0-frontend-")),
+				newPodGroup("pcs-0-backend", generatedPodName("pcs-0-backend-"), generatedPodName("pcs-0-backend-")),
+			},
+			expected: []reconcile.Request{
+				{NamespacedName: types.NamespacedName{Namespace: ns, Name: "pcs-0-frontend"}},
+				{NamespacedName: types.NamespacedName{Namespace: ns, Name: "pcs-0-backend"}},
+			},
+		},
+		{
+			name: "PodClique name whose Pod GenerateName prefix is truncated by the API server",
+			podGroups: []groveschedulerv1alpha1.PodGroup{
+				newPodGroup(longPCLQName, generatedPodName(longPCLQName+"-")),
+			},
+			expected: []reconcile.Request{
+				{NamespacedName: types.NamespacedName{Namespace: ns, Name: longPCLQName}},
+			},
+		},
+		{
+			name: "PodGroup without Pod references",
+			podGroups: []groveschedulerv1alpha1.PodGroup{
+				newPodGroup("pcs-0-frontend", generatedPodName("pcs-0-frontend-")),
+				newPodGroup("pcs-0-backend"),
+			},
+			expected: []reconcile.Request{
+				{NamespacedName: types.NamespacedName{Namespace: ns, Name: "pcs-0-frontend"}},
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			podGang := &groveschedulerv1alpha1.PodGang{
+				ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "pcs-0-1700000000"},
+				Spec:       groveschedulerv1alpha1.PodGangSpec{PodGroups: tc.podGroups},
+			}
+			assert.ElementsMatch(t, tc.expected, mapPodGangToPCLQs()(t.Context(), podGang))
+		})
+	}
+}
+
+func newPodGroup(name string, podNames ...string) groveschedulerv1alpha1.PodGroup {
+	podGroup := groveschedulerv1alpha1.PodGroup{Name: name}
+	for _, podName := range podNames {
+		podGroup.PodReferences = append(podGroup.PodReferences, groveschedulerv1alpha1.NamespacedName{Namespace: "default", Name: podName})
+	}
+	return podGroup
+}
+
+// generatedPodName returns the name the API server gives a Pod created with the given GenerateName. Like
+// the API server's name generator, it keeps at most 58 characters of the prefix and appends a 5-character
+// random suffix, so the generated name stays within 63 characters.
+func generatedPodName(generateName string) string {
+	const maxGeneratedNameLength = 63 - 5
+	if len(generateName) > maxGeneratedNameLength {
+		generateName = generateName[:maxGeneratedNameLength]
+	}
+	return generateName + utilrand.String(5)
 }

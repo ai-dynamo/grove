@@ -79,7 +79,7 @@ For PodCliques in a PCSG:
   - standalone PodClique: `len(pcs-name) + len(pclq-name) <= 54`
   - PodClique in a PCSG: `len(pcs-name) + len(pcsg-name) + len(pclq-name) <= 49`
 
-Pod names themselves may be longer than 63 characters (Kubernetes allows up to 253), since Grove sets the hostname explicitly rather than deriving it from the pod name.
+Pod names do not need to fit this budget, since Grove sets the hostname explicitly rather than deriving it from the pod name. Pods are created with the `generateName` `<podclique-name>-`; the API server keeps at most 58 characters of that prefix before the random suffix, so a Pod name does not always contain the whole prefix.
 
 ### Naming Guidelines
 
