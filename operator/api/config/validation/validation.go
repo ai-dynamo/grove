@@ -24,6 +24,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
+	utilvalidation "k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/tools/leaderelection"
 	"k8s.io/utils/ptr"
@@ -36,6 +37,7 @@ func ValidateOperatorConfiguration(config *configv1beta1.OperatorConfiguration) 
 	allErrs = append(allErrs, validateSchedulerConfiguration(&config.Scheduler, field.NewPath("scheduler"))...)
 	allErrs = append(allErrs, validateLeaderElectionConfiguration(config.LeaderElection, field.NewPath("leaderElection"))...)
 	allErrs = append(allErrs, validateClientConnectionConfiguration(config.ClientConnection, field.NewPath("clientConnection"))...)
+	allErrs = append(allErrs, validateServerConfiguration(config.Server, config.Debugging, field.NewPath("server"), field.NewPath("debugging"))...)
 	allErrs = append(allErrs, validateControllerConfiguration(config.Controllers, field.NewPath("controllers"))...)
 	return allErrs
 }
@@ -112,6 +114,56 @@ func validateClientConnectionConfiguration(cfg configv1beta1.ClientConnectionCon
 	allErrs := field.ErrorList{}
 	if cfg.Burst < 0 {
 		allErrs = append(allErrs, field.Invalid(fldPath.Child("burst"), cfg.Burst, "must be non-negative"))
+	}
+	return allErrs
+}
+
+// validateServerConfiguration validates the ports of all servers run by the operator, and the webhook certificate directory.
+// The pprof server is configured in the debugging section, but it is validated here because its port must not collide
+// with the ports of the other servers.
+func validateServerConfiguration(server configv1beta1.ServerConfiguration, debugging *configv1beta1.DebuggingConfiguration, serverPath, debuggingPath *field.Path) field.ErrorList {
+	allErrs := field.ErrorList{}
+	usedPorts := sets.New[int]()
+
+	webhooksPath := serverPath.Child("webhooks")
+	allErrs = append(allErrs, validateUniquePort(server.Webhooks.Port, usedPorts, webhooksPath.Child("port"))...)
+	if len(strings.TrimSpace(server.Webhooks.ServerCertDir)) == 0 {
+		allErrs = append(allErrs, field.Required(webhooksPath.Child("serverCertDir"), "serverCertDir is required"))
+	}
+	if server.HealthProbes != nil {
+		allErrs = append(allErrs, validateUniquePort(server.HealthProbes.Port, usedPorts, serverPath.Child("healthProbes", "port"))...)
+	}
+	if server.Metrics != nil {
+		allErrs = append(allErrs, validateUniquePort(server.Metrics.Port, usedPorts, serverPath.Child("metrics", "port"))...)
+	}
+	if debugging != nil && debugging.PprofBindPort != nil {
+		pprofPortPath := debuggingPath.Child("pprofBindPort")
+		if ptr.Deref(debugging.EnableProfiling, false) {
+			allErrs = append(allErrs, validateUniquePort(*debugging.PprofBindPort, usedPorts, pprofPortPath)...)
+		} else {
+			// The pprof server does not listen when profiling is disabled, so its port cannot collide.
+			allErrs = append(allErrs, validatePort(*debugging.PprofBindPort, pprofPortPath)...)
+		}
+	}
+	return allErrs
+}
+
+// validateUniquePort validates that port is a valid port number that is not in usedPorts, and adds it to usedPorts.
+func validateUniquePort(port int, usedPorts sets.Set[int], fldPath *field.Path) field.ErrorList {
+	if errs := validatePort(port, fldPath); len(errs) > 0 {
+		return errs
+	}
+	if usedPorts.Has(port) {
+		return field.ErrorList{field.Duplicate(fldPath, port)}
+	}
+	usedPorts.Insert(port)
+	return nil
+}
+
+func validatePort(port int, fldPath *field.Path) field.ErrorList {
+	allErrs := field.ErrorList{}
+	for _, msg := range utilvalidation.IsValidPortNum(port) {
+		allErrs = append(allErrs, field.Invalid(fldPath, port, msg))
 	}
 	return allErrs
 }

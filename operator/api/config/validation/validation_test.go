@@ -21,8 +21,10 @@ import (
 	configv1beta1 "github.com/ai-dynamo/grove/operator/api/config/v1beta1"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+	"k8s.io/utils/ptr"
 )
 
 func TestValidatePodCliqueControllerConfiguration(t *testing.T) {
@@ -632,6 +634,152 @@ func TestValidateClientConnectionConfiguration(t *testing.T) {
 	}
 }
 
+func TestValidateServerConfiguration(t *testing.T) {
+	type input struct {
+		server    configv1beta1.ServerConfiguration
+		debugging *configv1beta1.DebuggingConfiguration
+	}
+	tests := []struct {
+		name string
+		// mutate changes a valid configuration in which every server is enabled and has its own port.
+		mutate         func(in *input)
+		expectedFields []string
+		expectedTypes  []field.ErrorType
+	}{
+		{
+			name:   "valid: all servers enabled with unique ports",
+			mutate: func(_ *input) {},
+		},
+		{
+			name: "valid: lowest and highest port",
+			mutate: func(in *input) {
+				in.server.Webhooks.Port = 1
+				in.server.Metrics.Port = 65535
+			},
+		},
+		{
+			name: "valid: optional servers and debugging are nil",
+			mutate: func(in *input) {
+				in.server.HealthProbes = nil
+				in.server.Metrics = nil
+				in.debugging = nil
+			},
+		},
+		{
+			name:   "valid: pprof port is nil",
+			mutate: func(in *input) { in.debugging.PprofBindPort = nil },
+		},
+		{
+			name: "valid: pprof port equals another port but profiling is disabled",
+			mutate: func(in *input) {
+				in.debugging.EnableProfiling = ptr.To(false)
+				in.debugging.PprofBindPort = ptr.To(in.server.Webhooks.Port)
+			},
+		},
+		{
+			name: "valid: pprof port equals another port but enableProfiling is nil",
+			mutate: func(in *input) {
+				in.debugging.EnableProfiling = nil
+				in.debugging.PprofBindPort = ptr.To(in.server.Webhooks.Port)
+			},
+		},
+		{
+			name:           "invalid: webhooks port is zero",
+			mutate:         func(in *input) { in.server.Webhooks.Port = 0 },
+			expectedFields: []string{"server.webhooks.port"},
+			expectedTypes:  []field.ErrorType{field.ErrorTypeInvalid},
+		},
+		{
+			name:           "invalid: webhooks port is negative",
+			mutate:         func(in *input) { in.server.Webhooks.Port = -1 },
+			expectedFields: []string{"server.webhooks.port"},
+			expectedTypes:  []field.ErrorType{field.ErrorTypeInvalid},
+		},
+		{
+			name:           "invalid: webhooks port is above the highest port",
+			mutate:         func(in *input) { in.server.Webhooks.Port = 65536 },
+			expectedFields: []string{"server.webhooks.port"},
+			expectedTypes:  []field.ErrorType{field.ErrorTypeInvalid},
+		},
+		{
+			name: "invalid: every port has the same out-of-range value, reported as invalid and not as duplicate",
+			mutate: func(in *input) {
+				in.server.Webhooks.Port = 70000
+				in.server.HealthProbes.Port = 70000
+				in.server.Metrics.Port = 70000
+				in.debugging.PprofBindPort = ptr.To(70000)
+			},
+			expectedFields: []string{"server.webhooks.port", "server.healthProbes.port", "server.metrics.port", "debugging.pprofBindPort"},
+			expectedTypes:  []field.ErrorType{field.ErrorTypeInvalid, field.ErrorTypeInvalid, field.ErrorTypeInvalid, field.ErrorTypeInvalid},
+		},
+		{
+			name: "invalid: pprof port is out of range while profiling is disabled",
+			mutate: func(in *input) {
+				in.debugging.EnableProfiling = ptr.To(false)
+				in.debugging.PprofBindPort = ptr.To(70000)
+			},
+			expectedFields: []string{"debugging.pprofBindPort"},
+			expectedTypes:  []field.ErrorType{field.ErrorTypeInvalid},
+		},
+		{
+			name: "invalid: every port has the same value",
+			mutate: func(in *input) {
+				in.server.HealthProbes.Port = in.server.Webhooks.Port
+				in.server.Metrics.Port = in.server.Webhooks.Port
+				in.debugging.PprofBindPort = ptr.To(in.server.Webhooks.Port)
+			},
+			expectedFields: []string{"server.healthProbes.port", "server.metrics.port", "debugging.pprofBindPort"},
+			expectedTypes:  []field.ErrorType{field.ErrorTypeDuplicate, field.ErrorTypeDuplicate, field.ErrorTypeDuplicate},
+		},
+		{
+			name:           "invalid: metrics port equals health probes port",
+			mutate:         func(in *input) { in.server.Metrics.Port = in.server.HealthProbes.Port },
+			expectedFields: []string{"server.metrics.port"},
+			expectedTypes:  []field.ErrorType{field.ErrorTypeDuplicate},
+		},
+		{
+			name:           "invalid: serverCertDir is empty",
+			mutate:         func(in *input) { in.server.Webhooks.ServerCertDir = "" },
+			expectedFields: []string{"server.webhooks.serverCertDir"},
+			expectedTypes:  []field.ErrorType{field.ErrorTypeRequired},
+		},
+		{
+			name:           "invalid: serverCertDir is blank",
+			mutate:         func(in *input) { in.server.Webhooks.ServerCertDir = "  " },
+			expectedFields: []string{"server.webhooks.serverCertDir"},
+			expectedTypes:  []field.ErrorType{field.ErrorTypeRequired},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			in := input{
+				server: configv1beta1.ServerConfiguration{
+					Webhooks: configv1beta1.WebhookServer{
+						Server:        configv1beta1.Server{Port: 9443},
+						ServerCertDir: "/etc/grove-operator/webhook-certs",
+					},
+					HealthProbes: &configv1beta1.Server{Port: 9444},
+					Metrics:      &configv1beta1.Server{Port: 9445},
+				},
+				debugging: &configv1beta1.DebuggingConfiguration{
+					EnableProfiling: ptr.To(true),
+					PprofBindPort:   ptr.To(2753),
+				},
+			}
+			test.mutate(&in)
+
+			errs := validateServerConfiguration(in.server, in.debugging, field.NewPath("server"), field.NewPath("debugging"))
+
+			require.Len(t, errs, len(test.expectedFields), "unexpected validation errors: %v", errs)
+			for i, err := range errs {
+				assert.Equal(t, test.expectedFields[i], err.Field)
+				assert.Equal(t, test.expectedTypes[i], err.Type)
+			}
+		})
+	}
+}
+
 func TestValidateControllerConfiguration(t *testing.T) {
 	fldPath := field.NewPath("controllers")
 	validCfg := configv1beta1.ControllerConfiguration{
@@ -737,6 +885,12 @@ func TestValidateOperatorConfiguration(t *testing.T) {
 				QPS:   100.0,
 				Burst: 120,
 			},
+			Server: configv1beta1.ServerConfiguration{
+				Webhooks: configv1beta1.WebhookServer{
+					Server:        configv1beta1.Server{Port: 9443},
+					ServerCertDir: "/etc/grove-operator/webhook-certs",
+				},
+			},
 			Controllers: configv1beta1.ControllerConfiguration{
 				PodCliqueSet:          configv1beta1.PodCliqueSetControllerConfiguration{ConcurrentSyncs: intPtr(10)},
 				PodClique:             configv1beta1.PodCliqueControllerConfiguration{ConcurrentSyncs: intPtr(10)},
@@ -790,6 +944,24 @@ func TestValidateOperatorConfiguration(t *testing.T) {
 			config: func() *configv1beta1.OperatorConfiguration {
 				c := validConfig()
 				c.LogFormat = "yaml"
+				return c
+			}(),
+			expectErrors: 1,
+		},
+		{
+			name: "valid: default configuration",
+			config: func() *configv1beta1.OperatorConfiguration {
+				c := &configv1beta1.OperatorConfiguration{}
+				configv1beta1.SetObjectDefaults_OperatorConfiguration(c)
+				return c
+			}(),
+			expectErrors: 0,
+		},
+		{
+			name: "invalid: webhooks port out of range",
+			config: func() *configv1beta1.OperatorConfiguration {
+				c := validConfig()
+				c.Server.Webhooks.Port = 70000
 				return c
 			}(),
 			expectErrors: 1,
