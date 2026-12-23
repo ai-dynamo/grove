@@ -15,6 +15,8 @@
 package v1alpha1
 
 import (
+	"github.com/ai-dynamo/grove/operator/api/core/v1beta1"
+
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -60,6 +62,11 @@ type PodCliqueList struct {
 
 // PodCliqueSpec defines the specification of a PodClique.
 type PodCliqueSpec struct {
+	// Snapshot selects the containers to capture in each Pod. For a scaling group member,
+	// it participates in the group's snapshot. For a standalone clique, it enables snapshotting.
+	// +optional
+	Snapshot *v1beta1.PodCliqueSnapshot `json:"snapshot,omitempty"`
+
 	// RoleName is the name of the role that this PodClique will assume.
 	RoleName string `json:"roleName"`
 	// Spec is the spec of the pods in the clique.
