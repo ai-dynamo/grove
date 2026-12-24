@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
@@ -37,12 +38,18 @@ func TestGetHeadlessServicesByPCSReplicaIndex(t *testing.T) {
 	withoutReplicaIndexLabel := func(svc *corev1.Service) {
 		delete(svc.Labels, apicommon.LabelPodCliqueSetReplicaIndex)
 	}
+	inOtherNamespace := func(svc *corev1.Service) {
+		svc.Namespace = "other-ns"
+	}
+	withOtherComponent := func(svc *corev1.Service) {
+		svc.Labels[apicommon.LabelComponentKey] = "other-service"
+	}
 
 	tests := []struct {
 		name             string
 		services         []client.Object
 		wantNamesByIndex map[int][]string
-		wantErrContains  string
+		wantErrContains  []string
 	}{
 		{
 			name: "groups Services by PCS replica index",
@@ -62,18 +69,34 @@ func TestGetHeadlessServicesByPCSReplicaIndex(t *testing.T) {
 			wantNamesByIndex: map[int][]string{0: {"svc-0"}},
 		},
 		{
+			name: "ignores Services in a different namespace",
+			services: []client.Object{
+				newHeadlessService(pcsObjectMeta, "svc-0", "0", pcsObjectMeta.UID),
+				newHeadlessService(pcsObjectMeta, "svc-other-namespace", "1", pcsObjectMeta.UID, inOtherNamespace),
+			},
+			wantNamesByIndex: map[int][]string{0: {"svc-0"}},
+		},
+		{
+			name: "ignores Services of a different component",
+			services: []client.Object{
+				newHeadlessService(pcsObjectMeta, "svc-0", "0", pcsObjectMeta.UID),
+				newHeadlessService(pcsObjectMeta, "svc-other-component", "1", pcsObjectMeta.UID, withOtherComponent),
+			},
+			wantNamesByIndex: map[int][]string{0: {"svc-0"}},
+		},
+		{
 			name: "missing replica-index label is an error",
 			services: []client.Object{
 				newHeadlessService(pcsObjectMeta, "svc-0", "0", pcsObjectMeta.UID, withoutReplicaIndexLabel),
 			},
-			wantErrContains: "has no " + apicommon.LabelPodCliqueSetReplicaIndex + " label",
+			wantErrContains: []string{"test-ns/svc-0", "has no " + apicommon.LabelPodCliqueSetReplicaIndex + " label"},
 		},
 		{
 			name: "non-integer replica-index label is an error",
 			services: []client.Object{
 				newHeadlessService(pcsObjectMeta, "svc-0", "abc", pcsObjectMeta.UID),
 			},
-			wantErrContains: "is not a valid integer",
+			wantErrContains: []string{"test-ns/svc-0", apicommon.LabelPodCliqueSetReplicaIndex, "is not a valid integer", `"abc"`},
 		},
 		{
 			name:             "returns an empty map when no Services exist",
@@ -87,8 +110,11 @@ func TestGetHeadlessServicesByPCSReplicaIndex(t *testing.T) {
 
 			servicesByIndex, err := GetHeadlessServicesByPCSReplicaIndex(t.Context(), cl, pcsObjectMeta)
 
-			if tc.wantErrContains != "" {
-				require.ErrorContains(t, err, tc.wantErrContains)
+			if len(tc.wantErrContains) > 0 {
+				require.Error(t, err)
+				for _, want := range tc.wantErrContains {
+					assert.ErrorContains(t, err, want)
+				}
 				assert.Nil(t, servicesByIndex)
 				return
 			}
@@ -104,6 +130,27 @@ func TestGetHeadlessServicesByPCSReplicaIndex(t *testing.T) {
 			assert.Equal(t, tc.wantNamesByIndex, namesByIndex)
 		})
 	}
+}
+
+func TestGetHeadlessServicesByPCSReplicaIndexPropagatesListError(t *testing.T) {
+	pcsObjectMeta := metav1.ObjectMeta{Name: "test-pcs", Namespace: "test-ns", UID: "current-pcs-uid"}
+	selectorLabels := apicommon.GetDefaultLabelsForPodCliqueSetManagedResources(pcsObjectMeta.Name)
+	selectorLabels[apicommon.LabelComponentKey] = apicommon.LabelComponentNamePodCliqueSetReplicaHeadlessService
+	listErr := apierrors.NewServiceUnavailable("service list unavailable")
+	cl := testutils.NewTestClientBuilder().
+		WithObjects(newHeadlessService(pcsObjectMeta, "svc-0", "0", pcsObjectMeta.UID)).
+		RecordErrorForObjectsMatchingLabels(
+			testutils.ClientMethodList,
+			client.ObjectKey{Namespace: pcsObjectMeta.Namespace},
+			corev1.SchemeGroupVersion.WithKind("ServiceList"),
+			selectorLabels,
+			listErr,
+		).Build()
+
+	servicesByIndex, err := GetHeadlessServicesByPCSReplicaIndex(t.Context(), cl, pcsObjectMeta)
+
+	require.ErrorIs(t, err, listErr)
+	assert.Nil(t, servicesByIndex)
 }
 
 func newHeadlessService(pcsObjectMeta metav1.ObjectMeta, name, pcsReplicaIndex string, controllerUID types.UID, opts ...func(*corev1.Service)) *corev1.Service {
