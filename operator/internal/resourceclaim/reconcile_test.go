@@ -33,7 +33,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -47,7 +46,7 @@ func TestRCName(t *testing.T) {
 			Name:  "gpu-mps",
 			Scope: grovecorev1beta1.ResourceSharingScopeAllReplicas,
 		}
-		assert.Equal(t, "owner-all-gpu-mps", RCName("owner", base, nil))
+		assert.Equal(t, "owner-all-gpu-mps", AllReplicas().claimName("owner", base))
 	})
 
 	t.Run("PerReplica scope", func(t *testing.T) {
@@ -55,8 +54,7 @@ func TestRCName(t *testing.T) {
 			Name:  "gpu-mps",
 			Scope: grovecorev1beta1.ResourceSharingScopePerReplica,
 		}
-		idx := 3
-		assert.Equal(t, "owner-3-gpu-mps", RCName("owner", base, &idx))
+		assert.Equal(t, "owner-3-gpu-mps", PerReplica(3).claimName("owner", base))
 	})
 }
 
@@ -145,7 +143,7 @@ func TestInjectResourceClaimRefs(t *testing.T) {
 			{Name: "gpu-mps", Scope: grovecorev1beta1.ResourceSharingScopeAllReplicas},
 			{Name: "per-rep", Scope: grovecorev1beta1.ResourceSharingScopePerReplica},
 		})
-		InjectResourceClaimRefs(podSpec, "pcs", resourceSharers, nil)
+		InjectResourceClaimRefs(podSpec, "pcs", resourceSharers, AllReplicas())
 
 		require.Len(t, podSpec.ResourceClaims, 1)
 		assert.Equal(t, "pcs-all-gpu-mps", podSpec.ResourceClaims[0].Name)
@@ -160,8 +158,7 @@ func TestInjectResourceClaimRefs(t *testing.T) {
 			{Name: "gpu-mps", Scope: grovecorev1beta1.ResourceSharingScopeAllReplicas},
 			{Name: "per-rep", Scope: grovecorev1beta1.ResourceSharingScopePerReplica},
 		})
-		idx := 2
-		InjectResourceClaimRefs(podSpec, "pcs", resourceSharers, &idx)
+		InjectResourceClaimRefs(podSpec, "pcs", resourceSharers, PerReplica(2))
 
 		require.Len(t, podSpec.ResourceClaims, 1)
 		assert.Equal(t, "pcs-2-per-rep", podSpec.ResourceClaims[0].Name)
@@ -177,7 +174,7 @@ func TestInjectResourceClaimRefs(t *testing.T) {
 				Filter:              &grovecorev1beta1.PCSResourceSharingFilter{ChildCliqueNames: []string{"worker"}},
 			},
 		})
-		InjectResourceClaimRefs(podSpec, "pcs", resourceSharers, nil, "worker")
+		InjectResourceClaimRefs(podSpec, "pcs", resourceSharers, AllReplicas(), "worker")
 		assert.Len(t, podSpec.ResourceClaims, 1)
 	})
 
@@ -191,7 +188,7 @@ func TestInjectResourceClaimRefs(t *testing.T) {
 				Filter:              &grovecorev1beta1.PCSResourceSharingFilter{ChildCliqueNames: []string{"worker"}},
 			},
 		})
-		InjectResourceClaimRefs(podSpec, "pcs", resourceSharers, nil, "coordinator")
+		InjectResourceClaimRefs(podSpec, "pcs", resourceSharers, AllReplicas(), "coordinator")
 		assert.Empty(t, podSpec.ResourceClaims)
 	})
 
@@ -203,7 +200,7 @@ func TestInjectResourceClaimRefs(t *testing.T) {
 		resourceSharers := ResourceSharersFromPCLQ([]grovecorev1beta1.ResourceSharingSpec{
 			{Name: "gpu-mps", Scope: grovecorev1beta1.ResourceSharingScopeAllReplicas},
 		})
-		InjectResourceClaimRefs(podSpec, "pcs", resourceSharers, nil)
+		InjectResourceClaimRefs(podSpec, "pcs", resourceSharers, AllReplicas())
 
 		assert.Len(t, podSpec.Containers[0].Resources.Claims, 1)
 		assert.Len(t, podSpec.Containers[1].Resources.Claims, 1)
@@ -660,14 +657,14 @@ func TestEnsureResourceClaims(t *testing.T) {
 	}
 	labels := ResourceClaimLabels("my-pcs")
 
-	t.Run("creates AllReplicas RCs only when replicaIndex is nil", func(t *testing.T) {
+	t.Run("creates AllReplicas RCs only", func(t *testing.T) {
 		cl := fake.NewClientBuilder().WithScheme(scheme).Build()
 		resourceSharers := ResourceSharersFromPCLQ([]grovecorev1beta1.ResourceSharingSpec{
 			{Name: "gpu-mps", Scope: grovecorev1beta1.ResourceSharingScopeAllReplicas},
 			{Name: "shared-mem", Scope: grovecorev1beta1.ResourceSharingScopePerReplica},
 		})
 
-		err := EnsureResourceClaims(context.Background(), cl, "my-pcs", "default", resourceSharers, templates, labels, owner, scheme, nil)
+		err := EnsureResourceClaims(context.Background(), cl, "my-pcs", "default", resourceSharers, templates, labels, owner, scheme, AllReplicas())
 		require.NoError(t, err)
 
 		rc := &resourcev1.ResourceClaim{}
@@ -675,18 +672,17 @@ func TestEnsureResourceClaims(t *testing.T) {
 		require.NoError(t, err)
 
 		err = cl.Get(context.Background(), types.NamespacedName{Name: "my-pcs-0-shared-mem", Namespace: "default"}, rc)
-		assert.Error(t, err, "PerReplica RC should not be created when replicaIndex is nil")
+		assert.Error(t, err, "PerReplica RC should not be created in the AllReplicas pass")
 	})
 
-	t.Run("creates PerReplica RCs only when replicaIndex is set", func(t *testing.T) {
+	t.Run("creates PerReplica RCs only", func(t *testing.T) {
 		cl := fake.NewClientBuilder().WithScheme(scheme).Build()
 		resourceSharers := ResourceSharersFromPCLQ([]grovecorev1beta1.ResourceSharingSpec{
 			{Name: "gpu-mps", Scope: grovecorev1beta1.ResourceSharingScopeAllReplicas},
 			{Name: "shared-mem", Scope: grovecorev1beta1.ResourceSharingScopePerReplica},
 		})
 
-		idx := 1
-		err := EnsureResourceClaims(context.Background(), cl, "my-pcs", "default", resourceSharers, templates, labels, owner, scheme, &idx)
+		err := EnsureResourceClaims(context.Background(), cl, "my-pcs", "default", resourceSharers, templates, labels, owner, scheme, PerReplica(1))
 		require.NoError(t, err)
 
 		rc := &resourcev1.ResourceClaim{}
@@ -694,7 +690,7 @@ func TestEnsureResourceClaims(t *testing.T) {
 		require.NoError(t, err)
 
 		err = cl.Get(context.Background(), types.NamespacedName{Name: "my-pcs-all-gpu-mps", Namespace: "default"}, rc)
-		assert.Error(t, err, "AllReplicas RC should not be created when replicaIndex is set")
+		assert.Error(t, err, "AllReplicas RC should not be created in the PerReplica pass")
 	})
 }
 
@@ -854,6 +850,3 @@ func resourceClaimWithOwnerReferences(
 		},
 	}
 }
-
-// Ensure ptr.To works for tests that need int pointer
-var _ = ptr.To(0)
