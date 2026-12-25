@@ -21,6 +21,7 @@ import (
 	"strings"
 
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
+	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
 )
 
 // revisionPayload is the versioned template snapshot stored in ControllerRevision.Data.
@@ -58,7 +59,7 @@ func NormalizeTemplate(template *grovecorev1beta1.PodCliqueSetTemplateSpec) *gro
 	normalized.Cliques = slices.DeleteFunc(normalized.Cliques, func(clique *grovecorev1beta1.PodCliqueTemplateSpec) bool {
 		return clique == nil
 	})
-	if normalized.StartupType == nil || *normalized.StartupType == grovecorev1beta1.CliqueStartupTypeAnyOrder {
+	if componentutils.StartupOrderingFor(normalized.StartupType).CanSortCliques() {
 		slices.SortFunc(normalized.Cliques, func(a, b *grovecorev1beta1.PodCliqueTemplateSpec) int {
 			return strings.Compare(a.Name, b.Name)
 		})
