@@ -29,7 +29,7 @@ var (
 	TestAPIInternalErr = apierrors.NewInternalError(errors.New("fake internal error"))
 )
 
-// AssertGroveError checks that an actual error is a Grove error and further checks its underline cause, error code and operation.
+// AssertGroveError checks that an actual error is a Grove error and further checks its underlying cause, error code and operation.
 func AssertGroveError(t *testing.T, expectedError *groveerr.GroveError, actualErr error) {
 	assert.Error(t, expectedError)
 	var groveErr *groveerr.GroveError
