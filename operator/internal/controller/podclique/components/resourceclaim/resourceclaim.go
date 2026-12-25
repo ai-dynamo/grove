@@ -262,7 +262,7 @@ func (r _resource) ensureAllReplicasRCs(
 		pcs.Spec.Template.ResourceClaimTemplates,
 		labels,
 		pclq, r.scheme,
-		nil,
+		resourceclaim.AllReplicas(),
 	); err != nil {
 		return groveerr.WrapError(err,
 			errSyncPCLQLevelRC,
@@ -282,9 +282,8 @@ func (r _resource) ensurePerReplicaRCs(
 	currentReplicas int,
 ) error {
 	for replicaIdx := range currentReplicas {
-		idx := replicaIdx
 		replicaLabels := maps.Clone(labels)
-		replicaLabels[apicommon.LabelPodCliquePodIndex] = strconv.Itoa(idx)
+		replicaLabels[apicommon.LabelPodCliquePodIndex] = strconv.Itoa(replicaIdx)
 		if err := resourceclaim.EnsureResourceClaims(
 			ctx, r.client,
 			pclq.Name, pclq.Namespace,
@@ -292,7 +291,7 @@ func (r _resource) ensurePerReplicaRCs(
 			pcs.Spec.Template.ResourceClaimTemplates,
 			replicaLabels,
 			pclq, r.scheme,
-			&idx,
+			resourceclaim.PerReplica(replicaIdx),
 		); err != nil {
 			return groveerr.WrapError(err,
 				errSyncPCLQLevelRC,
