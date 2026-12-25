@@ -2,14 +2,14 @@
 
 ## Kubernetes compatibility
 
-Grove validates the following Kubernetes minor release lines in CI. The minimum tested version is 1.34.
+Grove validates the following Kubernetes minor release lines in CI. The minimum tested version is 1.35.
 
 | Kubernetes | K3s image | CI coverage |
 | :--- | :--- | :--- |
-| `1.34` | `rancher/k3s:v1.34.11-k3s1` | Compatibility smoke suite |
-| `1.35` | `rancher/k3s:v1.35.5-k3s1` | Regular E2E jobs |
+| `1.35` | `rancher/k3s:v1.35.10-k3s1` | Compatibility smoke suite |
+| `1.37` | `rancher/k3s:v1.37.4-k3s1` | Regular E2E jobs |
 
-The compatibility smoke suite exercises representative installation, scheduling, deletion, update, topology, and resource-sharing paths on the minimum supported version. Full behavioral coverage runs through the regular E2E jobs on Kubernetes 1.35. Scale, AutoMNNVL, startup-ordering, and upgrade tests remain on their dedicated CI targets.
+The compatibility smoke suite exercises representative installation, scheduling, deletion, update, topology, and resource-sharing paths on the minimum supported version. Full behavioral coverage runs through the regular E2E jobs on Kubernetes 1.37. Scale, AutoMNNVL, startup-ordering, and upgrade tests remain on their dedicated CI targets.
 
 To install Grove, you can choose one of the following options:
 - Install Grove from the published Helm charts under the [GitHub packages section](https://github.com/orgs/ai-dynamo/packages?repo_name=grove).
