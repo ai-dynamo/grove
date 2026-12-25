@@ -284,7 +284,7 @@ func (v *pcsValidator) validatePodCliqueTemplates(fldPath *field.Path) ([]string
 	schedulerErrs := v.validateSchedulerNames(schedulerNames, fldPath)
 	allErrs = append(allErrs, schedulerErrs...)
 
-	if v.isStartupTypeExplicit() {
+	if v.startupOrdering().ReadsStartsAfter() {
 		allErrs = append(allErrs, validateCliqueDependencies(cliqueTemplateSpecs, fldPath)...)
 	}
 
@@ -669,7 +669,7 @@ func (v *pcsValidator) validatePodCliqueSpec(name string, cliqueSpec grovecorev1
 		}
 	}
 
-	if v.isStartupTypeExplicit() && len(cliqueSpec.StartsAfter) > 0 {
+	if v.startupOrdering().ReadsStartsAfter() && len(cliqueSpec.StartsAfter) > 0 {
 		for _, dep := range cliqueSpec.StartsAfter {
 			if utils.IsEmptyStringType(dep) {
 				allErrs = append(allErrs, field.Required(fldPath.Child("startsAfter"), "clique dependency must not be empty"))
@@ -696,9 +696,8 @@ func (v *pcsValidator) validatePodCliqueSpec(name string, cliqueSpec grovecorev1
 	return warnings, allErrs
 }
 
-// isStartupTypeExplicit returns true if the startup type is Explicit.
-func (v *pcsValidator) isStartupTypeExplicit() bool {
-	return v.pcs.Spec.Template.StartupType != nil && *v.pcs.Spec.Template.StartupType == grovecorev1beta1.CliqueStartupTypeExplicit
+func (v *pcsValidator) startupOrdering() componentutils.StartupOrdering {
+	return componentutils.StartupOrderingFor(v.pcs.Spec.Template.StartupType)
 }
 
 // validateScaleConfig validates autoscaling configuration ensuring minReplicas and maxReplicas are properly set relative to minAvailable.
@@ -1133,11 +1132,6 @@ func resolveEffectiveTopologyNameFieldErrors(pcs *grovecorev1beta1.PodCliqueSet)
 	return topologyObserver.resolvedTopologyName, nil
 }
 
-// requiresOrderValidation checks if the StartupType requires clique order validation.
-func requiresOrderValidation(startupType *grovecorev1beta1.CliqueStartupType) bool {
-	return startupType != nil && (*startupType == grovecorev1beta1.CliqueStartupTypeInOrder || *startupType == grovecorev1beta1.CliqueStartupTypeExplicit)
-}
-
 // validatePodCliqueUpdate validates that PodClique updates maintain composition, order (when required), and immutable fields.
 func (v *pcsValidator) validatePodCliqueUpdate(oldPCS *grovecorev1beta1.PodCliqueSet, fldPath *field.Path) field.ErrorList {
 	allErrs := field.ErrorList{}
@@ -1155,7 +1149,7 @@ func (v *pcsValidator) validatePodCliqueUpdate(oldPCS *grovecorev1beta1.PodCliqu
 	lo.ForEach(oldCliques, func(clique *grovecorev1beta1.PodCliqueTemplateSpec, i int) {
 		oldCliqueIndexMap[clique.Name] = lo.Tuple2[int, *grovecorev1beta1.PodCliqueTemplateSpec]{A: i, B: clique}
 	})
-	orderIsEnforced := requiresOrderValidation(v.pcs.Spec.Template.StartupType)
+	orderIsEnforced := v.startupOrdering().FixesCliqueOrder()
 	// Validate each new clique against its corresponding old clique
 	for newCliqueIndex, newClique := range newCliques {
 		oldIndexCliqueTuple, exists := oldCliqueIndexMap[newClique.Name]
@@ -1164,9 +1158,6 @@ func (v *pcsValidator) validatePodCliqueUpdate(oldPCS *grovecorev1beta1.PodCliqu
 			continue
 		}
 
-		// Validate clique order for StartupType InOrder and Explicit
-		// If the StartupType is InOrder or Explicit, the order of cliques cannot change
-		// the index new clique is compared with the index of the old clique
 		if orderIsEnforced && newCliqueIndex != oldIndexCliqueTuple.A {
 			allErrs = append(allErrs, field.Invalid(fldPath, newClique.Name,
 				fmt.Sprintf("clique order cannot be changed when StartupType is InOrder or Explicit. Expected '%s' at position %d, got '%s'",
