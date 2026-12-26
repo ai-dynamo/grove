@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/utils/ptr"
 )
 
 func TestResolveGroupName(t *testing.T) {
@@ -330,6 +331,28 @@ func TestHasGPUInPodSpec(t *testing.T) {
 				},
 			},
 			expected: true,
+		},
+		{
+			description: "known issue: container with GPU in claims returns false",
+			podSpec: &corev1.PodSpec{
+				ResourceClaims: []corev1.PodResourceClaim{
+					{
+						Name:              "gpu",
+						ResourceClaimName: ptr.To("gpu-claim"),
+					},
+				},
+				Containers: []corev1.Container{
+					{
+						Name: "gpu-container",
+						Resources: corev1.ResourceRequirements{
+							Claims: []corev1.ResourceClaim{
+								{Name: "gpu"},
+							},
+						},
+					},
+				},
+			},
+			expected: false,
 		},
 		{
 			description: "init container with GPU returns true",
