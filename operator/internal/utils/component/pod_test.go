@@ -87,7 +87,7 @@ func TestGetPCLQPods(t *testing.T) {
 			WithObjects(ownedPod, notOwnedPod).
 			Build()
 
-		pods, err := GetPCLQPods(context.Background(), cl, "test-pcs", pclq)
+		pods, err := GetPCLQPods(context.Background(), cl, pclq)
 
 		require.NoError(t, err)
 		assert.Len(t, pods, 1)
@@ -109,7 +109,7 @@ func TestGetPCLQPods(t *testing.T) {
 			WithIndex(&corev1.Pod{}, podControllerUIDIndexField, indexPodByControllerUID).
 			Build()
 
-		pods, err := GetPCLQPods(context.Background(), cl, "test-pcs", pclq)
+		pods, err := GetPCLQPods(context.Background(), cl, pclq)
 
 		require.NoError(t, err)
 		assert.Empty(t, pods)
@@ -156,7 +156,7 @@ func TestGetPCLQPods(t *testing.T) {
 			WithObjects(pods[0], pods[1], pods[2]).
 			Build()
 
-		result, err := GetPCLQPods(context.Background(), cl, "test-pcs", pclq)
+		result, err := GetPCLQPods(context.Background(), cl, pclq)
 
 		require.NoError(t, err)
 		assert.Len(t, result, 3)
@@ -223,7 +223,7 @@ func TestGetPCLQPods(t *testing.T) {
 			WithObjects(ownedNoPodCliqueLabel, labelledOtherOwner).
 			Build()
 
-		pods, err := GetPCLQPods(context.Background(), cl, "test-pcs", pclq)
+		pods, err := GetPCLQPods(context.Background(), cl, pclq)
 
 		require.NoError(t, err)
 		assert.Len(t, pods, 1)

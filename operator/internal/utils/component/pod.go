@@ -81,7 +81,7 @@ func RegisterPodControllerUIDIndex(ctx context.Context, fieldIndexer client.Fiel
 // in-memory, so no post-filter is needed.
 // When the context carries a cache from WithPCLQPodsCache, the first call populates it and
 // subsequent calls in the same reconciliation return the cached slice.
-func GetPCLQPods(ctx context.Context, cl client.Client, _ string, pclq *grovecorev1beta1.PodClique) ([]*corev1.Pod, error) {
+func GetPCLQPods(ctx context.Context, cl client.Client, pclq *grovecorev1beta1.PodClique) ([]*corev1.Pod, error) {
 	pclqPodsCache, _ := ctx.Value(pclqPodsCacheKey{}).(*pclqPodsCache)
 	if pclqPodsCache != nil {
 		if pods, ok := pclqPodsCache.byUID[pclq.UID]; ok {

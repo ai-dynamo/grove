@@ -60,7 +60,7 @@ func (r *Reconciler) reconcileStatus(ctx context.Context, logger logr.Logger, pc
 		return ctrlcommon.ReconcileWithErrors("failed to get owner PodCliqueSet", err)
 	}
 
-	pclqsPerPCSGReplica, err := r.getPodCliquesPerPCSGReplica(ctx, pcs.Name, client.ObjectKeyFromObject(pcsg))
+	pclqsPerPCSGReplica, err := r.getPodCliquesPerPCSGReplica(ctx, pcs.Name, pcsg.ObjectMeta)
 	if err != nil {
 		logger.Error(err, "failed to list PodCliques for PodCliqueScalingGroup")
 		return ctrlcommon.ReconcileWithErrors(fmt.Sprintf("failed to list PodCliques for PodCliqueScalingGroup: %q", client.ObjectKeyFromObject(pcsg)), err)
@@ -342,21 +342,17 @@ func computeNotInBreachReplicas(logger logr.Logger, pcsg *grovecorev1beta1.PodCl
 	return notInBreachReplicas
 }
 
-// getPodCliquesPerPCSGReplica retrieves and groups PodCliques by their PCSG replica index
-func (r *Reconciler) getPodCliquesPerPCSGReplica(ctx context.Context, pcsName string, pcsgObjKey client.ObjectKey) (map[int][]grovecorev1beta1.PodClique, error) {
+// getPodCliquesPerPCSGReplica retrieves controlled PodCliques and groups them by PCSG replica index.
+func (r *Reconciler) getPodCliquesPerPCSGReplica(ctx context.Context, pcsName string, pcsgObjectMeta metav1.ObjectMeta) (map[int][]grovecorev1beta1.PodClique, error) {
 	selectorLabels := lo.Assign(
 		apicommon.GetDefaultLabelsForPodCliqueSetManagedResources(pcsName),
 		map[string]string{
-			apicommon.LabelPodCliqueScalingGroup: pcsgObjKey.Name,
+			apicommon.LabelPodCliqueScalingGroup: pcsgObjectMeta.Name,
 			apicommon.LabelComponentKey:          apicommon.LabelComponentNamePodCliqueScalingGroupPodClique,
 		},
 	)
-	pclqs, err := componentutils.GetPCLQsByOwner(ctx,
-		r.client,
-		constants.KindPodCliqueScalingGroup,
-		pcsgObjKey,
-		selectorLabels,
-	)
+
+	pclqs, err := componentutils.GetPCLQsByOwner(ctx, r.client, pcsgObjectMeta, selectorLabels)
 	if err != nil {
 		return nil, err
 	}
@@ -394,6 +390,13 @@ func mutateSelector(pcs *grovecorev1beta1.PodCliqueSet, pcsg *grovecorev1beta1.P
 
 // mutateCurrentPodCliqueSetGenerationHash updates the current generation hash when all PodCliques are updated and no rolling update is in progress
 func mutateCurrentPodCliqueSetGenerationHash(logger logr.Logger, pcs *grovecorev1beta1.PodCliqueSet, pcsg *grovecorev1beta1.PodCliqueScalingGroup, existingPCLQs []grovecorev1beta1.PodClique) {
+	// Member convergence cannot advance a group whose own scheduling template is still frozen.
+	if componentutils.IsPCSReplicaRecreationInProgress(pcs) {
+		if pcs.Status.CurrentGenerationHash == nil ||
+			pcsg.Labels[apicommon.LabelPodCliqueSetGenerationHash] != *pcs.Status.CurrentGenerationHash {
+			return
+		}
+	}
 	pclqFQNsPendingUpdate := componentutils.GetPCLQsInPCSGPendingUpdate(pcs, pcsg, existingPCLQs)
 	if len(pclqFQNsPendingUpdate) > 0 {
 		logger.V(1).Info("Found PodCliques associated to PodCliqueScalingGroup pending update", "pclqFQNsPendingUpdate", pclqFQNsPendingUpdate)

@@ -17,14 +17,17 @@ package computedomain
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"testing"
+	"time"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/internal/constants"
 	"github.com/ai-dynamo/grove/operator/internal/controller/common/component"
-	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/components/sync"
+	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/sync"
+	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
 	"github.com/ai-dynamo/grove/operator/internal/mnnvl"
 	testutils "github.com/ai-dynamo/grove/operator/test/utils"
 
@@ -114,6 +117,8 @@ func TestNew(t *testing.T) {
 	cl := createTestClient()
 	operator := New(cl, testScheme, record.NewFakeRecorder(10), false)
 	assert.NotNil(t, operator)
+	_, ok := operator.(component.PCSReplicaResourceObserver)
+	assert.True(t, ok)
 }
 
 // ================================
@@ -401,21 +406,322 @@ func TestEmptyComputeDomain(t *testing.T) {
 	assert.Equal(t, mnnvl.ComputeDomainGVK, cd.GroupVersionKind())
 }
 
+func TestReplicaIndicesWithRemainingResources(t *testing.T) {
+	t.Parallel()
+
+	pcs := createPCSWithMNNVLEnabled(5)
+	testCases := []struct {
+		name                                        string
+		computeDomains                              []client.Object
+		wantPCSReplicaIndicesWithRemainingResources []int
+		wantErrorCode                               grovecorev1beta1.ErrorCode
+	}{
+		{
+			name: "no ComputeDomains",
+		},
+		{
+			name: "returns sorted requested indices without duplicates",
+			computeDomains: []client.Object{
+				computeDomainForPCSReplica(pcs, 4, "default"),
+				computeDomainForPCSReplica(pcs, 1, "default"),
+				computeDomainForPCSReplica(pcs, 1, "workers"),
+				computeDomainForPCSReplica(pcs, 3, "default"),
+			},
+			wantPCSReplicaIndicesWithRemainingResources: []int{1, 4},
+		},
+		{
+			name: "terminating ComputeDomain remains present",
+			computeDomains: []client.Object{
+				computeDomainForPCSReplica(pcs, 1, "default",
+					func(cd *unstructured.Unstructured) {
+						cd.SetDeletionTimestamp(new(metav1.NewTime(time.Unix(1, 0))))
+					}),
+			},
+			wantPCSReplicaIndicesWithRemainingResources: []int{1},
+		},
+		{
+			name: "missing replica label prevents confirmation",
+			computeDomains: []client.Object{
+				computeDomainForPCSReplica(pcs, 1, "default",
+					func(cd *unstructured.Unstructured) {
+						cdLabels := cd.GetLabels()
+						delete(cdLabels, apicommon.LabelPodCliqueSetReplicaIndex)
+						cd.SetLabels(cdLabels)
+					}),
+			},
+			wantErrorCode: errCodeGetPCSReplicaIndex,
+		},
+		{
+			name: "malformed replica label discards partial observation",
+			computeDomains: []client.Object{
+				computeDomainForPCSReplica(pcs, 0, "default"),
+				computeDomainForPCSReplica(pcs, 3, "default",
+					func(cd *unstructured.Unstructured) {
+						cdLabels := cd.GetLabels()
+						cdLabels[apicommon.LabelPodCliqueSetReplicaIndex] = "invalid"
+						cd.SetLabels(cdLabels)
+					}),
+			},
+			wantErrorCode: errCodeGetPCSReplicaIndex,
+		},
+		{
+			name: "excludes previous PCS owner before validating labels",
+			computeDomains: []client.Object{
+				computeDomainForPCSReplica(pcs, 1, "default",
+					func(cd *unstructured.Unstructured) {
+						ownerReferences := cd.GetOwnerReferences()
+						ownerReferences[0].UID = "previous-pcs-uid"
+						cd.SetOwnerReferences(ownerReferences)
+
+						cdLabels := cd.GetLabels()
+						delete(cdLabels, apicommon.LabelPodCliqueSetReplicaIndex)
+						cd.SetLabels(cdLabels)
+					}),
+			},
+		},
+		{
+			name: "excludes non-controller owner reference",
+			computeDomains: []client.Object{
+				computeDomainForPCSReplica(pcs, 1, "default",
+					func(cd *unstructured.Unstructured) {
+						ownerReferences := cd.GetOwnerReferences()
+						ownerReferences[0].Controller = new(false)
+						cd.SetOwnerReferences(ownerReferences)
+					}),
+			},
+		},
+		{
+			name: "excludes missing owner reference",
+			computeDomains: []client.Object{
+				computeDomainForPCSReplica(pcs, 1, "default",
+					func(cd *unstructured.Unstructured) {
+						cd.SetOwnerReferences(nil)
+					}),
+			},
+		},
+		{
+			name: "excludes another namespace",
+			computeDomains: []client.Object{
+				computeDomainForPCSReplica(pcs, 1, "default",
+					func(cd *unstructured.Unstructured) {
+						cd.SetNamespace("other-namespace")
+					}),
+			},
+		},
+		{
+			name: "excludes another component",
+			computeDomains: []client.Object{
+				computeDomainForPCSReplica(pcs, 1, "default",
+					func(cd *unstructured.Unstructured) {
+						cdLabels := cd.GetLabels()
+						cdLabels[apicommon.LabelComponentKey] = apicommon.LabelComponentNamePodGang
+						cd.SetLabels(cdLabels)
+					}),
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cl := fake.NewClientBuilder().
+				WithScheme(testScheme).
+				WithObjects(tc.computeDomains...).
+				Build()
+			operator := New(cl, testScheme, record.NewFakeRecorder(10), false)
+			observer, ok := operator.(component.PCSReplicaResourceObserver)
+			require.True(t, ok)
+
+			pcsToObserve := pcs.DeepCopy()
+			originalPCS := pcsToObserve.DeepCopy()
+			pcsReplicaIndices := []int{4, 0, 1, 4}
+			originalPCSReplicaIndices := slices.Clone(pcsReplicaIndices)
+
+			computeDomainListGVK := mnnvl.ComputeDomainGVK.GroupVersion().WithKind("ComputeDomainList")
+			computeDomainsBeforeObservation := &unstructured.UnstructuredList{}
+			computeDomainsBeforeObservation.SetGroupVersionKind(computeDomainListGVK)
+			require.NoError(t, cl.List(t.Context(), computeDomainsBeforeObservation))
+
+			pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
+				t.Context(), pcsToObserve, pcsReplicaIndices,
+			)
+
+			computeDomainsAfterObservation := &unstructured.UnstructuredList{}
+			computeDomainsAfterObservation.SetGroupVersionKind(computeDomainListGVK)
+			require.NoError(t, cl.List(t.Context(), computeDomainsAfterObservation))
+			assert.Equal(t, computeDomainsBeforeObservation, computeDomainsAfterObservation)
+			assert.Equal(t, originalPCS, pcsToObserve)
+			assert.Equal(t, originalPCSReplicaIndices, pcsReplicaIndices)
+
+			if tc.wantErrorCode != "" {
+				var observationError *groveerr.GroveError
+				require.ErrorAs(t, err, &observationError)
+				assert.Equal(t, tc.wantErrorCode, observationError.Code)
+				assert.Equal(t, component.OperationObservePCSReplicaResources, observationError.Operation)
+				assert.NotNil(t, observationError.Cause)
+				assert.Nil(t, pcsReplicaIndicesWithRemainingResources)
+				return
+			}
+
+			require.NoError(t, err)
+			if len(tc.wantPCSReplicaIndicesWithRemainingResources) == 0 {
+				assert.Empty(t, pcsReplicaIndicesWithRemainingResources)
+				return
+			}
+			assert.Equal(t, tc.wantPCSReplicaIndicesWithRemainingResources, pcsReplicaIndicesWithRemainingResources)
+		})
+	}
+}
+
+func TestReplicaIndicesWithRemainingResourcesWhenSyncSkips(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name        string
+		pcs         *grovecorev1beta1.PodCliqueSet
+		disableSync bool
+	}{
+		{
+			name:        "automatic MNNVL sync is disabled",
+			pcs:         createPCSWithMNNVLEnabled(1),
+			disableSync: true,
+		},
+		{
+			name: "PCS has no active MNNVL groups",
+			pcs:  createPCSWithMNNVLDisabled(),
+		},
+		{
+			name: "GPU requirements removed while MNNVL annotation remains",
+			pcs: testutils.NewPodCliqueSetBuilder(testPCSName, testPCSNamespace, "pcs-uid-123").
+				WithAnnotations(map[string]string{mnnvl.AnnotationMNNVLGroup: "default"}).
+				WithPodCliqueTemplateSpec(testutils.NewPodCliqueTemplateSpecBuilder("clique1").
+					WithContainer(testutils.NewContainer("container1", "alpine")).Build()).Build(),
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cd := computeDomainForPCSReplica(tc.pcs, 0, "default")
+			cdKey := client.ObjectKeyFromObject(cd)
+			cl := fake.NewClientBuilder().WithScheme(testScheme).WithObjects(cd).
+				WithInterceptorFuncs(interceptor.Funcs{
+					List: func(_ context.Context, _ client.WithWatch, _ client.ObjectList, _ ...client.ListOption) error {
+						return apierrors.NewServiceUnavailable("ComputeDomain list must not be called")
+					},
+				}).Build()
+			operator := New(cl, testScheme, record.NewFakeRecorder(10), tc.disableSync)
+			observer, ok := operator.(component.PCSReplicaResourceObserver)
+			require.True(t, ok)
+
+			beforeSync := emptyComputeDomain(cdKey)
+			require.NoError(t, cl.Get(t.Context(), cdKey, beforeSync))
+
+			result, err := operator.Sync(
+				t.Context(), logr.Discard(), tc.pcs,
+				&pcssync.State{ScaleInReplicaIndices: []int{0}},
+			)
+			require.NoError(t, err)
+			assert.Equal(t, pcssync.Result{}, result)
+
+			pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
+				t.Context(), tc.pcs, []int{0},
+			)
+			require.NoError(t, err)
+			assert.Empty(t, pcsReplicaIndicesWithRemainingResources)
+
+			afterObservation := emptyComputeDomain(cdKey)
+			require.NoError(t, cl.Get(t.Context(), cdKey, afterObservation))
+			assert.Equal(t, beforeSync, afterObservation)
+		})
+	}
+}
+
+func TestReplicaIndicesWithRemainingResourcesSkipsListingForEmptyPCSReplicaIndices(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name              string
+		pcsReplicaIndices []int
+	}{
+		{name: "nil PCS replica indices"},
+		{name: "empty PCS replica indices", pcsReplicaIndices: []int{}},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			pcs := createPCSWithMNNVLEnabled(1)
+			operator := New(createClientThatFailsOnList(), testScheme, record.NewFakeRecorder(10), false)
+			observer, ok := operator.(component.PCSReplicaResourceObserver)
+			require.True(t, ok)
+
+			pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
+				t.Context(), pcs, tc.pcsReplicaIndices,
+			)
+
+			require.NoError(t, err)
+			assert.Nil(t, pcsReplicaIndicesWithRemainingResources)
+		})
+	}
+}
+
+func TestReplicaIndicesWithRemainingResourcesPropagatesListErrors(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name      string
+		listError error
+	}{
+		{
+			name:      "API request failure",
+			listError: apierrors.NewServiceUnavailable("ComputeDomain listing failed"),
+		},
+		{
+			name: "missing ComputeDomain API",
+			listError: &meta.NoKindMatchError{
+				GroupKind: mnnvl.ComputeDomainGVK.GroupKind(),
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			pcs := createPCSWithMNNVLEnabled(1)
+			cl := fake.NewClientBuilder().
+				WithScheme(testScheme).
+				WithInterceptorFuncs(interceptor.Funcs{
+					List: func(_ context.Context, _ client.WithWatch, _ client.ObjectList, _ ...client.ListOption) error {
+						return tc.listError
+					},
+				}).
+				Build()
+			operator := New(cl, testScheme, record.NewFakeRecorder(10), false)
+			observer, ok := operator.(component.PCSReplicaResourceObserver)
+			require.True(t, ok)
+
+			pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
+				t.Context(), pcs, []int{0},
+			)
+
+			var observationError *groveerr.GroveError
+			require.ErrorAs(t, err, &observationError)
+			assert.Equal(t, errCodeListComputeDomains, observationError.Code)
+			assert.Equal(t, component.OperationObservePCSReplicaResources, observationError.Operation)
+			assert.Same(t, tc.listError, observationError.Cause)
+			assert.Nil(t, pcsReplicaIndicesWithRemainingResources)
+		})
+	}
+}
+
 // ================================
 // Sync Tests
 // ================================
-
-func syncComputeDomains(t *testing.T, operator component.Operator[grovecorev1beta1.PodCliqueSet, pcssync.State, pcssync.Result], pcs *grovecorev1beta1.PodCliqueSet) error {
-	t.Helper()
-	expectedPCSReplicaIndices := make([]int, pcs.Spec.Replicas)
-	for pcsReplicaIndex := range int(pcs.Spec.Replicas) {
-		expectedPCSReplicaIndices[pcsReplicaIndex] = pcsReplicaIndex
-	}
-	_, err := operator.Sync(context.Background(), logr.Discard(), pcs, &pcssync.State{
-		ExpectedReplicaIndices: expectedPCSReplicaIndices,
-	})
-	return err
-}
 
 func TestSyncSkipsWhenDisabled(t *testing.T) {
 	operator := New(createClientThatFailsOnList(), testScheme, record.NewFakeRecorder(10), true)
@@ -520,6 +826,84 @@ func TestSyncCreatesComputeDomains(t *testing.T) {
 	}
 }
 
+func TestSyncWrapsComputeDomainCreationErrorsOnce(t *testing.T) {
+	t.Parallel()
+
+	pcs := createPCSWithMNNVLEnabled(2)
+	withoutComponentLabel := func(cd *unstructured.Unstructured) {
+		cdLabels := cd.GetLabels()
+		delete(cdLabels, apicommon.LabelComponentKey)
+		cd.SetLabels(cdLabels)
+	}
+	testCases := []struct {
+		name           string
+		failedMethod   testutils.ClientMethod
+		computeDomains []client.Object
+	}{
+		{
+			name:         "get failures",
+			failedMethod: testutils.ClientMethodGet,
+		},
+		{
+			name:         "create failures",
+			failedMethod: testutils.ClientMethodCreate,
+		},
+		{
+			name:         "patch failures",
+			failedMethod: testutils.ClientMethodPatch,
+			computeDomains: []client.Object{
+				computeDomainForPCSReplica(pcs, 0, "default", withoutComponentLabel),
+				computeDomainForPCSReplica(pcs, 1, "default", withoutComponentLabel),
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			firstTaskError := apierrors.NewServiceUnavailable("first ComputeDomain operation failed")
+			secondTaskError := apierrors.NewServiceUnavailable("second ComputeDomain operation failed")
+			cl := testutils.NewTestClientBuilder().
+				WithScheme(testScheme).
+				WithObjects(tc.computeDomains...).
+				RecordErrorForObjects(
+					tc.failedMethod, firstTaskError,
+					client.ObjectKey{
+						Name:      generateComputeDomainName(pcs.Name, 0, "default"),
+						Namespace: pcs.Namespace,
+					},
+				).
+				RecordErrorForObjects(
+					tc.failedMethod, secondTaskError,
+					client.ObjectKey{
+						Name:      generateComputeDomainName(pcs.Name, 1, "default"),
+						Namespace: pcs.Namespace,
+					},
+				).
+				Build()
+			operator := New(cl, testScheme, record.NewFakeRecorder(10), false)
+
+			result, err := operator.Sync(
+				t.Context(), logr.Discard(), pcs,
+				&pcssync.State{ExpectedReplicaIndices: []int{0, 1}},
+			)
+
+			var syncError *groveerr.GroveError
+			require.ErrorAs(t, err, &syncError)
+			assert.Equal(t, errCodeCreateOrPatchComputeDomain, syncError.Code)
+			assert.Equal(t, component.OperationSync, syncError.Operation)
+			assert.ErrorIs(t, syncError.Cause, firstTaskError)
+			assert.ErrorIs(t, syncError.Cause, secondTaskError)
+			assert.Equal(t, pcssync.Result{}, result)
+
+			var nestedGroveError *groveerr.GroveError
+			assert.False(t, errors.As(syncError.Cause, &nestedGroveError),
+				"task errors must not contain nested GroveErrors")
+		})
+	}
+}
+
 func TestSyncUsesSparseExpectedReplicaIndices(t *testing.T) {
 	pcs := createPCSWithMNNVLEnabled(2)
 	existingCDs := []*unstructured.Unstructured{
@@ -528,31 +912,28 @@ func TestSyncUsesSparseExpectedReplicaIndices(t *testing.T) {
 	}
 	cl := createTestClientWithCDs(existingCDs)
 	operator := New(cl, testScheme, record.NewFakeRecorder(10), false)
+	observer, ok := operator.(component.PCSReplicaResourceObserver)
+	require.True(t, ok)
 
-	_, err := operator.Sync(context.Background(), logr.Discard(), pcs, &pcssync.State{
+	result, err := operator.Sync(t.Context(), logr.Discard(), pcs, &pcssync.State{
 		ExpectedReplicaIndices: []int{0, 3},
 	})
 	require.NoError(t, err)
+	assert.Equal(t, pcssync.Result{}, result)
 
 	for _, cdName := range []string{"test-pcs-0-default", "test-pcs-3-default"} {
 		cd := emptyComputeDomain(client.ObjectKey{Name: cdName, Namespace: testPCSNamespace})
-		assert.NoError(t, cl.Get(context.Background(), client.ObjectKeyFromObject(cd), cd), "ComputeDomain %s should exist", cdName)
+		require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(cd), cd))
 	}
 	deletedCD := emptyComputeDomain(client.ObjectKey{Name: "test-pcs-2-default", Namespace: testPCSNamespace})
-	assert.True(t, apierrors.IsNotFound(cl.Get(context.Background(), client.ObjectKeyFromObject(deletedCD), deletedCD)))
-}
+	err = cl.Get(t.Context(), client.ObjectKeyFromObject(deletedCD), deletedCD)
+	assert.True(t, apierrors.IsNotFound(err), "expected excess ComputeDomain to be absent, got %v", err)
 
-func TestGetScaleInPCSReplicaIndicesAwaitingComputeDomainCleanup(t *testing.T) {
-	existingCDs := []metav1.PartialObjectMetadata{
-		{ObjectMeta: metav1.ObjectMeta{Name: "pcs-1-default", Labels: map[string]string{apicommon.LabelPodCliqueSetReplicaIndex: "1"}}},
-		{ObjectMeta: metav1.ObjectMeta{Name: "pcs-3-default", Labels: map[string]string{apicommon.LabelPodCliqueSetReplicaIndex: "3"}}},
-		{ObjectMeta: metav1.ObjectMeta{Name: "pcs-4-default", Labels: map[string]string{apicommon.LabelPodCliqueSetReplicaIndex: "4"}}},
-	}
-
-	got, err := getScaleInPCSReplicaIndicesAwaitingComputeDomainCleanup(existingCDs, []int{3, 1, 2})
-
+	pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
+		t.Context(), pcs, []int{3, 2, 0},
+	)
 	require.NoError(t, err)
-	assert.Equal(t, []int{1, 3}, got)
+	assert.Equal(t, []int{0, 3}, pcsReplicaIndicesWithRemainingResources)
 }
 
 // TestSyncScaleIn tests that Sync deletes excess ComputeDomains when scaling down.
@@ -569,7 +950,7 @@ func TestSyncScaleIn(t *testing.T) {
 	})
 
 	require.NoError(t, err)
-	assert.Equal(t, []int{2, 3}, result.ScaleInReplicaIndicesAwaitingResourceCleanup)
+	assert.Equal(t, pcssync.Result{}, result)
 
 	// Verify CDs 0 and 1 still exist
 	for i := 0; i < 2; i++ {
@@ -587,13 +968,83 @@ func TestSyncScaleIn(t *testing.T) {
 		assert.True(t, apierrors.IsNotFound(err), "CD %s should be deleted", cdName)
 	}
 
-	// Once deletion is visible to the client, the component no longer reports cleanup pending.
-	result, err = operator.Sync(context.Background(), logr.Discard(), pcs, &pcssync.State{
-		ExpectedReplicaIndices: []int{0, 1},
-		ScaleInReplicaIndices:  []int{2, 3},
-	})
+	observer, ok := operator.(component.PCSReplicaResourceObserver)
+	require.True(t, ok)
+
+	pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
+		t.Context(), pcs, []int{3, 1, 2, 0},
+	)
 	require.NoError(t, err)
-	assert.Empty(t, result.ScaleInReplicaIndicesAwaitingResourceCleanup)
+	assert.Equal(t, []int{0, 1}, pcsReplicaIndicesWithRemainingResources)
+}
+
+func TestSyncKeepsTerminatingComputeDomainsPendingUntilAbsent(t *testing.T) {
+	t.Parallel()
+
+	const holdFinalizer = "test.grove.io/hold"
+
+	pcs := createPCSWithMNNVLEnabled(2)
+	retainedCD := computeDomainForPCSReplica(pcs, 0, "default")
+	sourceCD := computeDomainForPCSReplica(pcs, 1, "default",
+		func(cd *unstructured.Unstructured) {
+			cd.SetFinalizers(append(cd.GetFinalizers(), holdFinalizer))
+		})
+	retainedCDKey := client.ObjectKeyFromObject(retainedCD)
+	sourceCDKey := client.ObjectKeyFromObject(sourceCD)
+	cl := fake.NewClientBuilder().
+		WithScheme(testScheme).
+		WithObjects(retainedCD, sourceCD).
+		Build()
+	operator := New(cl, testScheme, record.NewFakeRecorder(10), false)
+	observer, ok := operator.(component.PCSReplicaResourceObserver)
+	require.True(t, ok)
+
+	retainedCDBeforeSync := emptyComputeDomain(retainedCDKey)
+	require.NoError(t, cl.Get(t.Context(), retainedCDKey, retainedCDBeforeSync))
+	state := &pcssync.State{
+		ExpectedReplicaIndices: []int{0},
+		ScaleInReplicaIndices:  []int{1},
+	}
+
+	result, err := operator.Sync(t.Context(), logr.Discard(), pcs, state)
+	require.NoError(t, err)
+	assert.Equal(t, pcssync.Result{}, result)
+
+	terminatingCD := emptyComputeDomain(sourceCDKey)
+	require.NoError(t, cl.Get(t.Context(), sourceCDKey, terminatingCD))
+	require.NotNil(t, terminatingCD.GetDeletionTimestamp())
+	assert.Equal(t, []string{holdFinalizer}, terminatingCD.GetFinalizers())
+
+	pcsReplicaIndicesWithRemainingResources, err := observer.ReplicaIndicesWithRemainingResources(
+		t.Context(), pcs, []int{1, 0},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, []int{0, 1}, pcsReplicaIndicesWithRemainingResources)
+
+	result, err = operator.Sync(t.Context(), logr.Discard(), pcs, state)
+	require.NoError(t, err)
+	assert.Equal(t, pcssync.Result{}, result)
+
+	terminatingCD = emptyComputeDomain(sourceCDKey)
+	require.NoError(t, cl.Get(t.Context(), sourceCDKey, terminatingCD))
+	assert.Equal(t, []string{holdFinalizer}, terminatingCD.GetFinalizers())
+	terminatingCD.SetFinalizers(nil)
+	require.NoError(t, cl.Update(t.Context(), terminatingCD))
+
+	err = cl.Get(t.Context(), sourceCDKey, emptyComputeDomain(sourceCDKey))
+	require.True(t, apierrors.IsNotFound(err), "expected source ComputeDomain to be absent, got %v", err)
+
+	pcsReplicaIndicesWithRemainingResources, err = observer.ReplicaIndicesWithRemainingResources(
+		t.Context(), pcs, []int{1, 0},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, []int{0}, pcsReplicaIndicesWithRemainingResources)
+
+	retainedCDAfterCleanup := emptyComputeDomain(retainedCDKey)
+	require.NoError(t, cl.Get(t.Context(), retainedCDKey, retainedCDAfterCleanup))
+	assert.Equal(t, retainedCDBeforeSync, retainedCDAfterCleanup)
+	assert.Equal(t, []int{0}, state.ExpectedReplicaIndices)
+	assert.Equal(t, []int{1}, state.ScaleInReplicaIndices)
 }
 
 // TestSyncScaleOut tests that Sync creates new ComputeDomains when scaling up.
@@ -753,6 +1204,85 @@ func TestSyncMultipleGroupsScaleDown(t *testing.T) {
 // Delete Tests
 // ================================
 
+func TestComputeDomainOperationsReportListErrors(t *testing.T) {
+	t.Parallel()
+
+	listError := apierrors.NewServiceUnavailable("ComputeDomain listing failed")
+	testCases := []struct {
+		name               string
+		operation          string
+		listError          error
+		wantErrorOperation string
+	}{
+		{
+			name:               "resource-name discovery failure",
+			operation:          component.OperationGetExistingResourceNames,
+			listError:          listError,
+			wantErrorOperation: component.OperationGetExistingResourceNames,
+		},
+		{
+			name:               "Sync listing failure",
+			operation:          component.OperationSync,
+			listError:          listError,
+			wantErrorOperation: component.OperationSync,
+		},
+		{
+			name:      "Sync does not treat missing API as empty inventory",
+			operation: component.OperationSync,
+			listError: &meta.NoKindMatchError{
+				GroupKind: mnnvl.ComputeDomainGVK.GroupKind(),
+			},
+			wantErrorOperation: component.OperationSync,
+		},
+		{
+			name:               "Delete propagates discovery failure",
+			operation:          component.OperationDelete,
+			listError:          listError,
+			wantErrorOperation: component.OperationGetExistingResourceNames,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			pcs := createPCSWithMNNVLEnabled(1)
+			cl := fake.NewClientBuilder().
+				WithScheme(testScheme).
+				WithInterceptorFuncs(interceptor.Funcs{
+					List: func(_ context.Context, _ client.WithWatch, _ client.ObjectList, _ ...client.ListOption) error {
+						return tc.listError
+					},
+				}).
+				Build()
+			operator := New(cl, testScheme, record.NewFakeRecorder(10), false)
+
+			var err error
+			switch tc.operation {
+			case component.OperationGetExistingResourceNames:
+				var names []string
+				names, err = operator.GetExistingResourceNames(t.Context(), logr.Discard(), pcs.ObjectMeta)
+				assert.Nil(t, names)
+			case component.OperationSync:
+				var result pcssync.Result
+				result, err = operator.Sync(
+					t.Context(), logr.Discard(), pcs,
+					&pcssync.State{ExpectedReplicaIndices: []int{0}},
+				)
+				assert.Equal(t, pcssync.Result{}, result)
+			case component.OperationDelete:
+				err = operator.Delete(t.Context(), logr.Discard(), pcs.ObjectMeta)
+			}
+
+			var operationError *groveerr.GroveError
+			require.ErrorAs(t, err, &operationError)
+			assert.Equal(t, errCodeListComputeDomains, operationError.Code)
+			assert.Equal(t, tc.wantErrorOperation, operationError.Operation)
+			assert.Same(t, tc.listError, operationError.Cause)
+		})
+	}
+}
+
 func TestGetExistingResourceNamesTreatsMissingComputeDomainAPIAsEmpty(t *testing.T) {
 	cl := fake.NewClientBuilder().
 		WithScheme(testScheme).
@@ -772,6 +1302,93 @@ func TestGetExistingResourceNamesTreatsMissingComputeDomainAPIAsEmpty(t *testing
 
 	require.NoError(t, err)
 	assert.Empty(t, names)
+}
+
+func TestComputeDomainDeletionWrapsTaskErrorsOnce(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name         string
+		operation    string
+		failedMethod testutils.ClientMethod
+	}{
+		{
+			name:         "Sync get failures",
+			operation:    component.OperationSync,
+			failedMethod: testutils.ClientMethodGet,
+		},
+		{
+			name:         "Sync finalizer update failures",
+			operation:    component.OperationSync,
+			failedMethod: testutils.ClientMethodUpdate,
+		},
+		{
+			name:         "Sync delete failures",
+			operation:    component.OperationSync,
+			failedMethod: testutils.ClientMethodDelete,
+		},
+		{
+			name:         "Delete get failures",
+			operation:    component.OperationDelete,
+			failedMethod: testutils.ClientMethodGet,
+		},
+		{
+			name:         "Delete finalizer update failures",
+			operation:    component.OperationDelete,
+			failedMethod: testutils.ClientMethodUpdate,
+		},
+		{
+			name:         "Delete delete failures",
+			operation:    component.OperationDelete,
+			failedMethod: testutils.ClientMethodDelete,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			pcs := createPCSWithMNNVLEnabled(0)
+			firstCD := computeDomainForPCSReplica(pcs, 0, "default")
+			secondCD := computeDomainForPCSReplica(pcs, 1, "default")
+			firstTaskError := apierrors.NewServiceUnavailable("first ComputeDomain deletion failed")
+			secondTaskError := apierrors.NewServiceUnavailable("second ComputeDomain deletion failed")
+			cl := testutils.NewTestClientBuilder().
+				WithScheme(testScheme).
+				WithObjects(firstCD, secondCD).
+				RecordErrorForObjects(
+					tc.failedMethod, firstTaskError,
+					client.ObjectKeyFromObject(firstCD),
+				).
+				RecordErrorForObjects(
+					tc.failedMethod, secondTaskError,
+					client.ObjectKeyFromObject(secondCD),
+				).
+				Build()
+			operator := New(cl, testScheme, record.NewFakeRecorder(10), false)
+
+			var err error
+			switch tc.operation {
+			case component.OperationSync:
+				var result pcssync.Result
+				result, err = operator.Sync(t.Context(), logr.Discard(), pcs, &pcssync.State{})
+				assert.Equal(t, pcssync.Result{}, result)
+			case component.OperationDelete:
+				err = operator.Delete(t.Context(), logr.Discard(), pcs.ObjectMeta)
+			}
+
+			var deletionError *groveerr.GroveError
+			require.ErrorAs(t, err, &deletionError)
+			assert.Equal(t, errCodeDeleteComputeDomains, deletionError.Code)
+			assert.Equal(t, tc.operation, deletionError.Operation)
+			assert.ErrorIs(t, deletionError.Cause, firstTaskError)
+			assert.ErrorIs(t, deletionError.Cause, secondTaskError)
+
+			var nestedGroveError *groveerr.GroveError
+			assert.False(t, errors.As(deletionError.Cause, &nestedGroveError),
+				"task errors must not contain nested GroveErrors")
+		})
+	}
 }
 
 // TestDeleteRemovesAllComputeDomains tests that Delete removes all ComputeDomains when MNNVL is enabled.
@@ -810,6 +1427,42 @@ func TestDeleteRemovesAllComputeDomains(t *testing.T) {
 // ================================
 // Test Helpers
 // ================================
+
+func syncComputeDomains(
+	t *testing.T,
+	operator component.Operator[grovecorev1beta1.PodCliqueSet, pcssync.State, pcssync.Result],
+	pcs *grovecorev1beta1.PodCliqueSet,
+) error {
+	t.Helper()
+	expectedPCSReplicaIndices := make([]int, pcs.Spec.Replicas)
+	for pcsReplicaIndex := range int(pcs.Spec.Replicas) {
+		expectedPCSReplicaIndices[pcsReplicaIndex] = pcsReplicaIndex
+	}
+	result, err := operator.Sync(t.Context(), logr.Discard(), pcs, &pcssync.State{
+		ExpectedReplicaIndices: expectedPCSReplicaIndices,
+	})
+	assert.Equal(t, pcssync.Result{}, result)
+	return err
+}
+
+func computeDomainForPCSReplica(
+	pcs *grovecorev1beta1.PodCliqueSet,
+	pcsReplicaIndex int,
+	groupName string,
+	options ...func(*unstructured.Unstructured),
+) *unstructured.Unstructured {
+	cd := createTestCD(
+		generateComputeDomainName(pcs.Name, pcsReplicaIndex, groupName),
+		pcs.Namespace, pcs.Name, pcsReplicaIndex,
+	)
+	cd.SetOwnerReferences([]metav1.OwnerReference{
+		*metav1.NewControllerRef(pcs, grovecorev1beta1.SchemeGroupVersion.WithKind("PodCliqueSet")),
+	})
+	for _, option := range options {
+		option(cd)
+	}
+	return cd
+}
 
 // createPCSWithResources creates a PCS with specified container resources
 func createPCSWithResources(requests, limits corev1.ResourceList) *grovecorev1beta1.PodCliqueSet {

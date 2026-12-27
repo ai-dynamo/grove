@@ -87,6 +87,16 @@ type PodCliqueScaleValidator interface {
 	ValidatePodCliqueScale(ctx context.Context, oldReplicas, newReplicas int32) error
 }
 
+// PodCliqueSetWarner is an optional interface that Backend implementations may satisfy to return admission warnings
+// for a PodCliqueSet, such as a constraint the backend admits but cannot honour exactly. The PodCliqueSet webhook
+// type-asserts the resolved backend to this interface on create and update, with the same options as
+// ValidatePodCliqueSet, and returns the warnings to the client. It exists for the kueue backend only; fold it into
+// Backend if another backend needs it.
+type PodCliqueSetWarner interface {
+	// WarnPodCliqueSet returns the admission warnings for pcs.
+	WarnPodCliqueSet(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, opts ...ValidateOption) []string
+}
+
 // Finalizer is an optional interface for backends that must finalize Grove's Pods as they are deleted.
 // The PodClique controller calls it for Pods being deleted, and for every Pod of a PodClique being deleted.
 // It exists for the kueue backend only; fold it into Backend if another backend needs it.

@@ -37,6 +37,7 @@ import (
 	"github.com/ai-dynamo/grove/operator/e2e/waiter"
 	testutils "github.com/ai-dynamo/grove/operator/test/utils"
 	groveschedulerv1alpha1 "github.com/ai-dynamo/grove/scheduler/api/core/v1alpha1"
+	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsclientset "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -1674,6 +1675,129 @@ func Test_Kueue13_WorkloadPriorityPreemption(t *testing.T) {
 	}
 
 	Logger.Info("Test_Kueue13_WorkloadPriorityPreemption completed successfully!")
+}
+
+// Test_Kueue14_TopologyGroupPlacesLeaderAndWorkersTogether verifies the kueue backend's
+// enablePodSetGroupTopology option, which the e2e Kueue profile turns on. The Workload of a
+// PodCliqueScalingGroup replica packed into one rack must give a 1-Pod leader and its workers the same
+// podSetGroupName, and Kueue must admit it and place all of them in one rack. A group with a multi-Pod
+// leader must get no podSetGroupName, since Kueue TAS would place only one of its leader Pods.
+func Test_Kueue14_TopologyGroupPlacesLeaderAndWorkersTogether(t *testing.T) {
+	ctx := context.Background()
+	const (
+		queueName    = "grove-e2e-topology"
+		expectedPods = 1 + 2 + 2 + 4
+	)
+
+	tc, cleanup := testctx.PrepareTest(ctx, t, 28,
+		testctx.WithWorkload(&testctx.WorkloadConfig{
+			Name:         "kueue-tg",
+			YAMLPath:     "../yaml/kueue-topology-group.yaml",
+			Namespace:    "default",
+			ExpectedPods: expectedPods,
+		}),
+	)
+	requireKueueCRD(t, tc)
+	defer deleteKueueTopologyQueueResources(ctx, t, tc.Client, queueName)
+	defer cleanup()
+
+	topologyVerifier := topology.NewTopologyVerifier(tc.Client, Logger)
+	ensureGroveTopology(ctx, t, topologyVerifier)
+
+	Logger.Info("1. Apply the dedicated TAS-bound grove-e2e-topology queue")
+	if _, err := tc.ApplyYAMLFile("../yaml/kueue-queues-topology.yaml"); err != nil {
+		t.Fatalf("Failed to apply kueue-queues-topology.yaml: %v", err)
+	}
+
+	Logger.Info("2. Deploy kueue-tg and wait for pods to be Running")
+	allPods, err := DeployWorkloadAndGetPods(tc, expectedPods)
+	if err != nil {
+		t.Fatalf("Setup failed: %v", err)
+	}
+
+	Logger.Info("3. Verify the Workload groups the tp leader and workers, and not the preferred tp-wide ones")
+	pgVerifier := podgang.NewVerifier(tc.Client, Logger)
+	podGangs, err := pgVerifier.List(ctx, types.NamespacedName{Namespace: tc.Namespace, Name: tc.Workload.Name})
+	if err != nil {
+		t.Fatalf("Failed to list PodGangs: %v", err)
+	}
+	if len(podGangs) != 1 {
+		t.Fatalf("Expected exactly 1 PodGang, got %d", len(podGangs))
+	}
+	wlVerifier := kueueworkload.NewVerifier(tc.Client, Logger)
+	wl, err := wlVerifier.WaitUntilVerified(ctx, podGangs[0].Namespace, podGangs[0].Name, tc.Timeout, tc.Interval, kueueworkload.Admitted)
+	if err != nil {
+		t.Fatalf("Kueue Workload not Admitted: %v", err)
+	}
+
+	pcsReplica := nameutils.ResourceNameReplica{Name: tc.Workload.Name, Replica: 0}
+	tpName := nameutils.GeneratePodCliqueScalingGroupName(pcsReplica, "tp")
+	tpWideName := nameutils.GeneratePodCliqueScalingGroupName(pcsReplica, "tp-wide")
+	podSetName := func(pcsgName, clique string) kueuev1beta2.PodSetReference {
+		return kueuev1beta2.NewPodSetReference(nameutils.GeneratePodCliqueName(nameutils.ResourceNameReplica{Name: pcsgName, Replica: 0}, clique))
+	}
+	podSets := make(map[kueuev1beta2.PodSetReference]kueuev1beta2.PodSet, len(wl.Spec.PodSets))
+	for _, ps := range wl.Spec.PodSets {
+		podSets[ps.Name] = ps
+	}
+	wantRequests := map[kueuev1beta2.PodSetReference]kueuev1beta2.PodSetTopologyRequest{
+		podSetName(tpName, "tp-leader"):       {Required: ptr.To(setup.TopologyLabelRack), PodSetGroupName: ptr.To(tpName + "-0")},
+		podSetName(tpName, "tp-worker"):       {Required: ptr.To(setup.TopologyLabelRack), PodSetGroupName: ptr.To(tpName + "-0")},
+		podSetName(tpWideName, "wide-leader"): {Preferred: ptr.To(setup.TopologyLabelRack)},
+		podSetName(tpWideName, "wide-worker"): {Preferred: ptr.To(setup.TopologyLabelRack)},
+	}
+	if len(podSets) != len(wantRequests) {
+		t.Fatalf("Expected %d PodSets, got %d", len(wantRequests), len(podSets))
+	}
+	for name, want := range wantRequests {
+		ps, ok := podSets[name]
+		if !ok {
+			t.Fatalf("Workload has no PodSet %q", name)
+		}
+		got := ps.TopologyRequest
+		if got == nil || ptr.Deref(got.Required, "") != ptr.Deref(want.Required, "") || ptr.Deref(got.Preferred, "") != ptr.Deref(want.Preferred, "") {
+			t.Fatalf("Expected PodSet %q TopologyRequest required %q, preferred %q, got %+v", name, ptr.Deref(want.Required, ""), ptr.Deref(want.Preferred, ""), got)
+		}
+		if ptr.Deref(got.PodSetGroupName, "") != ptr.Deref(want.PodSetGroupName, "") {
+			t.Fatalf("Expected PodSet %q podSetGroupName %q, got %q", name, ptr.Deref(want.PodSetGroupName, ""), ptr.Deref(got.PodSetGroupName, ""))
+		}
+	}
+
+	Logger.Info("4. Verify the tp leader and workers were placed in one rack")
+	tpPods := lo.Filter(allPods, func(pod corev1.Pod, _ int) bool {
+		return pod.Labels[nameutils.LabelPodCliqueScalingGroup] == tpName
+	})
+	if len(tpPods) != 3 {
+		t.Fatalf("Expected 3 pods in PodCliqueScalingGroup %s, got %d", tpName, len(tpPods))
+	}
+	if err := topologyVerifier.VerifyPodsInSameTopologyDomain(tc.Ctx, tpPods, setup.TopologyLabelRack); err != nil {
+		t.Fatalf("Failed to verify the tp pods share a rack: %v", err)
+	}
+
+	Logger.Info("5. Verify requiring a rack for tp-wide, which Kueue cannot place as one group, is rejected")
+	pcs := &corev1beta1.PodCliqueSet{}
+	if err := tc.Client.Get(ctx, types.NamespacedName{Namespace: tc.Namespace, Name: tc.Workload.Name}, pcs); err != nil {
+		t.Fatalf("Failed to get PodCliqueSet %s: %v", tc.Workload.Name, err)
+	}
+	rejected := &corev1beta1.PodCliqueSet{
+		ObjectMeta: metav1.ObjectMeta{Namespace: pcs.Namespace, Name: "kueue-tg-required", Labels: pcs.Labels},
+		Spec:       *pcs.Spec.DeepCopy(),
+	}
+	for i := range rejected.Spec.Template.PodCliqueScalingGroupConfigs {
+		if config := &rejected.Spec.Template.PodCliqueScalingGroupConfigs[i]; config.Name == "tp-wide" {
+			config.TopologyConstraint.Pack = &corev1beta1.TopologyPackConstraint{RequiredDomain: corev1beta1.TopologyDomain("rack")}
+		}
+	}
+	// Dry run: the webhook still runs, but nothing is created.
+	err = tc.Client.Create(ctx, rejected, client.DryRunAll)
+	if err == nil {
+		t.Fatalf("Expected a PodCliqueSet requiring a rack for tp-wide to be rejected")
+	}
+	if wantErrSubstr := `PodCliqueScalingGroup "tp-wide" requires each replica to be packed into one "rack" domain, but Kueue cannot place it as one group`; !strings.Contains(err.Error(), wantErrSubstr) {
+		t.Fatalf("Expected error to contain %q, got: %v", wantErrSubstr, err)
+	}
+
+	Logger.Info("Test_Kueue14_TopologyGroupPlacesLeaderAndWorkersTogether completed successfully!")
 }
 
 // hasWorkloadPriority reports whether wl references the named WorkloadPriorityClass and carries priority.

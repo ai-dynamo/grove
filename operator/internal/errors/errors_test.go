@@ -17,6 +17,7 @@ package errors
 import (
 	"errors"
 	"fmt"
+	"strconv"
 	"testing"
 	"time"
 
@@ -41,6 +42,49 @@ func TestWrapError(t *testing.T) {
 	assert.Equal(t, code, string(groveErr.Code))
 	assert.Equal(t, operation, groveErr.Operation)
 	assert.Equal(t, message, groveErr.Message)
+}
+
+// TestGroveErrorUnwrap verifies cause identity and standard error-chain inspection.
+func TestGroveErrorUnwrap(t *testing.T) {
+	t.Parallel()
+
+	cause := &strconv.NumError{
+		Func: "Atoi",
+		Num:  "invalid",
+		Err:  strconv.ErrSyntax,
+	}
+	err := WrapError(cause, "ERR_TEST", "test-operation", "test message")
+
+	assert.Same(t, cause, errors.Unwrap(err))
+	assert.ErrorIs(t, err, cause)
+	assert.ErrorIs(t, err, strconv.ErrSyntax)
+
+	var parseError *strconv.NumError
+	require.ErrorAs(t, err, &parseError)
+	assert.Same(t, cause, parseError)
+}
+
+// TestGroveErrorUnwrapWithoutCause verifies that an error without a cause ends the chain.
+func TestGroveErrorUnwrapWithoutCause(t *testing.T) {
+	t.Parallel()
+
+	err := New("ERR_TEST", "test-operation", "test message")
+
+	assert.Nil(t, errors.Unwrap(err))
+}
+
+// TestGroveErrorUnwrapJoinedCauses verifies that both aggregated causes remain discoverable.
+func TestGroveErrorUnwrapJoinedCauses(t *testing.T) {
+	t.Parallel()
+
+	firstCause := errors.New("first failure")
+	secondCause := errors.New("second failure")
+	cause := errors.Join(firstCause, secondCause)
+	err := WrapError(cause, "ERR_TEST", "test-operation", "test message")
+
+	assert.Same(t, cause, errors.Unwrap(err))
+	assert.ErrorIs(t, err, firstCause)
+	assert.ErrorIs(t, err, secondCause)
 }
 
 func TestMapToLastErrors(t *testing.T) {

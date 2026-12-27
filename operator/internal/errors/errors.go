@@ -61,6 +61,11 @@ func (e *GroveError) Error() string {
 	return errMsg
 }
 
+// Unwrap returns the underlying cause, or nil if the error has no cause.
+func (e *GroveError) Unwrap() error {
+	return e.Cause
+}
+
 // New creates a new GroveError with the given error code, operation and message.
 // This function should be used to create a new error. If you wish to wrap an existing error then use WrapError instead.
 func New(code grovecorev1beta1.ErrorCode, operation string, message string) error {

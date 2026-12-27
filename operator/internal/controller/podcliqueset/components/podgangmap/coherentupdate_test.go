@@ -44,6 +44,7 @@ const (
 	// coherentTestPCSGObjName is the fully qualified name of the PodCliqueScalingGroup object the
 	// gatherPCSGReplicaInfos test builds member PodCliques for.
 	coherentTestPCSGObjName = "pcs-0-sga"
+	coherentTestPCSGUID     = "current-pcsg-uid"
 )
 
 // TestInScopeStandalonePCLQsByComponent checks that the standalone PodCliques of a replica are indexed by
@@ -445,7 +446,9 @@ func TestBuildCoherentUpdateEntries(t *testing.T) {
 		snap := newCoherentTestSnapshot(pcsNameReplica, 4, 2, nil)
 		r := _resource{client: testutils.NewTestClientBuilder().WithPodControllerUIDIndex().Build(), clk: clocktesting.NewFakeClock(metav1.Now().Time)}
 
-		entries, err := r.buildCoherentUpdateEntries(t.Context(), snap, 0, pgm)
+		entries, needsReplan, err := r.buildCoherentUpdateEntries(t.Context(), snap, 0, pgm)
+
+		require.False(t, needsReplan)
 
 		require.NoError(t, err)
 		assert.Equal(t, pgm.Spec.Entries, entries)
@@ -457,7 +460,9 @@ func TestBuildCoherentUpdateEntries(t *testing.T) {
 		// No PodGang exists at the latest current-hash epoch, so currentBatchScheduled is false.
 		r := _resource{client: testutils.NewTestClientBuilder().WithPodControllerUIDIndex().Build(), clk: clocktesting.NewFakeClock(metav1.Now().Time)}
 
-		entries, err := r.buildCoherentUpdateEntries(t.Context(), snap, 0, pgm)
+		entries, needsReplan, err := r.buildCoherentUpdateEntries(t.Context(), snap, 0, pgm)
+
+		require.False(t, needsReplan)
 
 		require.NoError(t, err)
 		assert.Equal(t, pgm.Spec.Entries, entries)
@@ -468,7 +473,9 @@ func TestBuildCoherentUpdateEntries(t *testing.T) {
 		snap := newCoherentTestSnapshot(pcsNameReplica, 4, 2, ptr.To[int32](2))
 		r := _resource{client: testutils.NewTestClientBuilder().WithPodControllerUIDIndex().WithObjects(podGangAtEpoch(apicommon.GenerateAnchorPodGangName(pcsNameReplica, "200"), true)).Build(), clk: clocktesting.NewFakeClock(metav1.Now().Time)}
 
-		entries, err := r.buildCoherentUpdateEntries(t.Context(), snap, 0, pgm)
+		entries, needsReplan, err := r.buildCoherentUpdateEntries(t.Context(), snap, 0, pgm)
+
+		require.False(t, needsReplan)
 
 		require.NoError(t, err)
 		// The tail sub-step subsumes the remaining 2 pods into the current-hash anchor and drains the old
@@ -769,7 +776,7 @@ func TestGatherPCSGReplicaInfos(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: coherentTestPCSName, Namespace: coherentTestNamespace},
 		Status:     grovecorev1beta1.PodCliqueSetStatus{CurrentGenerationHash: ptr.To("new")},
 	}
-	pcsg := grovecorev1beta1.PodCliqueScalingGroup{ObjectMeta: metav1.ObjectMeta{Name: coherentTestPCSGObjName, Namespace: coherentTestNamespace}, Spec: grovecorev1beta1.PodCliqueScalingGroupSpec{Replicas: 4, CliqueNames: []string{"m"}}}
+	pcsg := grovecorev1beta1.PodCliqueScalingGroup{ObjectMeta: metav1.ObjectMeta{Name: coherentTestPCSGObjName, Namespace: coherentTestNamespace, UID: coherentTestPCSGUID}, Spec: grovecorev1beta1.PodCliqueScalingGroupSpec{Replicas: 4, CliqueNames: []string{"m"}}}
 	// A current-hash entry commits replica index 0 of sga, so it is at the current hash.
 	entries := []grovecorev1beta1.PodGangEntry{
 		{Role: grovecorev1beta1.PodGangEntryRoleAnchor, Epoch: "100", PodCliqueSetGenerationHash: "new", PCSGReplicaIndices: map[string][]int32{"sga": {0}}},
@@ -802,7 +809,7 @@ func TestGatherPCSGReplicaInfosSkipsStrayReplicaIndices(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: coherentTestPCSName, Namespace: coherentTestNamespace},
 		Status:     grovecorev1beta1.PodCliqueSetStatus{CurrentGenerationHash: ptr.To("new")},
 	}
-	pcsg := grovecorev1beta1.PodCliqueScalingGroup{ObjectMeta: metav1.ObjectMeta{Name: coherentTestPCSGObjName, Namespace: coherentTestNamespace}, Spec: grovecorev1beta1.PodCliqueScalingGroupSpec{Replicas: 2}}
+	pcsg := grovecorev1beta1.PodCliqueScalingGroup{ObjectMeta: metav1.ObjectMeta{Name: coherentTestPCSGObjName, Namespace: coherentTestNamespace, UID: coherentTestPCSGUID}, Spec: grovecorev1beta1.PodCliqueScalingGroupSpec{Replicas: 2}}
 	objs := []client.Object{
 		pcsgMemberPCLQ("sga-0-m", 0, 1, 1, false), // in range, Ready
 		pcsgMemberPCLQ("sga-1-m", 1, 1, 1, false), // in range, Ready
@@ -831,6 +838,7 @@ func TestGatherPCSGReplicaInfosInventoriesAbsentReplicasAsPending(t *testing.T) 
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      coherentTestPCSGObjName,
 			Namespace: coherentTestNamespace,
+			UID:       coherentTestPCSGUID,
 		},
 		Spec: grovecorev1beta1.PodCliqueScalingGroupSpec{
 			Replicas:    3,
@@ -854,6 +862,58 @@ func TestGatherPCSGReplicaInfosInventoriesAbsentReplicasAsPending(t *testing.T) 
 	}, got["sga"])
 }
 
+func TestGatherPCSGReplicaInfosExcludesPreviousOwnerUID(t *testing.T) {
+	pcsGenerationHash := coherentTestCurrentGen
+	pcs := testutils.NewPodCliqueSetBuilder(coherentTestPCSName, coherentTestNamespace, "pcs-uid").
+		WithPodCliqueSetGenerationHash(&pcsGenerationHash).Build()
+	pcsg := testutils.NewPodCliqueScalingGroupBuilder(coherentTestPCSGObjName, coherentTestNamespace, pcs.Name, 0).
+		WithReplicas(2).
+		WithCliqueNames([]string{"m"}).
+		WithOptions(func(group *grovecorev1beta1.PodCliqueScalingGroup) { group.UID = coherentTestPCSGUID }).Build()
+	oldMember := testutils.NewPCSGPodCliqueBuilder("sga-0-m", coherentTestNamespace, pcs.Name, pcsg.Name, 0, 0).
+		WithOwnerReference(constants.KindPodCliqueScalingGroup, pcsg.Name, "previous-pcsg-uid").
+		WithOptions(testutils.WithPCLQScheduledAndAvailable(), func(pclq *grovecorev1beta1.PodClique) { pclq.Status.ScheduledReplicas = pclq.Spec.Replicas }).Build()
+	currentMember := testutils.NewPCSGPodCliqueBuilder("sga-1-m", coherentTestNamespace, pcs.Name, pcsg.Name, 0, 1).
+		WithOwnerReference(constants.KindPodCliqueScalingGroup, pcsg.Name, pcsg.UID).
+		WithOptions(testutils.WithPCLQScheduledAndAvailable(), func(pclq *grovecorev1beta1.PodClique) { pclq.Status.ScheduledReplicas = pclq.Spec.Replicas }).Build()
+	r := _resource{client: testutils.SetupFakeClient(pcsg, oldMember, currentMember)}
+	entries := []grovecorev1beta1.PodGangEntry{
+		{Role: grovecorev1beta1.PodGangEntryRoleAnchor, Epoch: "100", PodCliqueSetGenerationHash: pcsGenerationHash, PCSGReplicaIndices: map[string][]int32{"sga": {0, 1}}},
+	}
+
+	infosByComponent, err := r.gatherPCSGReplicaInfos(t.Context(), pcs, entries, map[string]grovecorev1beta1.PodCliqueScalingGroup{"sga": *pcsg})
+
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []pcsgReplicaInfo{
+		{index: 0, state: componentutils.PCSGReplicaStatePending, atCurrentHash: true},
+		{index: 1, state: componentutils.PCSGReplicaStateReady, atCurrentHash: true},
+	}, infosByComponent["sga"])
+}
+
+// TestBuildCoherentUpdateEntriesClaimsAbsentPCSGReplicaIntoWholeAnchor drives the whole pipeline for a
+// PodCliqueScalingGroup at Replicas=2, MinAvailable=2 whose old-generation anchor committed both replicas
+// [0,1], with replica 1's member temporarily absent. The new anchor must carry the complete MinAvailable
+// composition [0,1], claiming the absent replica as Pending and recreating it at the new generation, rather
+// than opening a smaller anchor that later splits replica 1 into a separate Tail entry.
+func TestBuildCoherentUpdateEntriesClaimsAbsentPCSGReplicaIntoWholeAnchor(t *testing.T) {
+	oldAnchor := grovecorev1beta1.PodGangEntry{
+		Epoch: "50", PodCliqueSetGenerationHash: coherentTestOldGen,
+		Role: grovecorev1beta1.PodGangEntryRoleAnchor, PCSGReplicaIndices: map[string][]int32{"sga": {0, 1}},
+	}
+	r, snap, pgm := newCoherentPCSGTest(2, 2, ptr.To[int32](2),
+		map[int32]pcsgReplicaCondition{0: replicaReady}, // replica 1 omitted => absent
+		[]grovecorev1beta1.PodGangEntry{oldAnchor})
+
+	entries, needsReplan, err := r.buildCoherentUpdateEntries(t.Context(), snap, 0, pgm)
+
+	require.False(t, needsReplan)
+	require.NoError(t, err)
+
+	require.Len(t, entries, 1)
+	assert.Equal(t, grovecorev1beta1.PodGangEntryRoleAnchor, entries[0].Role)
+	assert.ElementsMatch(t, []int32{0, 1}, entries[0].PCSGReplicaIndices["sga"])
+}
+
 // pcsgMemberPCLQ builds a PodCliqueScalingGroup member PodClique at the given replica index with the owner
 // reference, labels, MinAvailable, and scheduled and ready status counts that gatherPCSGReplicaInfos reads.
 func pcsgMemberPCLQ(name string, replicaIndex, scheduled, ready int32, terminating bool) *grovecorev1beta1.PodClique {
@@ -865,7 +925,7 @@ func pcsgMemberPCLQ(name string, replicaIndex, scheduled, ready int32, terminati
 				apicommon.LabelPodCliqueScalingGroup:             coherentTestPCSGObjName,
 				apicommon.LabelPodCliqueScalingGroupReplicaIndex: strconv.Itoa(int(replicaIndex)),
 			},
-			OwnerReferences: []metav1.OwnerReference{{APIVersion: "grove.io/v1alpha1", Kind: constants.KindPodCliqueScalingGroup, Name: coherentTestPCSGObjName, Controller: ptr.To(true)}},
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "grove.io/v1alpha1", Kind: constants.KindPodCliqueScalingGroup, Name: coherentTestPCSGObjName, UID: coherentTestPCSGUID, Controller: ptr.To(true)}},
 		},
 		Spec:   grovecorev1beta1.PodCliqueSpec{MinAvailable: ptr.To(int32(1))},
 		Status: grovecorev1beta1.PodCliqueStatus{ScheduledReplicas: scheduled, ReadyReplicas: ready},
@@ -1018,7 +1078,7 @@ func newCoherentPCSGTest(replicas, minAvailable int32, maxUnavailable *int32, co
 		Status: grovecorev1beta1.PodCliqueSetStatus{CurrentGenerationHash: ptr.To(coherentTestCurrentGen)},
 	}
 	pcsg := grovecorev1beta1.PodCliqueScalingGroup{
-		ObjectMeta: metav1.ObjectMeta{Name: coherentTestPCSGObjName, Namespace: coherentTestNamespace},
+		ObjectMeta: metav1.ObjectMeta{Name: coherentTestPCSGObjName, Namespace: coherentTestNamespace, UID: coherentTestPCSGUID},
 		Spec:       grovecorev1beta1.PodCliqueScalingGroupSpec{Replicas: replicas, CliqueNames: []string{"m"}},
 	}
 	objs := make([]client.Object, 0, len(conditionByReplicaIndex)+len(scheduledAnchorEpochs))
@@ -1040,26 +1100,4 @@ func newCoherentPCSGTest(replicas, minAvailable int32, maxUnavailable *int32, co
 	}
 	pgm := &grovecorev1beta1.PodGangMap{Spec: grovecorev1beta1.PodGangMapSpec{Entries: entries}}
 	return r, snap, pgm
-}
-
-// TestBuildCoherentUpdateEntriesClaimsAbsentPCSGReplicaIntoWholeAnchor drives the whole pipeline for a
-// PodCliqueScalingGroup at Replicas=2, MinAvailable=2 whose old-generation anchor committed both replicas
-// [0,1], with replica 1's member temporarily absent. The new anchor must carry the complete MinAvailable
-// composition [0,1], claiming the absent replica as Pending and recreating it at the new generation, rather
-// than opening a smaller anchor that later splits replica 1 into a separate Tail entry.
-func TestBuildCoherentUpdateEntriesClaimsAbsentPCSGReplicaIntoWholeAnchor(t *testing.T) {
-	oldAnchor := grovecorev1beta1.PodGangEntry{
-		Epoch: "50", PodCliqueSetGenerationHash: coherentTestOldGen,
-		Role: grovecorev1beta1.PodGangEntryRoleAnchor, PCSGReplicaIndices: map[string][]int32{"sga": {0, 1}},
-	}
-	r, snap, pgm := newCoherentPCSGTest(2, 2, ptr.To[int32](2),
-		map[int32]pcsgReplicaCondition{0: replicaReady}, // replica 1 omitted => absent
-		[]grovecorev1beta1.PodGangEntry{oldAnchor})
-
-	entries, err := r.buildCoherentUpdateEntries(t.Context(), snap, 0, pgm)
-	require.NoError(t, err)
-
-	require.Len(t, entries, 1)
-	assert.Equal(t, grovecorev1beta1.PodGangEntryRoleAnchor, entries[0].Role)
-	assert.ElementsMatch(t, []int32{0, 1}, entries[0].PCSGReplicaIndices["sga"])
 }

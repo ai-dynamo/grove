@@ -138,14 +138,14 @@ run-e2e-verbose: $(GOTESTSUM)
 	@echo "> Running e2e tests (verbose)..."
 	@cd e2e && $(GOTESTSUM) --format short-verbose -- -count=1 -tags=e2e $(E2E_GO_TEST_FLAGS) ./tests/... -timeout 45m $(if $(TEST_PATTERN),-run '$(TEST_PATTERN)')
 
-# Run the standalone upgrade test from the latest published GitHub release to
-# the operator built from the current checkout. The test owns its k3d cluster.
+# Run upgrade tests with KAI installed and Grove managed by the test harness.
+# Each test installs its source release, then upgrades to the current checkout.
 .PHONY: run-upgrade-e2e
 run-upgrade-e2e: export GROVE_E2E_DIAG_DIR = $(DIAG_DIR)
 run-upgrade-e2e: export GROVE_E2E_DIAG_MODE = $(DIAG_MODE)
 run-upgrade-e2e: $(GOTESTSUM)
 	@echo "> Running e2e upgrade tests (verbose)..."
-	@$(MAKE) e2e-cluster-up E2E_CREATE_FLAGS="$(E2E_CREATE_FLAGS) --set grove.enabled=false --set scheduler.kai.enabled=false"
+	@$(MAKE) e2e-cluster-up E2E_CREATE_FLAGS="$(E2E_CREATE_FLAGS) --set grove.enabled=false"
 	$(GOTESTSUM) --format short-verbose -- -count=1 -tags=e2e,e2eupgrade ./e2e/tests/upgrade/ -timeout 45m $(if $(TEST_PATTERN),-run '$(TEST_PATTERN)') || \
 		(echo "Tests failed, cleaning up cluster..."; $(MAKE) e2e-cluster-down; exit 1)
 	@echo "> Tests passed, cleaning up cluster..."
@@ -157,6 +157,12 @@ run-upgrade-e2e: $(GOTESTSUM)
 .PHONY: run-downgrade-e2e
 run-downgrade-e2e:
 	@$(MAKE) run-upgrade-e2e TEST_PATTERN='$(or $(TEST_PATTERN),^Test_VDGR)'
+
+# Run the KAI backend migration scenario in its own KAI-enabled cluster.
+.PHONY: run-kai-backend-upgrade-e2e
+run-kai-backend-upgrade-e2e: export E2E_SCHEDULER__KAI__ENABLED = true
+run-kai-backend-upgrade-e2e:
+	@$(MAKE) run-upgrade-e2e TEST_PATTERN='^Test_VUPG3_KAIBackendReplicaPodGroupMigration$$'
 
 # Create a k3d cluster for e2e testing (with Grove and Kai scheduler deployed)
 # This is optional - tests work with any Kubernetes cluster that has the required components
