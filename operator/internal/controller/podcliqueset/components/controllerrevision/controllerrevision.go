@@ -15,7 +15,6 @@
 package controllerrevision
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/binary"
@@ -53,8 +52,9 @@ import (
 
 const (
 	errCodeListControllerRevisions        grovecorev1beta1.ErrorCode = "ERR_LIST_CONTROLLER_REVISIONS"
+	errCodeListLegacyChildResources       grovecorev1beta1.ErrorCode = "ERR_LIST_LEGACY_CHILD_RESOURCES"
 	errCodeDeleteControllerRevisions      grovecorev1beta1.ErrorCode = "ERR_DELETE_CONTROLLER_REVISIONS"
-	errCodeEncodeRevisionTemplate         grovecorev1beta1.ErrorCode = "ERR_ENCODE_REVISION_TEMPLATE"
+	errCodeEncodeRevisionData             grovecorev1beta1.ErrorCode = "ERR_ENCODE_REVISION_DATA"
 	errCodeCreateControllerRevision       grovecorev1beta1.ErrorCode = "ERR_CREATE_CONTROLLER_REVISION"
 	errCodeGetControllerRevision          grovecorev1beta1.ErrorCode = "ERR_GET_CONTROLLER_REVISION"
 	errCodeUpdateControllerRevision       grovecorev1beta1.ErrorCode = "ERR_UPDATE_CONTROLLER_REVISION"
@@ -97,7 +97,7 @@ func (r *_resource) GetExistingResourceNames(ctx context.Context, _ logr.Logger,
 	return names, nil
 }
 
-// Sync ensures the ControllerRevision for the PodCliqueSet's current spec.template exists and is the newest
+// Sync ensures the ControllerRevision for the PodCliqueSet's current revision-owned config exists and is the newest
 // in history, and prunes old revisions beyond spec.revisionHistoryLimit once the PodCliqueSet has converged.
 // Pruning failures are logged and retried without blocking later components.
 //
@@ -114,12 +114,14 @@ func (r *_resource) Sync(ctx context.Context, logger logr.Logger, pcs *grovecore
 		return pcssync.Result{RequeueAfter: new(constants.InformerCacheSyncRetryInterval), StopAndRequeue: true}, nil
 	}
 
-	matchingRevision := findMatchingRevision(logger, controllerRevisions, &pcs.Spec.Template)
+	decodedHistory := decodeRevisionHistory(logger, controllerRevisions)
+	desiredConfig := revisionutils.BuildRevisionConfig(&pcs.Spec.Template)
+	matchingRevision := findMatchingRevision(decodedHistory, desiredConfig)
 	latestRevisionNumber := getLatestRevisionNumber(controllerRevisions)
-	// matchingRevision is nil when no ControllerRevision exists for the PCS spec template.
+	// matchingRevision is nil when no ControllerRevision exists for the desired revision config.
 	// matchingRevision.Revision < latestRevisionNumber when the matching ControllerRevision is an older revision suggesting rollback.
 	if matchingRevision == nil || matchingRevision.Revision < latestRevisionNumber {
-		return r.createOrRenumberRevision(ctx, logger, pcs, matchingRevision, latestRevisionNumber+1)
+		return r.createOrRenumberRevision(ctx, logger, pcs, decodedHistory, desiredConfig, matchingRevision, latestRevisionNumber+1)
 	}
 
 	// Prune stale history only when excess old revisions exist and the PCS has converged.
@@ -139,32 +141,12 @@ func (r *_resource) Sync(ctx context.Context, logger logr.Logger, pcs *grovecore
 	return pcssync.Result{}, nil
 }
 
-// findMatchingRevision returns the newest ControllerRevision whose stored template is semantically equal to template, or nil.
-// Revisions that cannot be decoded are logged at V(1) and skipped.
-func findMatchingRevision(logger logr.Logger, controllerRevisions []appsv1.ControllerRevision, template *grovecorev1beta1.PodCliqueSetTemplateSpec) *appsv1.ControllerRevision {
-	normalized := revisionutils.NormalizeTemplate(template)
-	ordered := make([]*appsv1.ControllerRevision, len(controllerRevisions))
-	for i := range controllerRevisions {
-		ordered[i] = &controllerRevisions[i]
-	}
-	// Check newest revisions first so steady-state reconciles match on the first decode.
-	slices.SortFunc(ordered, func(a, b *appsv1.ControllerRevision) int {
-		if c := cmp.Compare(b.Revision, a.Revision); c != 0 {
-			return c
-		}
-		if c := b.CreationTimestamp.Compare(a.CreationTimestamp.Time); c != 0 {
-			return c
-		}
-		return cmp.Compare(b.Name, a.Name)
-	})
-	for _, controllerRevision := range ordered {
-		stored, err := revisionutils.DecodeTemplate(controllerRevision.Data.Raw)
-		if err != nil {
-			logger.V(1).Info("Skipping undecodable ControllerRevision", "revision", controllerRevision.Name, "error", err)
-			continue
-		}
-		if apiequality.Semantic.DeepEqual(stored, normalized) {
-			return controllerRevision
+// findMatchingRevision returns the newest ControllerRevision in history whose stored config is
+// semantically equal to desiredConfig, or nil.
+func findMatchingRevision(history []decodedRevision, desiredConfig *revisionutils.RevisionConfig) *appsv1.ControllerRevision {
+	for i := range history {
+		if apiequality.Semantic.DeepEqual(&history[i].data.Config, desiredConfig) {
+			return history[i].revision
 		}
 	}
 	return nil
@@ -185,6 +167,8 @@ func getLatestRevisionNumber(controllerRevisions []appsv1.ControllerRevision) in
 func (r *_resource) createOrRenumberRevision(ctx context.Context,
 	logger logr.Logger,
 	pcs *grovecorev1beta1.PodCliqueSet,
+	history []decodedRevision,
+	desiredConfig *revisionutils.RevisionConfig,
 	matchingRevision *appsv1.ControllerRevision,
 	revisionNumber int64) (pcssync.Result, error) {
 	var (
@@ -193,7 +177,7 @@ func (r *_resource) createOrRenumberRevision(ctx context.Context,
 	)
 
 	if matchingRevision == nil {
-		targetRevision, err = r.createOrReuseRevision(ctx, pcs, revisionNumber)
+		targetRevision, err = r.createOrReuseRevision(ctx, logger, pcs, history, desiredConfig, revisionNumber)
 	} else {
 		targetRevision, err = r.renumberRevision(ctx, matchingRevision, revisionNumber)
 	}
@@ -208,18 +192,36 @@ func (r *_resource) createOrRenumberRevision(ctx context.Context,
 	return pcssync.Result{RequeueAfter: new(constants.InformerCacheSyncRetryInterval), StopAndRequeue: true}, nil
 }
 
-// createOrReuseRevision creates a ControllerRevision, reuses an identical owned revision
+// createOrReuseRevision creates a ControllerRevision, reuses an owned revision with a matching config
 // encountered on collision, or retries with another name for an incompatible collision.
-func (r *_resource) createOrReuseRevision(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, revisionNumber int64) (*appsv1.ControllerRevision, error) {
-	data, err := revisionutils.EncodeTemplate(&pcs.Spec.Template)
+func (r *_resource) createOrReuseRevision(
+	ctx context.Context,
+	logger logr.Logger,
+	pcs *grovecorev1beta1.PodCliqueSet,
+	history []decodedRevision,
+	desiredConfig *revisionutils.RevisionConfig,
+	revisionNumber int64,
+) (*appsv1.ControllerRevision, error) {
+	identities, err := r.resolveIdentities(ctx, logger, pcs, history, desiredConfig)
+	if err != nil {
+		return nil, err
+	}
+	configBytes, err := revisionutils.EncodeRevisionConfig(desiredConfig)
 	if err != nil {
 		return nil, groveerr.WrapError(
-			err, errCodeEncodeRevisionTemplate, component.OperationSync,
-			fmt.Sprintf("could not encode revision template for PodCliqueSet %v", client.ObjectKeyFromObject(pcs)),
+			err, errCodeEncodeRevisionData, component.OperationSync,
+			fmt.Sprintf("could not encode revision config for PodCliqueSet %v", client.ObjectKeyFromObject(pcs)),
+		)
+	}
+	data, err := revisionutils.EncodeRevisionData(desiredConfig, identities)
+	if err != nil {
+		return nil, groveerr.WrapError(
+			err, errCodeEncodeRevisionData, component.OperationSync,
+			fmt.Sprintf("could not encode revision data for PodCliqueSet %v", client.ObjectKeyFromObject(pcs)),
 		)
 	}
 	for collisionCount := range maxRevisionNameAttempts {
-		controllerRevision := buildResource(pcs, data, revisionNumber, collisionCount)
+		controllerRevision := buildResource(pcs, configBytes, data, revisionNumber, collisionCount)
 		err = r.client.Create(ctx, controllerRevision)
 		if err == nil {
 			return controllerRevision, nil
@@ -247,7 +249,7 @@ func (r *_resource) createOrReuseRevision(ctx context.Context, pcs *grovecorev1b
 				fmt.Sprintf("could not read colliding ControllerRevision %v", revisionKey),
 			)
 		}
-		if metav1.IsControlledBy(existingRevision, pcs) && existingRevision.DeletionTimestamp.IsZero() && bytes.Equal(existingRevision.Data.Raw, data) {
+		if isReusableCollisionRevision(existingRevision, pcs, desiredConfig) {
 			wantLabels := getLabels(pcs.Name, existingRevision.Name)
 			if !labels.SelectorFromSet(wantLabels).Matches(labels.Set(existingRevision.Labels)) {
 				updated := existingRevision.DeepCopy()
@@ -270,9 +272,9 @@ func (r *_resource) createOrReuseRevision(ctx context.Context, pcs *grovecorev1b
 	)
 }
 
-// buildResource constructs a ControllerRevision from an encoded PCS template.
-func buildResource(pcs *grovecorev1beta1.PodCliqueSet, data []byte, revisionNumber int64, collisionCount int32) *appsv1.ControllerRevision {
-	revisionHash := computeRevisionHash(data, collisionCount)
+// buildResource constructs a ControllerRevision named from configBytes and storing data.
+func buildResource(pcs *grovecorev1beta1.PodCliqueSet, configBytes, data []byte, revisionNumber int64, collisionCount int32) *appsv1.ControllerRevision {
+	revisionHash := computeRevisionHash(configBytes, collisionCount)
 	revisionName := generateRevisionName(pcs.Name, revisionHash)
 	return &appsv1.ControllerRevision{
 		ObjectMeta: metav1.ObjectMeta{
@@ -292,9 +294,9 @@ func buildResource(pcs *grovecorev1beta1.PodCliqueSet, data []byte, revisionNumb
 	}
 }
 
-func computeRevisionHash(data []byte, collisionCount int32) string {
+func computeRevisionHash(configBytes []byte, collisionCount int32) string {
 	hasher := fnv.New64a()
-	_, _ = hasher.Write(data)
+	_, _ = hasher.Write(configBytes)
 	_ = binary.Write(hasher, binary.LittleEndian, collisionCount)
 	return utilrand.SafeEncodeString(strconv.FormatUint(hasher.Sum64(), 10))
 }
@@ -321,6 +323,19 @@ func getLabels(pcsName, revisionName string) map[string]string {
 			apicommon.LabelAppNameKey:   revisionName,
 		},
 	)
+}
+
+// isReusableCollisionRevision reports whether an existing ControllerRevision encountered on name
+// collision belongs to pcs, is not terminating, carries a valid payload, and semantically matches desiredConfig.
+func isReusableCollisionRevision(existing *appsv1.ControllerRevision, pcs *grovecorev1beta1.PodCliqueSet, desiredConfig *revisionutils.RevisionConfig) bool {
+	if !metav1.IsControlledBy(existing, pcs) || !existing.DeletionTimestamp.IsZero() {
+		return false
+	}
+	existingData, err := revisionutils.DecodeRevisionData(existing.Data.Raw)
+	if err != nil {
+		return false
+	}
+	return apiequality.Semantic.DeepEqual(&existingData.Config, desiredConfig)
 }
 
 // renumberRevision updates the sequence number without mutating the cached ControllerRevision.

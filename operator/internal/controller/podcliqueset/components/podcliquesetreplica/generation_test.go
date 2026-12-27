@@ -22,6 +22,7 @@ import (
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	groveerr "github.com/ai-dynamo/grove/operator/internal/errors"
+	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
 	testutils "github.com/ai-dynamo/grove/operator/test/utils"
 
 	"github.com/stretchr/testify/assert"
@@ -122,7 +123,7 @@ func TestPreparePCSGenerationChange(t *testing.T) {
 		{name: "idle legacy identity remains unchanged"},
 		{name: "count-only edits preserve legacy identity", configure: func(pcs *grovecorev1beta1.PodCliqueSet) { pcs.Spec.Replicas = 4 }},
 		{name: "matching combined identity is retained", configure: func(pcs *grovecorev1beta1.PodCliqueSet) {
-			_, _, combinedHash := computePCSHashes(pcs)
+			_, _, combinedHash := componentutils.ComputePCSHashes(pcs)
 			pcs.Status.CurrentGenerationHash = new(combinedHash)
 		}},
 		{name: "active legacy update keeps selections and history", configure: func(pcs *grovecorev1beta1.PodCliqueSet) {
@@ -174,7 +175,7 @@ func TestPreparePCSGenerationChange(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			pcs := generationTestPCS()
-			legacyHash, schedulingHash, _ := computePCSHashes(pcs)
+			legacyHash, schedulingHash, _ := componentutils.ComputePCSHashes(pcs)
 			pcs.Status.CurrentGenerationHash = new(legacyHash)
 			pcs.Status.AppliedSchedulingConfigurationHash = new(schedulingHash)
 			pcs.Status.UpdatedReplicas = 2
@@ -192,7 +193,7 @@ func TestPreparePCSGenerationChange(t *testing.T) {
 				assert.Equal(t, before, pcs)
 				return
 			}
-			_, targetSchedulingHash, combinedHash := computePCSHashes(pcs)
+			_, targetSchedulingHash, combinedHash := componentutils.ComputePCSHashes(pcs)
 			assert.Equal(t, new(combinedHash), pcs.Status.CurrentGenerationHash)
 			assert.Zero(t, pcs.Status.UpdatedReplicas)
 			assert.Equal(t, before.Status.AppliedSchedulingConfigurationHash, pcs.Status.AppliedSchedulingConfigurationHash)
@@ -215,7 +216,7 @@ func TestPreparePCSGenerationChange(t *testing.T) {
 func TestBaselineDoesNotSwallowNewWorkloadEdit(t *testing.T) {
 	t.Parallel()
 	pcs := generationTestPCS()
-	legacyHash, _, _ := computePCSHashes(pcs)
+	legacyHash, _, _ := componentutils.ComputePCSHashes(pcs)
 	pcs.Status.CurrentGenerationHash = new(legacyHash)
 	pcs.Spec.Template.Cliques[0].Annotations = map[string]string{"revision": "new"}
 	r := &_resource{}
@@ -238,7 +239,7 @@ func TestBaselineDoesNotSwallowNewWorkloadEdit(t *testing.T) {
 func TestPreparePCSGenerationChangeLeavesStatusUnchangedOnScopeReadFailure(t *testing.T) {
 	t.Parallel()
 	pcs := generationTestPCS()
-	_, schedulingHash, generationHash := computePCSHashes(pcs)
+	_, schedulingHash, generationHash := componentutils.ComputePCSHashes(pcs)
 	pcs.Status.CurrentGenerationHash = new(generationHash)
 	pcs.Status.AppliedSchedulingConfigurationHash = new(schedulingHash)
 	pcs.Spec.UpdateStrategy.Type = grovecorev1beta1.CoherentStrategy

@@ -12,12 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package controllerrevision lists Grove-owned ControllerRevisions and encodes and decodes their
-// PodCliqueSet template snapshots.
+// Package controllerrevision lists Grove-owned ControllerRevisions and encodes and decodes
+// their immutable PodCliqueSet revision config and hash identities.
 package controllerrevision
 
 import (
+	"cmp"
 	"context"
+	"slices"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 
@@ -40,4 +42,23 @@ func ListOwned(ctx context.Context, reader client.Reader, pcs metav1.Object) ([]
 		}
 	}
 	return owned, nil
+}
+
+// SortNewestFirst returns pointers to revisions ordered newest-first by Revision descending,
+// CreationTimestamp descending, and Name descending, without mutating the input slice.
+func SortNewestFirst(revisions []appsv1.ControllerRevision) []*appsv1.ControllerRevision {
+	ordered := make([]*appsv1.ControllerRevision, len(revisions))
+	for i := range revisions {
+		ordered[i] = &revisions[i]
+	}
+	slices.SortFunc(ordered, func(a, b *appsv1.ControllerRevision) int {
+		if c := cmp.Compare(b.Revision, a.Revision); c != 0 {
+			return c
+		}
+		if c := b.CreationTimestamp.Compare(a.CreationTimestamp.Time); c != 0 {
+			return c
+		}
+		return cmp.Compare(b.Name, a.Name)
+	})
+	return ordered
 }
