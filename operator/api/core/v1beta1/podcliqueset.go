@@ -67,6 +67,14 @@ type PodCliqueSetSpec struct {
 	// PodCliqueScalingGroups.
 	// +optional
 	UpdateStrategy *PodCliqueSetUpdateStrategy `json:"updateStrategy,omitempty"`
+	// RevisionHistoryLimit is the maximum number of old ControllerRevisions to retain.
+	// The revision matching spec.template does not count toward this limit and is not pruned.
+	// Pruning pauses until all replicas are updated and available.
+	// Defaults to 10.
+	// +optional
+	// +kubebuilder:default=10
+	// +kubebuilder:validation:Minimum=0
+	RevisionHistoryLimit *int32 `json:"revisionHistoryLimit,omitempty"`
 	// Template describes the template spec for PodGangs that will be created in the PodCliqueSet.
 	Template PodCliqueSetTemplateSpec `json:"template"`
 }

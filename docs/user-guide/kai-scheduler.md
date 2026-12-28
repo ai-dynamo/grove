@@ -1,6 +1,6 @@
 # KAI Scheduler
 
-When a PodCliqueSet (PCS) is scheduled by [KAI Scheduler](https://github.com/kai-scheduler/kai-scheduler), Grove creates one KAI PodGroup for each PodGang and skips KAI's own podgrouper. This guide lists the KAI metadata Grove reads from the PCS to fill in that PodGroup.
+When a PodCliqueSet (PCS) is scheduled by [KAI Scheduler](https://github.com/kai-scheduler/kai-scheduler), Grove creates one KAI PodGroup for each PodCliqueSet replica, with a subgroup for each PodGang, and skips KAI's own podgrouper. This guide lists the KAI metadata Grove reads from the PCS to fill in that PodGroup.
 
 ## Metadata Grove reads
 
@@ -13,7 +13,7 @@ Both keys follow KAI's own contract, so a workload keeps the queue and preemptib
 
 ## Queue
 
-KAI accepts one queue per PodGroup. A queue set on the PCS applies to the whole PodGang. Any queue set on a PodClique template must name the same queue. Admission rejects a PCS with no queue or with conflicting queues.
+KAI accepts one queue per PodGroup. A queue set on the PCS applies to every PodGroup Grove creates for it. Any queue set on a PodClique template must name the same queue. Admission rejects a PCS with no queue or with conflicting queues.
 
 ## Preemptibility
 

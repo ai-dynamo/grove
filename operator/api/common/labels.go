@@ -104,6 +104,8 @@ const (
 	// LabelComponentNameResourceClaim is the label key representing the component name
 	// for a DRA ResourceClaim managed by the resource sharing subsystem.
 	LabelComponentNameResourceClaim = "resource-claim"
+	// LabelComponentNameControllerRevision identifies ControllerRevision resources managed for a PodCliqueSet.
+	LabelComponentNameControllerRevision = "pcs-controller-revision"
 )
 
 // GetDefaultLabelsForPodCliqueSetManagedResources gets the default labels for resources managed by PodCliqueSet.

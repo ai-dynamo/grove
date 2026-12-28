@@ -1320,7 +1320,7 @@ func TestReplicaIndicesWithRemainingResourcesRejectsInvalidPCSReplicaIndexLabels
 			require.ErrorAs(t, err, &observationError)
 			assert.Equal(t, errCodeGetPCSReplicaIndex, observationError.Code)
 			assert.Equal(t, component.OperationObservePCSReplicaResources, observationError.Operation)
-			assert.NotNil(t, observationError.Cause)
+			assert.Error(t, observationError.Cause)
 			if tc.wantCause != nil {
 				assert.ErrorIs(t, err, tc.wantCause)
 			}
@@ -1666,7 +1666,7 @@ func TestReplicaIndicesWithRemainingResourcesUsesPCSGNameWhenResourceClaimPCSInd
 				require.ErrorAs(t, err, &observationError)
 				assert.Equal(t, errCodeGetPCSReplicaIndex, observationError.Code)
 				assert.Equal(t, component.OperationObservePCSReplicaResources, observationError.Operation)
-				assert.NotNil(t, observationError.Cause)
+				assert.Error(t, observationError.Cause)
 				if tc.wantCause != nil {
 					assert.ErrorIs(t, err, tc.wantCause)
 				}

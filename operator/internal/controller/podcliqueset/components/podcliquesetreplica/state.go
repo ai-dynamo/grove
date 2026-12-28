@@ -67,6 +67,7 @@ func computePCSReplicaState(
 	}
 
 	return pcssync.State{
+		ReplicasPlanned:        true,
 		ExpectedReplicaIndices: sortedReplicaIndices(expectedReplicaIndices),
 		ScaleOutReplicaIndices: sortedReplicaIndices(scaleOutReplicaIndices),
 		ScaleInReplicaIndices:  sortedReplicaIndices(scaleInReplicaIndices),

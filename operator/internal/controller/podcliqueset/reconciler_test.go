@@ -24,10 +24,12 @@ import (
 	"github.com/ai-dynamo/grove/operator/internal/constants"
 	ctrlcommon "github.com/ai-dynamo/grove/operator/internal/controller/common"
 	"github.com/ai-dynamo/grove/operator/internal/controller/common/component"
+	"github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/components/controllerrevision"
 	pclqcomponent "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/components/podclique"
 	pcsreplicacomponent "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/components/podcliquesetreplica"
 	pcsexpectations "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/expectations"
 	pcssync "github.com/ai-dynamo/grove/operator/internal/controller/podcliqueset/sync"
+	revisionutils "github.com/ai-dynamo/grove/operator/internal/utils/controllerrevision"
 	testutils "github.com/ai-dynamo/grove/operator/test/utils"
 
 	"github.com/go-logr/logr"
@@ -307,6 +309,41 @@ func TestReconcilePreservesStatusBeforeReplicaStateIsComputed(t *testing.T) {
 			assert.Nil(t, pclq.DeletionTimestamp, "child synchronization must not run before the persistence barrier")
 		})
 	}
+}
+
+// TestReconcileCreatesControllerRevisionBeforeReplicaPlanning verifies that G0 creates a ControllerRevision
+// and stops with a requeue before replica planning or status reconciliation runs, even at zero replicas.
+func TestReconcileCreatesControllerRevisionBeforeReplicaPlanning(t *testing.T) {
+	t.Parallel()
+	pcs := testutils.NewPodCliqueSetBuilder(testPCSName, testNamespace, "uid").
+		WithReplicas(0).
+		WithGeneration(1).
+		WithTerminationDelay(time.Minute).
+		WithPodCliqueTemplateSpec(testutils.NewPodCliqueTemplateSpecBuilder("worker").WithReplicas(1).WithMinAvailable(1).Build()).
+		Build()
+	cl := testutils.SetupFakeClient(pcs)
+	r := newReplicaStatusTestReconciler(t, cl)
+	r.operatorRegistry.Register(component.KindControllerRevision, controllerrevision.New(cl, cl, &r.controllerRevisionExpectations))
+
+	// First Reconcile creates the ControllerRevision and requeues without initializing generation hashes or status.
+	result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(pcs)})
+	require.NoError(t, err)
+	assert.Equal(t, constants.InformerCacheSyncRetryInterval, result.RequeueAfter)
+	controllerRevisions, err := revisionutils.ListOwned(t.Context(), cl, pcs)
+	require.NoError(t, err)
+	require.Len(t, controllerRevisions, 1)
+	assert.Equal(t, int64(1), controllerRevisions[0].Revision)
+	stored := &grovecorev1beta1.PodCliqueSet{}
+	require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(pcs), stored))
+	assert.Nil(t, stored.Status.CurrentGenerationHash, "replica planning must wait for ControllerRevision observation")
+	assert.Nil(t, stored.Status.Selector, "status reconciliation must not run before replica planning")
+
+	// Second Reconcile observes the revision and proceeds to replica planning (generation initialization).
+	result, err = r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(pcs)})
+	require.NoError(t, err)
+	assert.Equal(t, constants.InformerCacheSyncRetryInterval, result.RequeueAfter)
+	require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(pcs), stored))
+	assert.NotNil(t, stored.Status.CurrentGenerationHash)
 }
 
 // newReplicaStatusTestReconciler uses real replica planning, PodClique synchronization,
