@@ -377,3 +377,4 @@ The `grove.io/auto-mnnvl` annotation is no longer recognized. PCS resources carr
 - **One IMEX channel per node:** Currently, only one IMEX domain can be supported per node. ComputeDomains do not support sharing an IMEX domain between workloads, so each node can support pods from at most one MNNVL-enabled workload at a time.
 - **Immutable annotation:** The `grove.io/mnnvl-group` annotation cannot be changed after PCS creation at any level (PCS, PCSG, PCLQ). Delete and recreate the PCS to change MNNVL configuration.
 - **No ComputeDomain status propagation:** Grove does not surface ComputeDomain status in PCS status fields. Inspect the ComputeDomain resource directly using `kubectl get computedomain`.
+- **GPU detection through DRA**: Grove only detects GPUs specified in container resource limits or requests. PodCliques that request GPUs exclusively through resource claims (Dynamic Resource Allocation) are excluded from automatic MNNVL configuration.

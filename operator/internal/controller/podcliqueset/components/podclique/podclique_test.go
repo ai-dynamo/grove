@@ -198,7 +198,7 @@ func TestBuildResourceReportsMissingTemplate(t *testing.T) {
 	require.ErrorAs(t, err, &templateError)
 	assert.Equal(t, errCodePodCliqueTemplateNotFound, templateError.Code)
 	assert.Equal(t, component.OperationSync, templateError.Operation)
-	assert.Nil(t, templateError.Cause)
+	assert.NoError(t, templateError.Cause)
 	assert.Equal(t, originalPCLQ, pclq)
 }
 
@@ -225,7 +225,7 @@ func TestBuildResourceReportsControllerReferenceError(t *testing.T) {
 	require.ErrorAs(t, err, &referenceError)
 	assert.Equal(t, errCodeSetControllerReference, referenceError.Code)
 	assert.Equal(t, component.OperationSync, referenceError.Operation)
-	assert.NotNil(t, referenceError.Cause)
+	assert.Error(t, referenceError.Cause)
 	assert.Equal(t, originalPCLQ, pclq)
 }
 
@@ -458,7 +458,7 @@ func TestReplicaIndicesWithRemainingResources(t *testing.T) {
 				require.ErrorAs(t, err, &observationError)
 				assert.Equal(t, tc.wantErrorCode, observationError.Code)
 				assert.Equal(t, component.OperationObservePCSReplicaResources, observationError.Operation)
-				assert.NotNil(t, observationError.Cause)
+				assert.Error(t, observationError.Cause)
 				assert.Nil(t, pcsReplicaIndicesWithRemainingResources)
 				return
 			}
@@ -600,7 +600,7 @@ func TestSyncReportsListAndGroupingErrors(t *testing.T) {
 			require.ErrorAs(t, err, &syncError)
 			assert.Equal(t, tc.wantErrorCode, syncError.Code)
 			assert.Equal(t, component.OperationSync, syncError.Operation)
-			assert.NotNil(t, syncError.Cause)
+			assert.Error(t, syncError.Cause)
 			if tc.listError != nil {
 				assert.ErrorIs(t, syncError.Cause, tc.listError)
 			}
@@ -1302,6 +1302,7 @@ func TestBuildResource_DoesNotWriteStartsAfter(t *testing.T) {
 }
 
 func getExistingPodCliques(t *testing.T, cl client.Client, pcsObjMeta metav1.ObjectMeta) []grovecorev1beta1.PodClique {
+	t.Helper()
 	podCliqueList := &grovecorev1beta1.PodCliqueList{}
 	assert.NoError(t, cl.List(context.Background(), podCliqueList, client.InNamespace(pcsObjMeta.Namespace), client.MatchingLabels(getPodCliqueSelectorLabels(pcsObjMeta))))
 	return podCliqueList.Items

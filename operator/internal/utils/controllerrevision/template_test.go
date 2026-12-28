@@ -158,6 +158,7 @@ func TestNormalizeTemplateStartupTypeCliqueOrder(t *testing.T) {
 		{name: "AnyOrder sorts cliques", startupType: new(grovecorev1beta1.CliqueStartupTypeAnyOrder), wantSorted: true},
 		{name: "InOrder preserves clique order", startupType: new(grovecorev1beta1.CliqueStartupTypeInOrder), wantSorted: false},
 		{name: "Explicit preserves clique order", startupType: new(grovecorev1beta1.CliqueStartupTypeExplicit), wantSorted: false},
+		{name: "unknown startup type preserves clique order", startupType: new(grovecorev1beta1.CliqueStartupType("unknown")), wantSorted: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			original := newTestTemplate()

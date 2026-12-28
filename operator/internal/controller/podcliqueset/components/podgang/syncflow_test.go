@@ -992,7 +992,7 @@ func TestComputeExpectedPodGangsWithTopologyConstraints(t *testing.T) {
 				return pg.fqn == anchorName
 			})
 			require.Len(t, computedAnchorPodGangs, 1)
-			require.Equal(t, test.expectedNumPodGangs, len(actual))
+			require.Len(t, actual, test.expectedNumPodGangs)
 
 			if !test.tasEnabled {
 				mustNotHaveAnyTopologyConstraints(t, actual)
@@ -2188,6 +2188,7 @@ func assertPCSGConstraints(t *testing.T, pg *podGangInfo, expected expectedPodGa
 }
 
 func mustNotHaveAnyTopologyConstraints(t *testing.T, podGangs []*podGangInfo) {
+	t.Helper()
 	for _, pg := range podGangs {
 		assert.Nil(t, pg.topologyConstraint)
 		for _, pclq := range pg.pclqs {

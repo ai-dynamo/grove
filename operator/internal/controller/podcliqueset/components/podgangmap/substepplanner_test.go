@@ -188,7 +188,7 @@ func TestMostRecentAnchorEpoch(t *testing.T) {
 		}
 		epoch, err := p.mostRecentAnchorEpoch()
 		require.NoError(t, err)
-		assert.Equal(t, "", epoch)
+		assert.Empty(t, epoch)
 	})
 }
 
