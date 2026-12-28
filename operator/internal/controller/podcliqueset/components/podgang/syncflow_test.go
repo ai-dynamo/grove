@@ -992,7 +992,7 @@ func TestComputeExpectedPodGangsWithTopologyConstraints(t *testing.T) {
 				return pg.fqn == anchorName
 			})
 			require.Len(t, computedAnchorPodGangs, 1)
-			require.Equal(t, test.expectedNumPodGangs, len(actual))
+			require.Len(t, actual, test.expectedNumPodGangs)
 
 			if !test.tasEnabled {
 				mustNotHaveAnyTopologyConstraints(t, actual)
