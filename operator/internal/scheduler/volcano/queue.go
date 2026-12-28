@@ -133,7 +133,7 @@ func validateQueueExistsAndIsOpen(ctx context.Context, k8sClient client.Reader, 
 	}
 
 	if volcanoQueue.Status.State != volcanov1beta1.QueueStateOpen {
-		return fmt.Errorf("volcano queue %q is not Open", queue)
+		return fmt.Errorf("volcano queue %q is not Open (state: %q)", queue, volcanoQueue.Status.State)
 	}
 
 	return nil
