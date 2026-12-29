@@ -368,3 +368,12 @@ func TestAllTopologyAware(t *testing.T) {
 		assert.Empty(t, result)
 	})
 }
+
+// TestBackendConstructorsCoverSupportedNames ensures every supported scheduler profile name has a constructor,
+// so a name added to configv1beta1.SupportedSchedulerNames without one fails here and not at operator startup.
+func TestBackendConstructorsCoverSupportedNames(t *testing.T) {
+	for _, name := range configv1beta1.SupportedSchedulerNames {
+		assert.Contains(t, backendConstructors, name, "scheduler profile %q has no constructor in backendConstructors", name)
+	}
+	assert.Len(t, backendConstructors, len(configv1beta1.SupportedSchedulerNames), "backendConstructors has a name that is not in SupportedSchedulerNames")
+}
