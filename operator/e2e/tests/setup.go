@@ -36,7 +36,7 @@ var (
 
 func init() {
 	// Initialize klog flags and set them to suppress stderr output.
-	// This prevents warning messages like "restartPolicy will be ignored" from appearing in test output.
+	// This prevents warning messages, such as admission warnings, from appearing in test output.
 	// Comment this out if you want to see the warnings, but they all seem harmless and noisy.
 	klog.InitFlags(nil)
 	if err := flag.Set("logtostderr", "false"); err != nil {
