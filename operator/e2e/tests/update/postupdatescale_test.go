@@ -25,26 +25,18 @@ import (
 	updateutils "github.com/ai-dynamo/grove/operator/e2e/tests/update/utils"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // Test_PCUS1_ScaleInAfterCoherentUpdateKeepsPodGangMapConsistent verifies steady-state PodGangMap scale
-// reconciliation over the interleaved layout a coherent update leaves behind. This is not a coherent
-// update test. The coherent update is only the setup that spreads the inference PodCliqueScalingGroup's
-// replica indices across several anchor and tail entries. On a bootstrap layout the PodGangMap and the
-// PodCliqueScalingGroup reconciler always pick the same replicas to remove, so the divergence this guards
-// against cannot arise there.
+// reconciliation after a coherent update spreads inference replicas across anchors and tails.
+// With 2 frontend replicas and 4 inference replicas, each of the two steps rolls one inference
+// replica into an anchor and one into a tail. Replica health determines which indices roll first.
 //
-// The inference PodCliqueScalingGroup is scaled to 4 before the update. The frontend standalone has a
-// replicas to minAvailable ratio of 2, which caps the number of anchor bearing steps at 2, so inference
-// rolls 2 indices per step. The completed layout is anchors carrying inference indices {0} and {2} and
-// tails carrying {1} and {3}. Index 2 therefore sits in an anchor, and index 1 in a tail. A later
-// scale-out adds index 4 into a ScaleOut entry, so a tail and a ScaleOut entry are both present.
-//
-// Scaling inference in from 5 to 2 makes the PodCliqueScalingGroup reconciler delete replicas 2, 3 and 4,
-// the highest-numbered ones. The PodGangMap must remove the same indices, wherever they sit, and keep
-// indices 0 and 1. A role-ordered drain would instead remove the tail indices 1 and 3 and the ScaleOut
-// index 4 first and keep anchor index 2, leaving the map recording {0,2} while replicas {0,1} actually
-// exist. The test asserts the map ends at exactly {0,1} and that a further coherent update still converges.
+// Scaling out adds index 4 to a ScaleOut entry. Scaling back to 2 must remove indices 2, 3 and 4
+// wherever they sit. With a high index in an anchor and a low index in a tail, draining by role
+// would discard a surviving replica and leave a deleted replica in the map.
 func Test_PCUS1_ScaleInAfterCoherentUpdateKeepsPodGangMapConsistent(t *testing.T) {
 	tests.Logger.Info("1. Deploy workload-coherent and verify 6 pods")
 	tc, cleanup, _ := setupTest(t, testConfig{
@@ -60,12 +52,18 @@ func Test_PCUS1_ScaleInAfterCoherentUpdateKeepsPodGangMapConsistent(t *testing.T
 	tests.Logger.Info("2. Scale the inference PCSG from 2 to 4 so a coherent update rolls 2 indices per step (10 pods)")
 	tc.ScalePCSGAcrossAllReplicasAndWait(coherentWorkloadName, "inference", 1, 4, 10, 0)
 
+	// The scale helper checks pod phases. Wait for the PCSG to observe all members as ready
+	// so newly created replicas do not get disruption priority during the update.
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		var pcsg grovev1beta1.PodCliqueScalingGroup
+		require.NoError(c, tc.Client.Get(tc.Ctx, types.NamespacedName{
+			Namespace: tc.Namespace, Name: updateutils.PCSGFQN(tc, "inference"),
+		}, &pcsg))
+		assert.Equal(c, int32(4), pcsg.Status.AvailableReplicas)
+	}, tc.Timeout, tc.Interval, "all four inference replicas must be available before the update")
+
 	tests.Logger.Info("3. Trigger a coherent update of both frontend and the inference PCSG")
-	for _, cliqueName := range []string{"frontend", "prefill"} {
-		if err := updateutils.TriggerPodCliqueUpdate(tc, cliqueName); err != nil {
-			t.Fatalf("failed to trigger update of %s: %v", cliqueName, err)
-		}
-	}
+	require.NoError(t, updateutils.TriggerPodCliqueUpdate(tc, "frontend", "prefill"))
 
 	tests.Logger.Info("4. Wait for the coherent update to complete")
 	if err := updateutils.WaitForRollingUpdateComplete(tc, 1); err != nil {
@@ -74,20 +72,28 @@ func Test_PCUS1_ScaleInAfterCoherentUpdateKeepsPodGangMapConsistent(t *testing.T
 	updateutils.AssertUpdateInProgressCleared(tc)
 	updateutils.AssertGenerationHashConverged(tc)
 
-	tests.Logger.Info("5. Verify anchors carry inference indices {0} and {2}, so a high index sits in an anchor")
+	tests.Logger.Info("5. Verify that scale-in must remove an anchor index and preserve a tail index")
 	newHash := updateutils.PCSGenerationHash(t, tc)
 	entries := updateutils.PodGangMapEntries(t, tc, 0)
+	anchors := pcsgIndicesForRole(entries, grovev1beta1.PodGangEntryRoleAnchor, "inference")
+	tails := pcsgIndicesForRole(entries, grovev1beta1.PodGangEntryRoleTail, "inference")
+	require.Equal(t, []int32{0, 1, 2, 3}, allPCSGIndices(entries, "inference"))
+	require.Len(t, anchors, 2)
+	require.Len(t, tails, 2)
+	// Both slices are sorted. Each role must have one survivor and one index to remove.
+	require.ElementsMatch(t, []int32{0, 1}, []int32{anchors[0], tails[0]}, "one anchor and one tail must survive scale-in")
+	require.ElementsMatch(t, []int32{2, 3}, []int32{anchors[1], tails[1]}, "scale-in must remove an index from each role")
 	assertCoherentAnchorCompositions(t, entries, newHash, "inference", []coherentAnchor{
-		{standalone: map[string]int32{"frontend": 1}, pcsgIndices: []int32{0}},
-		{standalone: map[string]int32{"frontend": 1}, pcsgIndices: []int32{2}},
+		{standalone: map[string]int32{"frontend": 1}, pcsgIndices: anchors[:1]},
+		{standalone: map[string]int32{"frontend": 1}, pcsgIndices: anchors[1:]},
 	})
-	assert.Equal(t, []int32{1, 3}, pcsgIndicesForRole(entries, grovev1beta1.PodGangEntryRoleTail, "inference"), "tails must carry inference indices 1 and 3")
 
 	tests.Logger.Info("6. Scale the inference PCSG out from 4 to 5 so a ScaleOut entry carries index 4 (12 pods)")
 	tc.ScalePCSGAcrossAllReplicasAndWait(coherentWorkloadName, "inference", 1, 5, 12, 0)
 	entries = updateutils.PodGangMapEntries(t, tc, 0)
 	assert.Equal(t, []int32{4}, pcsgIndicesForRole(entries, grovev1beta1.PodGangEntryRoleScaleOut, "inference"), "the ScaleOut entry must carry inference index 4")
-	assert.NotEmpty(t, pcsgIndicesForRole(entries, grovev1beta1.PodGangEntryRoleTail, "inference"), "a tail entry must still be present alongside the ScaleOut entry")
+	require.Equal(t, anchors, pcsgIndicesForRole(entries, grovev1beta1.PodGangEntryRoleAnchor, "inference"))
+	require.Equal(t, tails, pcsgIndicesForRole(entries, grovev1beta1.PodGangEntryRoleTail, "inference"))
 
 	tests.Logger.Info("7. Scale the inference PCSG in from 5 to 2, deleting replicas 2, 3 and 4 (6 pods)")
 	tc.ScalePCSGAcrossAllReplicasAndWait(coherentWorkloadName, "inference", 1, 2, 6, 0)
@@ -95,6 +101,8 @@ func Test_PCUS1_ScaleInAfterCoherentUpdateKeepsPodGangMapConsistent(t *testing.T
 	tests.Logger.Info("8. The PodGangMap must record exactly the surviving inference replicas {0,1}")
 	entries = updateutils.PodGangMapEntries(t, tc, 0)
 	assert.Equal(t, []int32{0, 1}, allPCSGIndices(entries, "inference"), "the PodGangMap must record the same replicas the PCSG reconciler kept")
+	assert.Equal(t, anchors[:1], pcsgIndicesForRole(entries, grovev1beta1.PodGangEntryRoleAnchor, "inference"))
+	assert.Equal(t, tails[:1], pcsgIndicesForRole(entries, grovev1beta1.PodGangEntryRoleTail, "inference"))
 
 	tests.Logger.Info("9. A further coherent update still converges over the reconciled layout")
 	prevHash := updateutils.PCSGenerationHash(t, tc)
@@ -111,18 +119,15 @@ func Test_PCUS1_ScaleInAfterCoherentUpdateKeepsPodGangMapConsistent(t *testing.T
 	}
 	updateutils.AssertUpdateInProgressCleared(tc)
 	updateutils.AssertGenerationHashConverged(tc)
-	// The second coherent update changes only the standalone frontend, so it opens a fresh anchor holding
-	// both frontend replicas and no PodCliqueScalingGroup indices, while the pre-existing inference-bearing
-	// anchor keeps index 0 (shedding its frontend pods to the new anchor) and the tail keeps index 1. The
-	// map must reconverge to a single generation with the inference index set still exactly {0,1}.
+	// Only frontend moves to the new anchor. The surviving inference replicas keep their roles.
 	newHash = updateutils.PCSGenerationHash(t, tc)
 	updateutils.AssertPodGangMapSingleGeneration(t, tc)
 	entries = updateutils.PodGangMapEntries(t, tc, 0)
 	assertCoherentAnchorCompositions(t, entries, newHash, "inference", []coherentAnchor{
-		{standalone: map[string]int32{"frontend": 0}, pcsgIndices: []int32{0}},
+		{standalone: map[string]int32{"frontend": 0}, pcsgIndices: anchors[:1]},
 		{standalone: map[string]int32{"frontend": 2}, pcsgIndices: nil},
 	})
-	assert.Equal(t, []int32{1}, newHashTailPCSGIndices(entries, newHash, "inference"), "the tail must keep inference index 1")
+	assert.Equal(t, tails[:1], newHashTailPCSGIndices(entries, newHash, "inference"), "the surviving tail must keep its index")
 	scaleOutEntry := updateutils.RequireSingleEntryByRole(t, entries, grovev1beta1.PodGangEntryRoleScaleOut)
 	assert.Empty(t, scaleOutEntry.PCSGReplicaIndices, "the scale-out entry must carry no inference indices after scaling back in")
 	assert.Equal(t, []int32{0, 1}, allPCSGIndices(entries, "inference"), "the second update must preserve the reconciled inference replicas")

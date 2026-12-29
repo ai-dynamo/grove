@@ -147,7 +147,7 @@ func SetDefaults_PodCliqueControllerConfiguration(obj *PodCliqueControllerConfig
 	}
 }
 
-// SetDefaults_PodCliqueScalingGroupControllerConfiguration sets defaults for the PodCliqueScalignGroupControllerConfiguration.
+// SetDefaults_PodCliqueScalingGroupControllerConfiguration sets defaults for the PodCliqueScalingGroupControllerConfiguration.
 func SetDefaults_PodCliqueScalingGroupControllerConfiguration(obj *PodCliqueScalingGroupControllerConfiguration) {
 	if obj.ConcurrentSyncs == nil {
 		obj.ConcurrentSyncs = ptr.To(5)

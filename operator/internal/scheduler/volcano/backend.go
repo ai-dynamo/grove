@@ -36,7 +36,13 @@ import (
 	volcanov1beta1 "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
 )
 
-const volcanoPodGroupCRDName = "podgroups.scheduling.volcano.sh"
+const (
+	volcanoPodGroupCRDName = "podgroups.scheduling.volcano.sh"
+
+	// reasonVolcanoCapabilityUnavailable is the reason of the event recorded when the installed Volcano does not
+	// provide what the backend needs.
+	reasonVolcanoCapabilityUnavailable = "VolcanoCapabilityUnavailable"
+)
 
 type schedulerBackend struct {
 	client        client.Client
@@ -131,7 +137,7 @@ func recordCapabilityEvent(eventRecorder record.EventRecorder, obj runtime.Objec
 	if obj == nil {
 		return
 	}
-	eventRecorder.Eventf(obj, corev1.EventTypeWarning, "VolcanoCapabilityUnavailable", "%v", err)
+	eventRecorder.Eventf(obj, corev1.EventTypeWarning, reasonVolcanoCapabilityUnavailable, "%v", err)
 }
 
 func (b *schedulerBackend) PreparePod(pod *corev1.Pod) error {

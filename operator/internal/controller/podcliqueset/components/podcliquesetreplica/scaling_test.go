@@ -1038,7 +1038,7 @@ func assertGroveErrorCode(t *testing.T, err error, wantCode grovecorev1beta1.Err
 	t.Helper()
 	require.Error(t, err)
 	var groveErr *groveerr.GroveError
-	require.True(t, errors.As(err, &groveErr))
+	require.ErrorAs(t, err, &groveErr)
 	assert.Equal(t, wantCode, groveErr.Code)
 	assert.Equal(t, component.OperationSync, groveErr.Operation)
 }

@@ -294,10 +294,10 @@ func TestAll(t *testing.T) {
 		},
 	}
 	require.NotNil(t, reg.All())
-	assert.Equal(t, reg.All(), map[string]scheduler.Backend{
+	assert.Equal(t, map[string]scheduler.Backend{
 		"kube": kubeBackend,
 		"kai":  kaiBackend,
-	})
+	}, reg.All())
 }
 
 // TestGetOrDefault tests that empty name falls back to default and non-empty does a direct lookup.
@@ -367,4 +367,13 @@ func TestAllTopologyAware(t *testing.T) {
 		assert.NotNil(t, result)
 		assert.Empty(t, result)
 	})
+}
+
+// TestBackendConstructorsCoverSupportedNames ensures every supported scheduler profile name has a constructor,
+// so a name added to configv1beta1.SupportedSchedulerNames without one fails here and not at operator startup.
+func TestBackendConstructorsCoverSupportedNames(t *testing.T) {
+	for _, name := range configv1beta1.SupportedSchedulerNames {
+		assert.Contains(t, backendConstructors, name, "scheduler profile %q has no constructor in backendConstructors", name)
+	}
+	assert.Len(t, backendConstructors, len(configv1beta1.SupportedSchedulerNames), "backendConstructors has a name that is not in SupportedSchedulerNames")
 }

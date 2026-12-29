@@ -361,18 +361,18 @@ func (v *topologyConstraintsValidator) validateTopologyConstraintImmutability(ol
 	return allErrs
 }
 
-func isAllowedInvalidTopologyConstraintRepair(old, new *grovecorev1beta1.TopologyConstraint) bool {
-	if old == nil || new == nil {
+func isAllowedInvalidTopologyConstraintRepair(oldConstraint, newConstraint *grovecorev1beta1.TopologyConstraint) bool {
+	if oldConstraint == nil || newConstraint == nil {
 		return false
 	}
 	// Legacy objects can only be missing topologyName, because older API versions exposed packDomain, which
 	// converts into pack.required, but not topologyName. A constraint without a required domain is not
 	// considered a repairable legacy shape.
-	return old.TopologyName == "" &&
-		old.RequiredDomain() != "" &&
-		new.TopologyName != "" &&
-		new.RequiredDomain() == old.RequiredDomain() &&
-		new.PreferredDomain() == old.PreferredDomain()
+	return oldConstraint.TopologyName == "" &&
+		oldConstraint.RequiredDomain() != "" &&
+		newConstraint.TopologyName != "" &&
+		newConstraint.RequiredDomain() == oldConstraint.RequiredDomain() &&
+		newConstraint.PreferredDomain() == oldConstraint.PreferredDomain()
 }
 
 func hasRepairableLegacyTopologyConstraint(pcs *grovecorev1beta1.PodCliqueSet) bool {
@@ -399,37 +399,37 @@ func hasRepairableLegacyTopologyConstraint(pcs *grovecorev1beta1.PodCliqueSet) b
 }
 
 // constraintChanged checks if two topology constraints are different, considering nil values.
-func constraintChanged(old, new *grovecorev1beta1.TopologyConstraint) bool {
-	if old == nil && new == nil {
+func constraintChanged(oldConstraint, newConstraint *grovecorev1beta1.TopologyConstraint) bool {
+	if oldConstraint == nil && newConstraint == nil {
 		return false
 	}
-	if old == nil || new == nil {
+	if oldConstraint == nil || newConstraint == nil {
 		return true
 	}
-	return old.TopologyName != new.TopologyName ||
-		old.RequiredDomain() != new.RequiredDomain() ||
-		old.PreferredDomain() != new.PreferredDomain()
+	return oldConstraint.TopologyName != newConstraint.TopologyName ||
+		oldConstraint.RequiredDomain() != newConstraint.RequiredDomain() ||
+		oldConstraint.PreferredDomain() != newConstraint.PreferredDomain()
 }
 
 // constraintChangeMsg generates a specific error message based on the type of change.
-func constraintChangeMsg(kind, name string, old, new *grovecorev1beta1.TopologyConstraint) string {
+func constraintChangeMsg(kind, name string, oldConstraint, newConstraint *grovecorev1beta1.TopologyConstraint) string {
 	identifier := ""
 	if name != "" {
 		identifier = fmt.Sprintf(" '%s'", name)
 	}
 
-	if old == nil {
+	if oldConstraint == nil {
 		return fmt.Sprintf("%s%s topology constraint cannot be added after creation", kind, identifier)
 	}
-	if new == nil {
+	if newConstraint == nil {
 		return fmt.Sprintf("%s%s topology constraint cannot be removed after creation", kind, identifier)
 	}
-	if old.TopologyName != new.TopologyName {
+	if oldConstraint.TopologyName != newConstraint.TopologyName {
 		return fmt.Sprintf("%s%s topology constraint topologyName cannot be changed from '%s' to '%s'",
-			kind, identifier, old.TopologyName, new.TopologyName)
+			kind, identifier, oldConstraint.TopologyName, newConstraint.TopologyName)
 	}
 	return fmt.Sprintf("%s%s topology constraint cannot be changed from required=%q preferred=%q to required=%q preferred=%q",
-		kind, identifier, old.RequiredDomain(), old.PreferredDomain(), new.RequiredDomain(), new.PreferredDomain())
+		kind, identifier, oldConstraint.RequiredDomain(), oldConstraint.PreferredDomain(), newConstraint.RequiredDomain(), newConstraint.PreferredDomain())
 }
 
 func forEachTopologyConstraint(pcs *grovecorev1beta1.PodCliqueSet, fn func(*grovecorev1beta1.TopologyConstraint, *field.Path)) {

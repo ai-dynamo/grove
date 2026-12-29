@@ -193,5 +193,5 @@ func TestInitializeCLIOptions(t *testing.T) {
 	config, err := InitializeCLIOptions()
 
 	require.NoError(t, err, "InitializeCLIOptions should not return an error")
-	assert.Equal(t, 0, len(config.podCliques), "podCliques slice should be empty initially")
+	assert.Empty(t, config.podCliques, "podCliques slice should be empty initially")
 }

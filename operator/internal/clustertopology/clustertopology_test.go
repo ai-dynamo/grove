@@ -271,7 +271,8 @@ func TestGetClusterTopologyLevels(t *testing.T) {
 			if test.expectError {
 				require.Error(t, err)
 				if test.expectedErrorType != nil {
-					assert.IsType(t, test.expectedErrorType, err)
+					var statusErr *apierrors.StatusError
+					assert.ErrorAs(t, err, &statusErr)
 				}
 				assert.Nil(t, topologLevels)
 			} else {

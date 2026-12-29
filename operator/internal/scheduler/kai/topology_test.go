@@ -16,7 +16,6 @@ package kai
 
 import (
 	"context"
-	"errors"
 	"testing"
 
 	apicommonconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
@@ -215,7 +214,7 @@ func TestSyncTopologyErrors(t *testing.T) {
 
 			err := b.SyncTopology(context.Background(), cl, ct)
 			assert.Error(t, err)
-			assert.True(t, errors.Is(err, injectedErr))
+			assert.ErrorIs(t, err, injectedErr)
 		})
 	}
 }
@@ -319,7 +318,7 @@ func TestCheckTopologyDriftErrors(t *testing.T) {
 			}
 			_, _, _, err := b.CheckTopologyDrift(context.Background(), ct, ref)
 			assert.Error(t, err)
-			assert.True(t, errors.Is(err, injectedErr))
+			assert.ErrorIs(t, err, injectedErr)
 		})
 	}
 }

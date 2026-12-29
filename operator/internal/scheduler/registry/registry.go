@@ -98,31 +98,54 @@ func (r *registry) AllTopologyAware() map[string]scheduler.TopologyAwareBackend 
 	return result
 }
 
+// backendArgs carries what a backend constructor may need.
+type backendArgs struct {
+	client        client.Client
+	scheme        *runtime.Scheme
+	eventRecorder record.EventRecorder
+	// config is the whole scheduler configuration, for backends that depend on another profile.
+	config  configv1beta1.SchedulerConfiguration
+	profile configv1beta1.SchedulerProfile
+}
+
+type backendConstructor func(args backendArgs) scheduler.Backend
+
+// backendConstructors maps each supported scheduler profile name to its constructor. Every name in
+// configv1beta1.SupportedSchedulerNames must have an entry here; a test enforces it.
+var backendConstructors = map[configv1beta1.SchedulerName]backendConstructor{
+	configv1beta1.SchedulerNameKube: func(a backendArgs) scheduler.Backend {
+		return kube.New(a.client, a.scheme, a.eventRecorder, a.profile)
+	},
+	configv1beta1.SchedulerNameKai: func(a backendArgs) scheduler.Backend {
+		return kai.New(a.client, a.scheme, a.eventRecorder, a.profile)
+	},
+	configv1beta1.SchedulerNameKueue: func(a backendArgs) scheduler.Backend {
+		return kueue.New(a.client, a.scheme, a.eventRecorder, a.profile)
+	},
+	configv1beta1.SchedulerNameVolcano: func(a backendArgs) scheduler.Backend {
+		return volcano.New(a.client, a.scheme, a.eventRecorder, a.profile)
+	},
+	configv1beta1.SchedulerNameLPX: newLPXBackend,
+}
+
+// newLPXBackend builds the LPX backend, with a KAI backend to fall back on when a KAI profile is configured.
+func newLPXBackend(a backendArgs) scheduler.Backend {
+	var kaiBackend scheduler.Backend
+	kaiProfileIndex := slices.IndexFunc(a.config.Profiles, func(p configv1beta1.SchedulerProfile) bool { return p.Name == configv1beta1.SchedulerNameKai })
+	if kaiProfileIndex != -1 {
+		kaiBackend = kai.New(a.client, a.scheme, a.eventRecorder, a.config.Profiles[kaiProfileIndex])
+	}
+	return lpx.New(a.client, a.profile, kaiBackend)
+}
+
 // newSchedulerBackend creates and initializes a Backend for the given profile.
-// NOTE: For any newly supported backend, add a case for it in the switch statement.
+// NOTE: For any newly supported backend, add its constructor to backendConstructors.
 func newSchedulerBackend(cfg configv1beta1.SchedulerConfiguration, cl, directClient client.Client, scheme *runtime.Scheme, rec record.EventRecorder, p configv1beta1.SchedulerProfile) (scheduler.Backend, error) {
-	var b scheduler.Backend
-	switch p.Name {
-	case configv1beta1.SchedulerNameKube:
-		b = kube.New(cl, scheme, rec, p)
-	case configv1beta1.SchedulerNameKai:
-		b = kai.New(cl, scheme, rec, p)
-	case configv1beta1.SchedulerNameKueue:
-		b = kueue.New(cl, scheme, rec, p)
-	case configv1beta1.SchedulerNameVolcano:
-		b = volcano.New(cl, scheme, rec, p)
-	case configv1beta1.SchedulerNameLPX:
-		var kaiBackend scheduler.Backend
-
-		kaiProfileIndex := slices.IndexFunc(cfg.Profiles, func(p configv1beta1.SchedulerProfile) bool { return p.Name == configv1beta1.SchedulerNameKai })
-		if kaiProfileIndex != -1 {
-			kaiBackend = kai.New(cl, scheme, rec, cfg.Profiles[kaiProfileIndex])
-		}
-
-		b = lpx.New(cl, p, kaiBackend)
-	default:
+	newBackend, ok := backendConstructors[p.Name]
+	if !ok {
 		return nil, fmt.Errorf("scheduler profile %q is not supported", p.Name)
 	}
+	b := newBackend(backendArgs{client: cl, scheme: scheme, eventRecorder: rec, config: cfg, profile: p})
 	if err := b.Init(directClient); err != nil {
 		return nil, err
 	}
