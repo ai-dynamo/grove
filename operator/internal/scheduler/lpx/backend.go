@@ -114,18 +114,18 @@ func (b *schedulerBackend) PreparePod(pod *corev1.Pod) error {
 // ValidatePodCliqueSet runs LPX-specific validations on the PodCliqueSet as well as any fallback backend validations, if necessary.
 func (b *schedulerBackend) ValidatePodCliqueSet(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, opts ...scheduler.ValidateOption) error {
 	if pcs.Spec.Template.TopologyConstraint != nil {
-		return errTopologyConstraintsUnsupported
+		return fmt.Errorf("PodCliqueSet template: %w", errTopologyConstraintsUnsupported)
 	}
 
 	for _, clique := range pcs.Spec.Template.Cliques {
 		if clique.TopologyConstraint != nil {
-			return errTopologyConstraintsUnsupported
+			return fmt.Errorf("PodClique %q: %w", clique.Name, errTopologyConstraintsUnsupported)
 		}
 	}
 
 	for _, scalingGroup := range pcs.Spec.Template.PodCliqueScalingGroupConfigs {
 		if scalingGroup.TopologyConstraint != nil {
-			return errTopologyConstraintsUnsupported
+			return fmt.Errorf("PodCliqueScalingGroup %q: %w", scalingGroup.Name, errTopologyConstraintsUnsupported)
 		}
 	}
 

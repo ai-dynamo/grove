@@ -24,6 +24,7 @@ import (
 	"time"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
+	apicommonconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
 	configv1beta1 "github.com/ai-dynamo/grove/operator/api/config/v1beta1"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	"github.com/ai-dynamo/grove/operator/internal/podgangmigrator"
@@ -300,9 +301,10 @@ func TestBackend_SyncPodGang_IncompletePodGangMapPreservesReplicaPodGroupWithout
 		Spec: kaischedulingv2alpha2.PodGroupSpec{Queue: "preserve-me"},
 	}
 
-	cl := testutils.NewTestClientBuilder().WithObjects(pcs, pgm, podGang, existing).Build()
+	cl := testutils.NewTestClientBuilder().WithObjects(pcs, pgm, podGang).Build()
 	b := New(cl, cl.Scheme(), record.NewFakeRecorder(10), configv1beta1.SchedulerProfile{Name: configv1beta1.SchedulerNameKai})
 	initTestBackend(t, b, cl)
+	require.NoError(t, cl.Create(t.Context(), existing))
 
 	err := b.SyncPodGang(context.Background(), podGang)
 	assert.True(t, apierrors.IsNotFound(err))
@@ -454,9 +456,10 @@ func TestBackend_SyncPodGang_DeletesScaledInReplicaPodGroupBeforeFinalizerRemova
 	podGang := terminatingPodGang(pcs)
 	podGang.Labels[apicommon.LabelPodCliqueSetReplicaIndex] = "1"
 	replicaPodGroup := ownedReplicaPodGroup(pcs, 1)
-	cl := testutils.NewTestClientBuilder().WithObjects(pcs, podGang, replicaPodGroup).Build()
+	cl := testutils.NewTestClientBuilder().WithObjects(pcs, podGang).Build()
 	b := New(cl, cl.Scheme(), record.NewFakeRecorder(10), configv1beta1.SchedulerProfile{Name: configv1beta1.SchedulerNameKai})
 	initTestBackend(t, b, cl)
+	require.NoError(t, cl.Create(t.Context(), replicaPodGroup))
 
 	require.NoError(t, b.SyncPodGang(context.Background(), podGang))
 	assert.True(t, apierrors.IsNotFound(cl.Get(context.Background(), client.ObjectKeyFromObject(replicaPodGroup), &kaischedulingv2alpha2.PodGroup{})))
@@ -472,9 +475,10 @@ func TestBackend_SyncPodGang_HoldsScaledInReplicaPodGroupWhileActivePodsRemain(t
 	replicaPodGroup := ownedReplicaPodGroup(pcs, 1)
 	pod := legacyPodGangPod(pcs, podGang, "worker")
 	pod.Labels[apicommon.LabelPodCliqueSetReplicaIndex] = "1"
-	cl := testutils.NewTestClientBuilder().WithObjects(pcs, podGang, replicaPodGroup, pod).Build()
+	cl := testutils.NewTestClientBuilder().WithObjects(pcs, podGang, pod).Build()
 	b := New(cl, cl.Scheme(), record.NewFakeRecorder(10), configv1beta1.SchedulerProfile{Name: configv1beta1.SchedulerNameKai})
 	initTestBackend(t, b, cl)
+	require.NoError(t, cl.Create(t.Context(), replicaPodGroup))
 
 	require.ErrorContains(t, b.SyncPodGang(context.Background(), podGang), "waiting for 1 Pods")
 	require.NoError(t, cl.Get(context.Background(), client.ObjectKeyFromObject(replicaPodGroup), &kaischedulingv2alpha2.PodGroup{}))
@@ -491,9 +495,10 @@ func TestBackend_SyncPodGang_KeepsReplicaPodGroupForRetainedSparseReplica(t *tes
 	podGang := terminatingPodGang(pcs)
 	podGang.Labels[apicommon.LabelPodCliqueSetReplicaIndex] = "1"
 	replicaPodGroup := ownedReplicaPodGroup(pcs, 1)
-	cl := testutils.NewTestClientBuilder().WithObjects(pcs, podGang, replicaPodGroup).Build()
+	cl := testutils.NewTestClientBuilder().WithObjects(pcs, podGang).Build()
 	b := New(cl, cl.Scheme(), record.NewFakeRecorder(10), configv1beta1.SchedulerProfile{Name: configv1beta1.SchedulerNameKai})
 	initTestBackend(t, b, cl)
+	require.NoError(t, cl.Create(t.Context(), replicaPodGroup))
 
 	require.ErrorContains(t, b.SyncPodGang(context.Background(), podGang), "get PodGangMap")
 	require.NoError(t, cl.Get(context.Background(), client.ObjectKeyFromObject(replicaPodGroup), &kaischedulingv2alpha2.PodGroup{}))
@@ -1341,4 +1346,51 @@ func TestBackend_InvalidPreemptibility(t *testing.T) {
 	assert.Empty(t, podGroup.Spec.Preemptibility)
 	require.Len(t, recorder.Events, 1)
 	assert.Contains(t, <-recorder.Events, "Warning InvalidKAIPreemptibility")
+}
+
+func TestGetTopologyName(t *testing.T) {
+	tests := []struct {
+		name        string
+		annotations map[string]string
+		want        string
+	}{
+		{
+			name:        "Grove annotation",
+			annotations: map[string]string{apicommonconstants.AnnotationTopologyName: "grove-topology"},
+			want:        "grove-topology",
+		},
+		{
+			name:        "legacy KAI annotation",
+			annotations: map[string]string{annotationKeyTopology: "kai-topology"},
+			want:        "kai-topology",
+		},
+		{
+			name: "both set prefers Grove annotation",
+			annotations: map[string]string{
+				apicommonconstants.AnnotationTopologyName: "grove-topology",
+				annotationKeyTopology:                     "kai-topology",
+			},
+			want: "grove-topology",
+		},
+		{
+			name: "neither set with nil annotations",
+			want: "",
+		},
+		{
+			name:        "neither set with non-nil annotations",
+			annotations: map[string]string{"other": "value"},
+			want:        "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			podGang := &groveschedulerv1alpha1.PodGang{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: tt.annotations,
+				},
+			}
+			assert.Equal(t, tt.want, getTopologyName(podGang))
+		})
+	}
 }

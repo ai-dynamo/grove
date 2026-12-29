@@ -45,7 +45,7 @@ type Handler struct {
 	reconcilerServiceAccountUserName string
 }
 
-// NewHandler creates a new handler for the auhtorizer webhook.
+// NewHandler creates a new handler for the authorizer webhook.
 func NewHandler(mgr manager.Manager, config groveconfigv1beta1.AuthorizerConfig, reconcilerServiceAccountUserName string) *Handler {
 	return &Handler{
 		config:                           config,

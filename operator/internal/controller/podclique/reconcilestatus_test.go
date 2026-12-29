@@ -525,7 +525,7 @@ func TestMutateCurrentHashesDoesNotAdvanceWhenTemplateHashIsStale(t *testing.T) 
 	err := mutateCurrentHashes(logr.Discard(), pcs, pclq)
 
 	require.NoError(t, err)
-	assert.Equal(t, "", *pclq.Status.CurrentPodTemplateHash)
+	assert.Empty(t, *pclq.Status.CurrentPodTemplateHash)
 	assert.Equal(t, "old-generation-hash", *pclq.Status.CurrentPodCliqueSetGenerationHash)
 }
 
