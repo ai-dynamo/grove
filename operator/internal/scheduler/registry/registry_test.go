@@ -160,6 +160,21 @@ func TestNewRegistry(t *testing.T) {
 		assert.Nil(t, reg)
 	})
 
+	t.Run("kueue profile with an invalid underlyingSchedulerName", func(t *testing.T) {
+		cl := testutils.CreateDefaultFakeClient(nil)
+		cfg := configv1beta1.SchedulerConfiguration{
+			Profiles: []configv1beta1.SchedulerProfile{
+				{Name: configv1beta1.SchedulerNameKube},
+				{Name: configv1beta1.SchedulerNameKueue, Config: &runtime.RawExtension{Raw: []byte(`{"underlyingSchedulerName":"Bad Scheduler"}`)}},
+			},
+			DefaultProfileName: string(configv1beta1.SchedulerNameKube),
+		}
+		reg, err := New(cl, cl, cl.Scheme(), record.NewFakeRecorder(10), cfg)
+		require.ErrorContains(t, err, "failed to initialize kueue backend")
+		require.ErrorContains(t, err, "config.underlyingSchedulerName")
+		assert.Nil(t, reg)
+	})
+
 	t.Run("kai scheduler name must not collide with another backend", func(t *testing.T) {
 		cl := testutils.CreateDefaultFakeClient(nil)
 		cfg := configv1beta1.SchedulerConfiguration{

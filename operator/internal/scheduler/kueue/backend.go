@@ -38,6 +38,8 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	utilvalidation "k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -117,12 +119,16 @@ func (b *schedulerBackend) Init(directClient client.Client) error {
 		return nil
 	}
 	// Unknown fields are rejected so that a misspelled option does not silently fall back to a default.
+	var cfg configv1beta1.KueueSchedulerConfiguration
 	dec := json.NewDecoder(bytes.NewReader(b.profile.Config.Raw))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&b.config); err != nil {
+	if err := dec.Decode(&cfg); err != nil {
 		return fmt.Errorf("invalid kueue scheduler config: %w", err)
 	}
-	b.config = withDefaults(b.config)
+	if err := validateConfiguration(cfg, field.NewPath("config")).ToAggregate(); err != nil {
+		return err
+	}
+	b.config = withDefaults(cfg)
 	return nil
 }
 
@@ -710,6 +716,17 @@ func (b *schedulerBackend) ValidatePodCliqueScale(_ context.Context, oldReplicas
 		return nil
 	}
 	return fmt.Errorf("kueue backend does not support scaling a PodClique (%d -> %d) because its Kueue Workload podSets are fixed when the PodGang is created and are never updated; scale the PodCliqueScalingGroup that owns it instead", oldReplicas, newReplicas)
+}
+
+// validateConfiguration validates the options set in a KueueSchedulerConfiguration.
+func validateConfiguration(cfg configv1beta1.KueueSchedulerConfiguration, fldPath *field.Path) field.ErrorList {
+	allErrs := field.ErrorList{}
+	if cfg.UnderlyingSchedulerName != "" {
+		for _, msg := range utilvalidation.IsDNS1123Subdomain(cfg.UnderlyingSchedulerName) {
+			allErrs = append(allErrs, field.Invalid(fldPath.Child("underlyingSchedulerName"), cfg.UnderlyingSchedulerName, msg))
+		}
+	}
+	return allErrs
 }
 
 func defaultConfig() configv1beta1.KueueSchedulerConfiguration {
