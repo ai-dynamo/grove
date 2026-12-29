@@ -148,7 +148,7 @@ func DeleteResourceClaim(ctx context.Context, cl client.Client, name, namespace 
 }
 
 // EnsureResourceClaims creates ResourceClaims for a list of ResourceSharer entries
-// at a given level. It resolves each ref, generates the deterministic name, and creates the RC.
+// in the given scope. It resolves each ref and generates the deterministic claim name.
 // Errors are collected and returned as a single aggregated error.
 func EnsureResourceClaims(
 	ctx context.Context,
@@ -159,15 +159,12 @@ func EnsureResourceClaims(
 	labels map[string]string,
 	owner metav1.Object,
 	scheme *runtime.Scheme,
-	replicaIndex *int, // nil for AllReplicas scope; set for PerReplica scope filtering
+	scope Scope,
 ) error {
 	var errs []error
 	for i, s := range resourceSharers {
 		base := s.GetBase()
-		if replicaIndex == nil && base.Scope != grovecorev1beta1.ResourceSharingScopeAllReplicas {
-			continue
-		}
-		if replicaIndex != nil && base.Scope != grovecorev1beta1.ResourceSharingScopePerReplica {
+		if !scope.selects(base) {
 			continue
 		}
 
@@ -177,7 +174,7 @@ func EnsureResourceClaims(
 			continue
 		}
 
-		rcName := RCName(ownerName, base, replicaIndex)
+		rcName := scope.claimName(ownerName, base)
 
 		if err := EnsureResourceClaim(ctx, cl, rcName, namespace, spec, labels, owner, scheme); err != nil {
 			errs = append(errs, fmt.Errorf("RC %q: %w", rcName, err))
@@ -196,15 +193,6 @@ func ResourceClaimLabels(pcsName string) map[string]string {
 	return labels
 }
 
-// RCName returns the deterministic ResourceClaim name for a given base ref and optional replica index.
-// Callers must ensure replicaIndex is non-nil when base.Scope is PerReplica.
-func RCName(ownerName string, base *grovecorev1beta1.ResourceSharingSpec, replicaIndex *int) string {
-	if base.Scope == grovecorev1beta1.ResourceSharingScopeAllReplicas {
-		return AllReplicasRCName(ownerName, base.Name)
-	}
-	return PerReplicaRCName(ownerName, *replicaIndex, base.Name)
-}
-
 // InjectResourceClaimRefs appends ResourceClaim references to a PodSpec for entries
 // that match the given scope and filter. It adds both the pod-level claim
 // (spec.resourceClaims) and the container-level claim reference
@@ -218,7 +206,7 @@ func InjectResourceClaimRefs(
 	podSpec *corev1.PodSpec,
 	ownerName string,
 	resourceSharers []ResourceSharer,
-	replicaIndex *int, // nil = inject AllReplicas-scope RCs; non-nil = inject PerReplica for this replica
+	scope Scope,
 	matchNames ...string,
 ) {
 	for _, s := range resourceSharers {
@@ -227,14 +215,11 @@ func InjectResourceClaimRefs(
 		}
 
 		base := s.GetBase()
-		if replicaIndex == nil && base.Scope != grovecorev1beta1.ResourceSharingScopeAllReplicas {
-			continue
-		}
-		if replicaIndex != nil && base.Scope != grovecorev1beta1.ResourceSharingScopePerReplica {
+		if !scope.selects(base) {
 			continue
 		}
 
-		rcName := RCName(ownerName, base, replicaIndex)
+		rcName := scope.claimName(ownerName, base)
 
 		podSpec.ResourceClaims = append(podSpec.ResourceClaims, corev1.PodResourceClaim{
 			Name:              rcName,
@@ -288,13 +273,14 @@ func DeletePerReplicaRCs(
 	resourceSharers []ResourceSharer,
 	replicaIndex int,
 ) error {
+	scope := PerReplica(replicaIndex)
 	var errs []error
 	for _, s := range resourceSharers {
 		base := s.GetBase()
-		if base.Scope != grovecorev1beta1.ResourceSharingScopePerReplica {
+		if !scope.selects(base) {
 			continue
 		}
-		rcName := PerReplicaRCName(ownerName, replicaIndex, base.Name)
+		rcName := scope.claimName(ownerName, base)
 		if err := DeleteResourceClaim(ctx, cl, rcName, namespace); err != nil {
 			errs = append(errs, fmt.Errorf("delete RC %q: %w", rcName, err))
 		}

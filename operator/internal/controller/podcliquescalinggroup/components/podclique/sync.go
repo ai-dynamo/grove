@@ -587,7 +587,7 @@ func (r _resource) ensurePCSGAllReplicasRCs(ctx context.Context, ss *syncSnapsho
 		ss.pcs.Spec.Template.ResourceClaimTemplates,
 		labels,
 		ss.pcsg, r.scheme,
-		nil,
+		resourceclaim.AllReplicas(),
 	); err != nil {
 		return groveerr.WrapError(err,
 			errCodeSyncPCSGResourceClaim,
@@ -600,9 +600,8 @@ func (r _resource) ensurePCSGAllReplicasRCs(ctx context.Context, ss *syncSnapsho
 
 func (r _resource) ensurePCSGPerReplicaRCs(ctx context.Context, ss *syncSnapshot, resourceSharers []resourceclaim.ResourceSharer, labels map[string]string) error {
 	for pcsgReplicaIndex := range int(ss.pcsg.Spec.Replicas) {
-		repIdx := pcsgReplicaIndex
 		replicaLabels := maps.Clone(labels)
-		replicaLabels[apicommon.LabelPodCliqueScalingGroupReplicaIndex] = strconv.Itoa(repIdx)
+		replicaLabels[apicommon.LabelPodCliqueScalingGroupReplicaIndex] = strconv.Itoa(pcsgReplicaIndex)
 		if err := resourceclaim.EnsureResourceClaims(
 			ctx, r.client,
 			ss.pcsg.Name, ss.pcsg.Namespace,
@@ -610,7 +609,7 @@ func (r _resource) ensurePCSGPerReplicaRCs(ctx context.Context, ss *syncSnapshot
 			ss.pcs.Spec.Template.ResourceClaimTemplates,
 			replicaLabels,
 			ss.pcsg, r.scheme,
-			&repIdx,
+			resourceclaim.PerReplica(pcsgReplicaIndex),
 		); err != nil {
 			return groveerr.WrapError(err,
 				errCodeSyncPCSGResourceClaim,
