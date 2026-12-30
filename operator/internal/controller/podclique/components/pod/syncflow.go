@@ -279,6 +279,11 @@ func (r _resource) runSyncFlow(ctx context.Context, logger logr.Logger, ss *sync
 		}
 	}
 
+	if !result.hasErrors() {
+		if err := r.reconcileSidecarUpdate(ctx, ss); err != nil {
+			result.recordError(err)
+		}
+	}
 	skippedScheduleGatedPods, err := r.checkAndRemovePodSchedulingGates(ctx, logger, ss)
 	if err != nil {
 		result.recordError(err)
