@@ -20,9 +20,13 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/ai-dynamo/grove/operator/api/common/constants"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 
+	groveschedulerv1alpha1 "github.com/ai-dynamo/grove/scheduler/api/core/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -53,6 +57,57 @@ func effectiveQueueFromAnnotations(annotations map[string]string) string {
 	return queue
 }
 
+// queueForPodGang returns the effective Volcano queue for the PodGang.
+// The PodGang mirrors the PodCliqueSet metadata annotations, so a queue set there is read from
+// the PodGang directly. A queue set only on the PodClique templates is not mirrored onto the
+// PodGang, so it is resolved from the controlling PodCliqueSet the same way the validating
+// webhook resolves it. Without either, the queue defaults to "default".
+//
+// Unlike the kai backend, which returns an error when the controlling PodCliqueSet is missing or
+// cannot be read, a PodGang that is not controlled by a PodCliqueSet, whose PodCliqueSet is not
+// found, or whose PodCliqueSet has a different UID deliberately resolves to "default". This keeps
+// the existing volcano fallback and avoids retrying forever on an orphaned PodGang. Other read
+// errors are returned so the sync is retried.
+func queueForPodGang(ctx context.Context, k8sClient client.Reader, podGang *groveschedulerv1alpha1.PodGang) (string, error) {
+	if queue := strings.TrimSpace(podGang.Annotations[QueueAnnotationKey]); queue != "" {
+		return queue, nil
+	}
+	owner := metav1.GetControllerOf(podGang)
+	if owner == nil || owner.Kind != constants.KindPodCliqueSet ||
+		schema.FromAPIVersionAndKind(owner.APIVersion, owner.Kind).Group != grovecorev1beta1.SchemeGroupVersion.Group {
+		return DefaultQueue, nil
+	}
+	pcs := &grovecorev1beta1.PodCliqueSet{}
+	if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: podGang.Namespace, Name: owner.Name}, pcs); err != nil {
+		if apierrors.IsNotFound(err) {
+			return DefaultQueue, nil
+		}
+		return "", fmt.Errorf("failed to get PodCliqueSet %s/%s to resolve the volcano queue: %w", podGang.Namespace, owner.Name, err)
+	}
+	if pcs.UID != owner.UID {
+		return DefaultQueue, nil
+	}
+	return queueForPodCliqueSet(pcs), nil
+}
+
+// queueForPodCliqueSet returns the effective Volcano queue for the PodCliqueSet. The validating
+// webhook guarantees that every PodClique resolves to the same queue, so the first queue found on
+// the PodCliqueSet metadata or on a PodClique template is the effective queue.
+func queueForPodCliqueSet(pcs *grovecorev1beta1.PodCliqueSet) string {
+	if queue := strings.TrimSpace(pcs.Annotations[QueueAnnotationKey]); queue != "" {
+		return queue
+	}
+	for _, cliqueTemplateSpec := range pcs.Spec.Template.Cliques {
+		if cliqueTemplateSpec == nil {
+			continue
+		}
+		if queue := strings.TrimSpace(cliqueTemplateSpec.Annotations[QueueAnnotationKey]); queue != "" {
+			return queue
+		}
+	}
+	return DefaultQueue
+}
+
 // resolvePodCliqueQueue returns the effective queue after applying the
 // global object queue value and the clique-local queue value.
 // If both queue values are set, they must match.
@@ -76,16 +131,40 @@ func validateQueueName(queue string) []string {
 	return validation.IsDNS1123Subdomain(queue)
 }
 
-func validateQueueAnnotations(ctx context.Context, k8sClient client.Reader, pcs *grovecorev1beta1.PodCliqueSet) error {
+// validateQueueAnnotations validates the Volcano queue annotations of the PodCliqueSet and, when the workload
+// is new or moves to another queue, that the resolved queue exists and is Open. oldPCS is nil on create.
+//
+// On update, PodGroups the workload already has stay in their queue, so the queue's state only matters when
+// the resolved queue changes. Checking it on every update would reject scaling down, editing or removing the
+// finalizer of a PodCliqueSet whose queue an admin has closed or deleted, leaving it stuck in Terminating.
+func validateQueueAnnotations(ctx context.Context, k8sClient client.Reader, pcs, oldPCS *grovecorev1beta1.PodCliqueSet) error {
+	queue, err := resolvePodCliqueSetQueue(pcs)
+	if err != nil {
+		return err
+	}
+	if oldPCS != nil {
+		if !pcs.DeletionTimestamp.IsZero() {
+			return nil
+		}
+		if oldQueue, err := resolvePodCliqueSetQueue(oldPCS); err == nil && oldQueue == queue {
+			return nil
+		}
+	}
+	return validateQueueExistsAndIsOpen(ctx, k8sClient, queue)
+}
+
+// resolvePodCliqueSetQueue validates the queue annotations of the PodCliqueSet and its PodClique templates and
+// returns the queue they resolve to.
+func resolvePodCliqueSetQueue(pcs *grovecorev1beta1.PodCliqueSet) (string, error) {
 	var errs []error
 	pcsQueue := strings.TrimSpace(pcs.Annotations[QueueAnnotationKey])
 	if pcsQueue != "" {
 		if msgs := validateQueueName(pcsQueue); len(msgs) > 0 {
-			return fmt.Errorf("metadata.annotations[%s]: %s", QueueAnnotationKey, strings.Join(msgs, "; "))
+			return "", fmt.Errorf("metadata.annotations[%s]: %s", QueueAnnotationKey, strings.Join(msgs, "; "))
 		}
 	}
 	if len(pcs.Spec.Template.Cliques) == 0 {
-		return validateQueueExistsAndIsOpen(ctx, k8sClient, effectiveQueueFromAnnotations(pcs.Annotations))
+		return effectiveQueueFromAnnotations(pcs.Annotations), nil
 	}
 
 	var resolvedQueue string
@@ -112,9 +191,9 @@ func validateQueueAnnotations(ctx context.Context, k8sClient client.Reader, pcs 
 	}
 
 	if len(errs) > 0 {
-		return utilerrors.NewAggregate(errs)
+		return "", utilerrors.NewAggregate(errs)
 	}
-	return validateQueueExistsAndIsOpen(ctx, k8sClient, resolvedQueue)
+	return resolvedQueue, nil
 }
 
 // validateQueueExistsAndIsOpen verifies that the resolved Volcano queue exists

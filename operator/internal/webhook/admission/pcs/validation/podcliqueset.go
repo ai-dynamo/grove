@@ -735,8 +735,10 @@ func (v *pcsValidator) validatePodSpec(spec corev1.PodSpec, fldPath *field.Path)
 	allErrs := field.ErrorList{}
 	var warnings []string
 
-	if !utils.IsEmptyStringType(spec.RestartPolicy) {
-		warnings = append(warnings, "restartPolicy will be ignored, it will be set to Always")
+	// The defaulting webhook sets an empty restartPolicy to Always and keeps any other value.
+	if !utils.IsEmptyStringType(spec.RestartPolicy) && spec.RestartPolicy != corev1.RestartPolicyAlways {
+		warnings = append(warnings, fmt.Sprintf("%s: with %s, a Pod whose containers exit can reach phase Succeeded or Failed. Grove deletes and replaces such a Pod",
+			fldPath.Child("restartPolicy"), spec.RestartPolicy))
 	}
 
 	specFldPath := fldPath.Child("spec")
@@ -885,6 +887,45 @@ func (v *pcsValidator) validatePodCliqueScalingGroupConfigsUpdate(oldPCS *grovec
 	}
 
 	return allErrs
+}
+
+// templateReplicasChangeWarnings returns one warning per clique or scaling group, matched by name, whose replicas
+// under spec.template changed. Controllers preserve the replicas of existing PodCliques and PodCliqueScalingGroups,
+// so such a change only affects children created afterward.
+// TODO(omerap12): consolidate all warning and error functions under validate()
+func (v *pcsValidator) templateReplicasChangeWarnings(oldPCS *grovecorev1beta1.PodCliqueSet) []string {
+	var warnings []string
+	fldPath := field.NewPath("spec", "template")
+
+	oldCliqueReplicas := make(map[string]int32, len(oldPCS.Spec.Template.Cliques))
+	for _, clique := range oldPCS.Spec.Template.Cliques {
+		if clique != nil {
+			oldCliqueReplicas[clique.Name] = clique.Spec.Replicas
+		}
+	}
+	for _, clique := range v.pcs.Spec.Template.Cliques {
+		if clique == nil {
+			continue
+		}
+		if oldReplicas, ok := oldCliqueReplicas[clique.Name]; ok && oldReplicas != clique.Spec.Replicas {
+			warnings = append(warnings, fmt.Sprintf("%s changed from %d to %d: the new value applies only to PodCliques created from now on; existing ones must be scaled directly with kubectl scale pclq",
+				fldPath.Child("cliques").Key(clique.Name).Child("spec", "replicas"), oldReplicas, clique.Spec.Replicas))
+		}
+	}
+
+	// Replicas defaults to 1 for a PodCliqueScalingGroupConfig.
+	oldPCSGReplicas := lo.SliceToMap(oldPCS.Spec.Template.PodCliqueScalingGroupConfigs, func(config grovecorev1beta1.PodCliqueScalingGroupConfig) (string, int32) {
+		return config.Name, ptr.Deref(config.Replicas, 1)
+	})
+	for _, config := range v.pcs.Spec.Template.PodCliqueScalingGroupConfigs {
+		newReplicas := ptr.Deref(config.Replicas, 1)
+		if oldReplicas, ok := oldPCSGReplicas[config.Name]; ok && oldReplicas != newReplicas {
+			warnings = append(warnings, fmt.Sprintf("%s changed from %d to %d: the new value applies only to PodCliqueScalingGroups created from now on; existing ones must be scaled directly with kubectl scale pcsg",
+				fldPath.Child("podCliqueScalingGroups").Key(config.Name).Child("replicas"), oldReplicas, newReplicas))
+		}
+	}
+
+	return warnings
 }
 
 func (v *pcsValidator) validateTopologyConstraintsUpdate(oldPCS *grovecorev1beta1.PodCliqueSet) field.ErrorList {
@@ -1219,8 +1260,9 @@ func validateMinAvailableUpdate(
 //
 // After the separators and reservedReplicaIndexDigits for each index, the names may use 49 characters together
 // in a PodCliqueScalingGroup and 54 for a standalone PodClique. The PodClique name (the hostname without the pod
-// index) is then also a valid label value. Pod names, which append a random suffix to the PodClique name, may be
-// longer than 63 characters; that is allowed because Grove sets the hostname explicitly.
+// index) is then also a valid label value. Pod names do not need to fit this budget because Grove sets the hostname
+// explicitly. Pods are created with the GenerateName "<podclique-name>-", and the API server keeps at most 58
+// characters of that prefix, so the name of a Pod does not always start with the full PodClique name.
 func validatePodNameConstraints(pcsName, pcsgName, pclqName string) error {
 	resourceNameLength := len(pcsName) + len(pclqName)
 	replicaIndices := 2
