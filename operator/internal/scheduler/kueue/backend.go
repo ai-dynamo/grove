@@ -747,6 +747,9 @@ func schedulingShape(spec *corev1.PodSpec) map[string]any {
 	// the original Workload's PodSets copy the clique's PodSpec directly.
 	shape["priorityClassName"] = spec.PriorityClassName
 	shape["initContainers[].restartPolicy"] = sidecars
+	// Kueue's SpecShape omits nodeName, but replacement Pods copy it from the
+	// clique's PodSpec, so a change would move them to another node.
+	shape["nodeName"] = spec.NodeName
 	return shape
 }
 

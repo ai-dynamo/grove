@@ -1565,6 +1565,19 @@ func TestBackend_ValidatePodCliqueSet_Scheduling(t *testing.T) {
 		require.NoError(t, b.ValidatePodCliqueSet(t.Context(), pcs, withOld))
 	})
 
+	t.Run("nodeName change", func(t *testing.T) {
+		for _, strategy := range []grovecorev1beta1.UpdateStrategyType{
+			grovecorev1beta1.RollingRecreateStrategy,
+			grovecorev1beta1.OnDeleteStrategy,
+		} {
+			pcs := old.DeepCopy()
+			pcs.Spec.UpdateStrategy = &grovecorev1beta1.PodCliqueSetUpdateStrategy{Type: strategy}
+			pcs.Spec.Template.Cliques[0].Spec.PodSpec.NodeName = "node-1"
+			require.ErrorContains(t, b.ValidatePodCliqueSet(t.Context(), pcs, withOld), "changing nodeName")
+			require.ErrorContains(t, b.ValidatePodCliqueSet(t.Context(), pcs, withOld), string(strategy))
+		}
+	})
+
 	t.Run("switch from Coherent", func(t *testing.T) {
 		coherent := old.DeepCopy()
 		coherent.Generation = 2
