@@ -67,7 +67,7 @@ func TestSyncTopologyCreatesKueueTopology(t *testing.T) {
 func TestCheckTopologyDrift(t *testing.T) {
 	ctx := context.Background()
 	ct := testClusterTopology()
-	topology, err := buildKueueTopology(ct.Name, ct, testutils.CreateDefaultFakeClient(nil).Scheme())
+	topology, err := buildKueueTopology(ct, testutils.CreateDefaultFakeClient(nil).Scheme())
 	require.NoError(t, err)
 	cl := testutils.NewTestClientBuilder().WithObjects(ct, topology).Build()
 	b := newKueueBackend(cl)
@@ -277,8 +277,9 @@ func TestIsKueueTopologyChanged(t *testing.T) {
 
 func testKueueTopology(t *testing.T, name string, owner *grovecorev1beta1.ClusterTopologyBinding, levels []kueuev1beta2.TopologyLevel) *kueuev1beta2.Topology {
 	t.Helper()
-	topology, err := buildKueueTopology(name, owner, testutils.CreateDefaultFakeClient(nil).Scheme())
+	topology, err := buildKueueTopology(owner, testutils.CreateDefaultFakeClient(nil).Scheme())
 	require.NoError(t, err)
+	topology.Name = name
 	topology.Spec.Levels = levels
 	return topology
 }
