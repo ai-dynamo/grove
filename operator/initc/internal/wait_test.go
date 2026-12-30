@@ -312,6 +312,7 @@ func TestRefreshReadyPodsOfPodClique(t *testing.T) {
 			pod: &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:              "podclique-a-pod-1",
+					Labels:            map[string]string{apicommon.LabelPodClique: "podclique-a"},
 					DeletionTimestamp: &metav1.Time{},
 				},
 				Status: corev1.PodStatus{
@@ -337,6 +338,7 @@ func TestRefreshReadyPodsOfPodClique(t *testing.T) {
 			pod: &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:              "podclique-a-pod-1",
+					Labels:            map[string]string{apicommon.LabelPodClique: "podclique-a"},
 					DeletionTimestamp: &metav1.Time{},
 				},
 				Status: corev1.PodStatus{
