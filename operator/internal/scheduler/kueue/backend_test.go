@@ -96,6 +96,54 @@ func TestBackend_PreparePod_Defaults(t *testing.T) {
 	assert.NotContains(t, pod.Annotations, "kueue.x-k8s.io/retriable-in-group")
 }
 
+func TestBackend_Init_Config(t *testing.T) {
+	tests := []struct {
+		name          string
+		config        *runtime.RawExtension
+		wantScheduler string
+		wantErr       string // substring of the expected error; empty means valid
+	}{
+		{name: "absent config", wantScheduler: "default-scheduler"},
+		{name: "empty raw config", config: &runtime.RawExtension{}, wantScheduler: "default-scheduler"},
+		{name: "empty object", config: &runtime.RawExtension{Raw: []byte(`{}`)}, wantScheduler: "default-scheduler"},
+		{
+			name:          "known fields",
+			config:        &runtime.RawExtension{Raw: []byte(`{"underlyingSchedulerName":"custom-scheduler","enablePodSetGroupTopology":true}`)},
+			wantScheduler: "custom-scheduler",
+		},
+		{
+			name:    "unknown field is rejected",
+			config:  &runtime.RawExtension{Raw: []byte(`{"enablePodSetGroupTopolgy":true}`)},
+			wantErr: `unknown field "enablePodSetGroupTopolgy"`,
+		},
+		{
+			name:    "unknown field next to a known field is rejected",
+			config:  &runtime.RawExtension{Raw: []byte(`{"underlyingSchedulerName":"custom-scheduler","queue":"x"}`)},
+			wantErr: `unknown field "queue"`,
+		},
+		{
+			name:    "malformed json",
+			config:  &runtime.RawExtension{Raw: []byte(`{nope`)},
+			wantErr: "invalid kueue scheduler config",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cl := testutils.CreateDefaultFakeClient(nil)
+			profile := configv1beta1.SchedulerProfile{Name: configv1beta1.SchedulerNameKueue, Config: tt.config}
+			b := New(cl, cl.Scheme(), record.NewFakeRecorder(10), profile).(*schedulerBackend)
+
+			err := b.Init(nil)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantScheduler, b.config.UnderlyingSchedulerName)
+		})
+	}
+}
+
 func TestBackend_RemovePodFinalizers(t *testing.T) {
 	const otherFinalizer = "example.com/other"
 	newPod := func(finalizers ...string) *corev1.Pod {
@@ -2096,6 +2144,51 @@ func TestBackend_ValidatePodCliqueSet_PriorityClassLabel(t *testing.T) {
 			}
 			pcs := &grovecorev1beta1.PodCliqueSet{ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "default", Labels: withClass(tc.newClass)}}
 			require.NoError(t, b.ValidatePodCliqueSet(context.Background(), pcs, opts...))
+		})
+	}
+}
+
+func kueueProfile(raw string) configv1beta1.SchedulerProfile {
+	return configv1beta1.SchedulerProfile{
+		Name:   configv1beta1.SchedulerNameKueue,
+		Config: &runtime.RawExtension{Raw: []byte(raw)},
+	}
+}
+
+func TestBackend_Init_UnderlyingSchedulerName(t *testing.T) {
+	tests := []struct {
+		name              string
+		profile           configv1beta1.SchedulerProfile
+		wantScheduler     string
+		wantGroupTopology bool
+		wantErr           string // substring of the expected error; empty means valid
+	}{
+		{name: "no config", profile: configv1beta1.SchedulerProfile{Name: configv1beta1.SchedulerNameKueue}, wantScheduler: "default-scheduler"},
+		{name: "empty raw config", profile: configv1beta1.SchedulerProfile{Name: configv1beta1.SchedulerNameKueue, Config: &runtime.RawExtension{}}, wantScheduler: "default-scheduler"},
+		{name: "empty config", profile: kueueProfile(`{}`), wantScheduler: "default-scheduler"},
+		{name: "explicit empty scheduler name", profile: kueueProfile(`{"underlyingSchedulerName":""}`), wantScheduler: "default-scheduler"},
+		{name: "other option set keeps default scheduler name", profile: kueueProfile(`{"enablePodSetGroupTopology":true}`), wantScheduler: "default-scheduler", wantGroupTopology: true},
+		{name: "custom scheduler name keeps other defaults", profile: kueueProfile(`{"underlyingSchedulerName":"custom-scheduler"}`), wantScheduler: "custom-scheduler"},
+		{name: "malformed json", profile: kueueProfile(`{invalid`), wantErr: "invalid kueue scheduler config"},
+		{name: "spaces in scheduler name", profile: kueueProfile(`{"underlyingSchedulerName":"Bad Scheduler"}`), wantErr: "config.underlyingSchedulerName"},
+		{name: "whitespace-only scheduler name", profile: kueueProfile(`{"underlyingSchedulerName":"   "}`), wantErr: "config.underlyingSchedulerName"},
+		{name: "uppercase scheduler name", profile: kueueProfile(`{"underlyingSchedulerName":"CustomScheduler"}`), wantErr: "config.underlyingSchedulerName"},
+		{name: "underscores in scheduler name", profile: kueueProfile(`{"underlyingSchedulerName":"default_scheduler"}`), wantErr: "config.underlyingSchedulerName"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cl := testutils.CreateDefaultFakeClient(nil)
+			b := New(cl, cl.Scheme(), record.NewFakeRecorder(10), tt.profile).(*schedulerBackend)
+
+			err := b.Init(nil)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				assert.Equal(t, string(configv1beta1.SchedulerNameKube), b.config.UnderlyingSchedulerName)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantScheduler, b.config.UnderlyingSchedulerName)
+			assert.Equal(t, tt.wantGroupTopology, ptr.Deref(b.config.EnablePodSetGroupTopology, false))
 		})
 	}
 }

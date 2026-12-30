@@ -15,7 +15,6 @@
 package component
 
 import (
-	"errors"
 	"testing"
 
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
@@ -240,7 +239,7 @@ func TestResolveEffectiveTopologyNameForPodCliqueSet(t *testing.T) {
 			assert.Equal(t, tc.wantHasAny, HasAnyTopologyConstraint(pcs))
 			topologyName, err := ResolveEffectiveTopologyNameForPodCliqueSet(pcs)
 			if tc.wantErr != nil {
-				assert.True(t, errors.Is(err, tc.wantErr))
+				assert.ErrorIs(t, err, tc.wantErr)
 			} else {
 				assert.NoError(t, err)
 			}
@@ -381,7 +380,7 @@ func TestFindExplicitTopologyNameForPodCliqueSet(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			topologyName, err := FindExplicitTopologyNameForPodCliqueSet(tc.setupPCS())
 			if tc.wantErr != nil {
-				assert.True(t, errors.Is(err, tc.wantErr))
+				assert.ErrorIs(t, err, tc.wantErr)
 			} else {
 				assert.NoError(t, err)
 			}

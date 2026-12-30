@@ -16,7 +16,6 @@ package resourceclaim
 
 import (
 	"context"
-	"errors"
 	"slices"
 	"strconv"
 	"testing"
@@ -294,7 +293,7 @@ func TestReplicaIndicesWithRemainingResources(t *testing.T) {
 				require.ErrorAs(t, err, &observationError)
 				assert.Equal(t, tc.wantErrorCode, observationError.Code)
 				assert.Equal(t, component.OperationObservePCSReplicaResources, observationError.Operation)
-				assert.NotNil(t, observationError.Cause)
+				assert.Error(t, observationError.Cause)
 				assert.Nil(t, pcsReplicaIndicesWithRemainingResources)
 				return
 			}
@@ -711,7 +710,7 @@ func TestSyncWrapsResourceClaimEnsureErrorsOnce(t *testing.T) {
 			assert.Equal(t, pcssync.Result{}, result)
 
 			var nestedGroveError *groveerr.GroveError
-			assert.False(t, errors.As(syncError.Cause, &nestedGroveError),
+			assert.NotErrorAs(t, syncError.Cause, &nestedGroveError,
 				"task errors must not contain nested GroveErrors")
 		})
 	}
@@ -757,7 +756,7 @@ func TestSyncWrapsResourceClaimDeletionErrorsOnce(t *testing.T) {
 	assert.Equal(t, pcssync.Result{}, result)
 
 	var nestedGroveError *groveerr.GroveError
-	assert.False(t, errors.As(syncError.Cause, &nestedGroveError),
+	assert.NotErrorAs(t, syncError.Cause, &nestedGroveError,
 		"task errors must not contain nested GroveErrors")
 }
 

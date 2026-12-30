@@ -229,7 +229,8 @@ func (r _resource) createOrUpdateResourceClaims(
 		Fn: func(ctx context.Context) error {
 			return resourceclaim.EnsureResourceClaims(
 				ctx, r.client, pcs.Name, pcs.Namespace, resourceSharers,
-				pcs.Spec.Template.ResourceClaimTemplates, claimLabels, pcs, r.scheme, nil,
+				pcs.Spec.Template.ResourceClaimTemplates, claimLabels, pcs, r.scheme,
+				resourceclaim.AllReplicas(),
 			)
 		},
 	})
@@ -243,7 +244,7 @@ func (r _resource) createOrUpdateResourceClaims(
 				return resourceclaim.EnsureResourceClaims(
 					ctx, r.client, pcs.Name, pcs.Namespace, resourceSharers,
 					pcs.Spec.Template.ResourceClaimTemplates, replicaLabels, pcs, r.scheme,
-					&pcsReplicaIndex,
+					resourceclaim.PerReplica(pcsReplicaIndex),
 				)
 			},
 		})

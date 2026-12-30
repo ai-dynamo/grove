@@ -20,7 +20,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 )
 
-// IsEmptyStringType returns true if value (which is a string or has an underline type string) is empty or contains only whitespace characters.
+// IsEmptyStringType returns true if value (which is a string or has an underlying type string) is empty or contains only whitespace characters.
 func IsEmptyStringType[T ~string](val T) bool {
 	return len(strings.TrimSpace(string(val))) == 0
 }
@@ -44,7 +44,11 @@ func OnlyOneIsEmpty[T any](objA, objB []T) bool {
 }
 
 // GetAvailableIndices returns count lowest non-negative indices that are not present in occupiedIndices.
+// It returns an empty, non-nil slice if count is zero or negative.
 func GetAvailableIndices(occupiedIndices sets.Set[int], count int) []int {
+	if count <= 0 {
+		return []int{}
+	}
 	availableIndices := make([]int, 0, count)
 	for candidateIndex := 0; len(availableIndices) < count; candidateIndex++ {
 		if occupiedIndices.Has(candidateIndex) {

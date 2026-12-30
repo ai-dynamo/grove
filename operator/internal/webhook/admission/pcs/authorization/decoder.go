@@ -96,16 +96,11 @@ func (d *requestDecoder) decodeAsPartialObjectMetadata(req admission.Request) (p
 		if err != nil {
 			return
 		}
-	case admissionv1.Update:
+	case admissionv1.Update, admissionv1.Delete:
 		// OldObject is used since labels are used to check if a resource is managed by grove.
 		// If these labels are changed in an update, it might cause the authorizer webhook to not work as intended.
-		obj, err = d.asUnstructured(req.OldObject)
-		if err != nil {
-			return
-		}
-	case admissionv1.Delete:
-		// OldObject contains the object being deleted
-		//https://github.com/kubernetes/kubernetes/pull/76346
+		// For deletes, OldObject contains the object being deleted.
+		// https://github.com/kubernetes/kubernetes/pull/76346
 		obj, err = d.asUnstructured(req.OldObject)
 		if err != nil {
 			return

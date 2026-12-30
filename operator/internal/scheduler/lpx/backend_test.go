@@ -80,6 +80,8 @@ func TestBackendValidatePodCliqueSet(t *testing.T) {
 		mutatePCS func(*grovecorev1beta1.PodCliqueSet)
 		wantError bool
 		errorType error
+		// wantErrPrefix is the start of the expected error message, which names where the constraint is.
+		wantErrPrefix string
 	}{
 		{
 			name:      "no Grove topology constraints",
@@ -90,16 +92,30 @@ func TestBackendValidatePodCliqueSet(t *testing.T) {
 			mutatePCS: func(pcs *grovecorev1beta1.PodCliqueSet) {
 				pcs.Spec.Template.TopologyConstraint = &grovecorev1beta1.TopologyConstraint{}
 			},
-			wantError: true,
-			errorType: errTopologyConstraintsUnsupported,
+			wantError:     true,
+			errorType:     errTopologyConstraintsUnsupported,
+			wantErrPrefix: "PodCliqueSet template: ",
 		},
 		{
 			name: "PodClique topology constraint",
 			mutatePCS: func(pcs *grovecorev1beta1.PodCliqueSet) {
 				pcs.Spec.Template.Cliques[0].TopologyConstraint = &grovecorev1beta1.TopologyConstraint{}
 			},
-			wantError: true,
-			errorType: errTopologyConstraintsUnsupported,
+			wantError:     true,
+			errorType:     errTopologyConstraintsUnsupported,
+			wantErrPrefix: `PodClique "worker": `,
+		},
+		{
+			name: "PodClique topology constraint on a later clique",
+			mutatePCS: func(pcs *grovecorev1beta1.PodCliqueSet) {
+				pcs.Spec.Template.Cliques = append(pcs.Spec.Template.Cliques, &grovecorev1beta1.PodCliqueTemplateSpec{
+					Name:               "leader",
+					TopologyConstraint: &grovecorev1beta1.TopologyConstraint{},
+				})
+			},
+			wantError:     true,
+			errorType:     errTopologyConstraintsUnsupported,
+			wantErrPrefix: `PodClique "leader": `,
 		},
 		{
 			name: "PodCliqueScalingGroup topology constraint",
@@ -109,8 +125,9 @@ func TestBackendValidatePodCliqueSet(t *testing.T) {
 					TopologyConstraint: &grovecorev1beta1.TopologyConstraint{},
 				}}
 			},
-			wantError: true,
-			errorType: errTopologyConstraintsUnsupported,
+			wantError:     true,
+			errorType:     errTopologyConstraintsUnsupported,
+			wantErrPrefix: `PodCliqueScalingGroup "workers": `,
 		},
 		{
 			name: "Fallback validation for non-LPX pods",
@@ -156,6 +173,9 @@ func TestBackendValidatePodCliqueSet(t *testing.T) {
 				require.Error(t, err)
 				if tt.errorType != nil {
 					require.ErrorIs(t, err, tt.errorType)
+				}
+				if tt.wantErrPrefix != "" {
+					assert.Equal(t, tt.wantErrPrefix+errTopologyConstraintsUnsupported.Error(), err.Error())
 				}
 			} else {
 				require.NoError(t, err)

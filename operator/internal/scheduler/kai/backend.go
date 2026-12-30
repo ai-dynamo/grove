@@ -73,12 +73,27 @@ const (
 	labelKeyNodePoolName   = "kai.scheduler/node-pool"
 	annotationKeySkipPGR   = "kai.scheduler/skip-podgrouper"
 	annotationValSkipPGR   = "true"
+	annotationKeyTopology  = "kai.scheduler/topology"
 	annotationPodGroup     = "pod-group-name"
 	labelSubGroup          = "kai.scheduler/subgroup-name"
 	podGangFinalizer       = "kai.scheduler/pcs-replica-podgroup"
 
 	// stalenessGracePeriodNeverEvict disables KAI stale gang eviction, because Grove terminates gangs itself.
 	stalenessGracePeriodNeverEvict = -1 * time.Second
+)
+
+// Reasons of the events that the KAI backend records.
+const (
+	// reasonKAIBackendMappingFailed is the reason of an event recorded when a PodGang cannot be mapped to a KAI PodGroup.
+	reasonKAIBackendMappingFailed = "KAIBackendMappingFailed"
+	// reasonKAIBackendSyncFailed is the reason of an event recorded when the KAI PodGroup of a PodGang cannot be synced.
+	reasonKAIBackendSyncFailed = "KAIBackendSyncFailed"
+	// reasonInvalidKAIPreemptibility is the reason of an event recorded when a PodCliqueSet has an invalid KAI
+	// preemptibility, which is then left unset.
+	reasonInvalidKAIPreemptibility = "InvalidKAIPreemptibility"
+	// reasonUnsupportedKAIPreemptibility is the reason of an event recorded when a PodCliqueSet has a KAI
+	// preemptibility that Grove does not support, which is then left unset.
+	reasonUnsupportedKAIPreemptibility = "UnsupportedKAIPreemptibility"
 )
 
 // New creates a new KAI backend instance. profile is the scheduler profile for kai-scheduler;
@@ -175,7 +190,7 @@ func (b *schedulerBackend) SyncPodGang(ctx context.Context, podGang *groveschedu
 		if apierrors.IsNotFound(err) && !podGang.DeletionTimestamp.IsZero() {
 			return b.removePodGangFinalizer(ctx, podGang)
 		}
-		b.recordWarning(podGang, "KAIBackendMappingFailed", err)
+		b.recordWarning(podGang, reasonKAIBackendMappingFailed, err)
 		return err
 	}
 	if !pcs.DeletionTimestamp.IsZero() {
@@ -189,7 +204,7 @@ func (b *schedulerBackend) SyncPodGang(ctx context.Context, podGang *groveschedu
 
 	pcsReplicaIndex, err := podCliqueSetReplicaFromObjectMeta(podGang.ObjectMeta)
 	if err != nil {
-		b.recordWarning(podGang, "KAIBackendMappingFailed", err)
+		b.recordWarning(podGang, reasonKAIBackendMappingFailed, err)
 		return err
 	}
 	lockKey := replicaPodGroupKey(pcs, pcsReplicaIndex).String()
@@ -225,7 +240,7 @@ func (b *schedulerBackend) syncPodCliqueSetReplica(ctx context.Context, pcs *gro
 		}
 	}
 	if err != nil {
-		b.recordWarning(podGang, "KAIBackendSyncFailed", err)
+		b.recordWarning(podGang, reasonKAIBackendSyncFailed, err)
 	}
 	return err
 }
@@ -300,9 +315,6 @@ func (b *schedulerBackend) PreparePod(pod *corev1.Pod) error {
 	if pod.Annotations == nil {
 		pod.Annotations = map[string]string{}
 	}
-	if pod.Labels == nil {
-		pod.Labels = map[string]string{}
-	}
 	pod.Annotations[annotationKeySkipPGR] = annotationValSkipPGR
 	pod.Annotations[annotationPodGroup] = replicaPodGroupName(pcsName, pcsReplicaIndex)
 	pod.Labels[labelSubGroup] = names.podGroupLeaf(subGroupName)
@@ -362,7 +374,7 @@ func getTopologyName(podGang *groveschedulerv1alpha1.PodGang) string {
 		return topologyName
 	}
 	// Backward compatibility with KAI annotation key.
-	return podGang.Annotations["kai.scheduler/topology"]
+	return podGang.Annotations[annotationKeyTopology]
 }
 
 // resolveTopologyName resolves the KAI-facing topology resource name for a ClusterTopologyBinding.

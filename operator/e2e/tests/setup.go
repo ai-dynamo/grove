@@ -19,7 +19,6 @@ package tests
 import (
 	"encoding/json"
 	"flag"
-	"time"
 
 	"github.com/ai-dynamo/grove/operator/e2e/log"
 	"github.com/ai-dynamo/grove/operator/e2e/testctx"
@@ -52,13 +51,6 @@ func init() {
 	Logger = log.NewTestLogger(log.InfoLevel)
 	testctx.Logger = Logger
 }
-
-const (
-	// scaleTestPollInterval defines the interval at which polling occurs during scale tests, set to 2 seconds.
-	scaleTestPollInterval = 2 * time.Second
-	// scaleTestTimeout defines the timeout for scale tests, set to 15 minutes.
-	scaleTestTimeout = 15 * time.Minute
-)
 
 // ConvertTypedToUnstructured converts a typed object to an unstructured object
 func ConvertTypedToUnstructured(typed interface{}) (*unstructured.Unstructured, error) {

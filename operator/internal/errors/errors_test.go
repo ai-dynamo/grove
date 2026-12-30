@@ -37,7 +37,7 @@ func TestWrapError(t *testing.T) {
 	)
 	err := WrapError(cause, code, operation, message)
 	groveErr := &GroveError{}
-	assert.True(t, errors.As(err, &groveErr))
+	assert.ErrorAs(t, err, &groveErr)
 	assert.Equal(t, cause, groveErr.Cause)
 	assert.Equal(t, code, string(groveErr.Code))
 	assert.Equal(t, operation, groveErr.Operation)
@@ -70,7 +70,7 @@ func TestGroveErrorUnwrapWithoutCause(t *testing.T) {
 
 	err := New("ERR_TEST", "test-operation", "test message")
 
-	assert.Nil(t, errors.Unwrap(err))
+	assert.NoError(t, errors.Unwrap(err))
 }
 
 // TestGroveErrorUnwrapJoinedCauses verifies that both aggregated causes remain discoverable.
