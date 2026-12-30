@@ -21,10 +21,12 @@ import (
 	"strconv"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
+	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	grovectrlutils "github.com/ai-dynamo/grove/operator/internal/controller/utils"
 	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
 
 	groveschedulerv1alpha1 "github.com/ai-dynamo/grove/scheduler/api/core/v1alpha1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -45,6 +47,11 @@ func (r *Reconciler) RegisterWithManager(mgr ctrl.Manager) error {
 		Watches(&groveschedulerv1alpha1.PodGang{},
 			handler.EnqueueRequestsFromMapFunc(mapPodGangToDependentPodGangs(r.Client)),
 			builder.WithPredicates(podGangFirstScheduledPredicate())).
+		// Backends resolve settings such as the Volcano and KAI queue from PodClique template metadata on the
+		// owning PodCliqueSet, which is not mirrored onto the PodGang, so resync the PodGangs when it changes.
+		Watches(&grovecorev1beta1.PodCliqueSet{},
+			handler.EnqueueRequestsFromMapFunc(mapPodCliqueSetToPodGangs(r.Client)),
+			builder.WithPredicates(podCliqueTemplateMetadataChangedPredicate())).
 		WithOptions(controller.Options{
 			MaxConcurrentReconciles: *r.config.ConcurrentSyncs,
 		}).
@@ -117,6 +124,67 @@ func mapPodGangToDependentPodGangs(cl client.Client) handler.MapFunc {
 			for _, name := range componentutils.ExpectedPodGangNamesForEntry(rnr, entry) {
 				requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: podGang.Namespace, Name: name}})
 			}
+		}
+		return requests
+	}
+}
+
+// podCliqueTemplateMetadataChangedPredicate passes PodCliqueSet updates that change the labels or annotations
+// of a PodClique template. Create and delete are handled through the PodGang events themselves.
+func podCliqueTemplateMetadataChangedPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(_ event.CreateEvent) bool { return false },
+		DeleteFunc: func(_ event.DeleteEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldPCS, okOld := e.ObjectOld.(*grovecorev1beta1.PodCliqueSet)
+			newPCS, okNew := e.ObjectNew.(*grovecorev1beta1.PodCliqueSet)
+			if !okOld || !okNew {
+				return false
+			}
+			return !maps.EqualFunc(cliqueTemplateMetadata(oldPCS), cliqueTemplateMetadata(newPCS), func(a, b cliqueMetadata) bool {
+				return maps.Equal(a.labels, b.labels) && maps.Equal(a.annotations, b.annotations)
+			})
+		},
+		GenericFunc: func(_ event.GenericEvent) bool { return false },
+	}
+}
+
+type cliqueMetadata struct {
+	labels      map[string]string
+	annotations map[string]string
+}
+
+// cliqueTemplateMetadata returns the labels and annotations of every PodClique template keyed by clique name.
+func cliqueTemplateMetadata(pcs *grovecorev1beta1.PodCliqueSet) map[string]cliqueMetadata {
+	result := make(map[string]cliqueMetadata, len(pcs.Spec.Template.Cliques))
+	for _, clique := range pcs.Spec.Template.Cliques {
+		if clique == nil {
+			continue
+		}
+		result[clique.Name] = cliqueMetadata{labels: clique.Labels, annotations: clique.Annotations}
+	}
+	return result
+}
+
+// mapPodCliqueSetToPodGangs maps a PodCliqueSet to the managed PodGangs it controls.
+func mapPodCliqueSetToPodGangs(cl client.Client) handler.MapFunc {
+	return func(ctx context.Context, obj client.Object) []reconcile.Request {
+		pcs, ok := obj.(*grovecorev1beta1.PodCliqueSet)
+		if !ok {
+			return nil
+		}
+		podGangs := &groveschedulerv1alpha1.PodGangList{}
+		if err := cl.List(ctx, podGangs, client.InNamespace(pcs.Namespace), client.MatchingLabels{apicommon.LabelPartOfKey: pcs.Name}); err != nil {
+			log.FromContext(ctx).Error(err, "Failed to list the PodGangs to resync after a PodClique template metadata change", "podCliqueSet", client.ObjectKeyFromObject(pcs))
+			return nil
+		}
+		var requests []reconcile.Request
+		for i := range podGangs.Items {
+			podGang := &podGangs.Items[i]
+			if !grovectrlutils.IsManagedPodGang(podGang) || !metav1.IsControlledBy(podGang, pcs) {
+				continue
+			}
+			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(podGang)})
 		}
 		return requests
 	}
