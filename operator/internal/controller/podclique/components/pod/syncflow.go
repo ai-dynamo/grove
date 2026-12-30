@@ -122,7 +122,7 @@ func (r _resource) prepareSyncFlow(ctx context.Context, logger logr.Logger, pclq
 	}
 
 	// Get all existing pods for this PCLQ.
-	ss.existingPCLQPods, err = componentutils.GetPCLQPods(ctx, r.client, ss.pcs.Name, pclq)
+	ss.existingPCLQPods, err = componentutils.GetPCLQPods(ctx, r.client, pclq)
 	if err != nil {
 		logger.Error(err, "Failed to list pods that belong to PodClique")
 		return nil, groveerr.WrapError(err,
@@ -540,9 +540,20 @@ func (r _resource) checkAndRemovePodSchedulingGates(ctx context.Context, logger 
 		return nil, errors.Join(err, syncGateConditions(ctx, logger, conditionTasks))
 	}
 
-	var tasks []utils.Task
+	// Pre-compute, once per referenced PodGang, the set of pod names recorded for this PodClique.
+	// Checking each gated pod against the PodGang's PodReferences directly would rescan the same
+	// slice for every pod, making the loop below quadratic in the PodClique's size.
+	podNamesByGangName := make(map[string]map[string]struct{}, len(podGangByName))
+	for podGangName, podGang := range podGangByName {
+		if podGang == nil {
+			continue
+		}
+		podNamesByGangName[podGangName] = podNamesInClique(podGang, ss.pclq.Name)
+	}
+
+	tasks := make([]utils.Task, 0, len(gatedPods))
 	for i, pod := range gatedPods {
-		hold := schedulingGateHold(pod, ss.pclq.Name, podGangByName, dependencyHolds)
+		hold := schedulingGateHold(pod, ss.pclq.Name, podGangByName, podNamesByGangName, dependencyHolds)
 		conditionTasks = r.appendGateConditionTask(conditionTasks, pod, hold, retryLater)
 		if !hold.released() {
 			if log := logger.V(1); log.Enabled() {
@@ -655,7 +666,7 @@ func (r _resource) resolveDependencyHolds(ctx context.Context, ss *syncSnapshot)
 }
 
 // schedulingGateHold explains the first unmet prerequisite using only prefetched data.
-func schedulingGateHold(pod *corev1.Pod, pclqName string, podGangByName map[string]*groveschedulerv1alpha1.PodGang, dependencyHolds map[string]gateHold) gateHold {
+func schedulingGateHold(pod *corev1.Pod, pclqName string, podGangByName map[string]*groveschedulerv1alpha1.PodGang, podNamesByGangName map[string]map[string]struct{}, dependencyHolds map[string]gateHold) gateHold {
 	podGangName, ok := pod.Labels[apicommon.LabelPodGang]
 	if !ok {
 		return gateHold{constants.ReasonWaitingForPodGangLabel, "Waiting for the " + apicommon.LabelPodGang + " label on the Pod"}
@@ -664,7 +675,7 @@ func schedulingGateHold(pod *corev1.Pod, pclqName string, podGangByName map[stri
 	if podGang == nil {
 		return gateHold{constants.ReasonWaitingForPodGang, fmt.Sprintf("Waiting for PodGang %q to be created", podGangName)}
 	}
-	if !isPodInPodReferences(podGang, pclqName, pod.Name) {
+	if _, recorded := podNamesByGangName[podGangName][pod.Name]; !recorded {
 		return gateHold{constants.ReasonWaitingForPodReference, fmt.Sprintf("Waiting for PodGang %q to reference this Pod in PodGroup %q", podGangName, pclqName)}
 	}
 	epoch, ok := podGang.Labels[apicommon.LabelEpoch]
@@ -678,19 +689,22 @@ func schedulingGateHold(pod *corev1.Pod, pclqName string, podGangByName map[stri
 	return hold
 }
 
-// isPodInPodReferences reports whether podName appears in the PodGroup for pclqFQN in podGang.
-func isPodInPodReferences(podGang *groveschedulerv1alpha1.PodGang, pclqFQN, podName string) bool {
+// podNamesInClique returns the set of pod names recorded in the PodGroup for pclqFQN in podGang.
+// A nil set is returned when no PodGroup matches, which safely reports every pod as unrecorded.
+func podNamesInClique(podGang *groveschedulerv1alpha1.PodGang, pclqFQN string) map[string]struct{} {
+	var podNames map[string]struct{}
 	for _, podGroup := range podGang.Spec.PodGroups {
 		if podGroup.Name != pclqFQN {
 			continue
 		}
+		if podNames == nil {
+			podNames = make(map[string]struct{}, len(podGroup.PodReferences))
+		}
 		for _, ref := range podGroup.PodReferences {
-			if ref.Name == podName {
-				return true
-			}
+			podNames[ref.Name] = struct{}{}
 		}
 	}
-	return false
+	return podNames
 }
 
 // hasPodGangSchedulingGate checks if a pod has the PodGang scheduling gate

@@ -36,7 +36,13 @@ import (
 	volcanov1beta1 "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
 )
 
-const volcanoPodGroupCRDName = "podgroups.scheduling.volcano.sh"
+const (
+	volcanoPodGroupCRDName = "podgroups.scheduling.volcano.sh"
+
+	// reasonVolcanoCapabilityUnavailable is the reason of the event recorded when the installed Volcano does not
+	// provide what the backend needs.
+	reasonVolcanoCapabilityUnavailable = "VolcanoCapabilityUnavailable"
+)
 
 type schedulerBackend struct {
 	client        client.Client
@@ -93,6 +99,12 @@ func (b *schedulerBackend) SyncPodGang(ctx context.Context, podGang *groveschedu
 	if !podGang.DeletionTimestamp.IsZero() {
 		return nil
 	}
+
+	queue, err := queueForPodGang(ctx, b.client, podGang)
+	if err != nil {
+		return fmt.Errorf("failed to sync Volcano PodGroup for PodGang %s/%s: %w", podGang.Namespace, podGang.Name, err)
+	}
+
 	podGroup := &volcanov1beta1.PodGroup{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      podGang.Name,
@@ -100,7 +112,7 @@ func (b *schedulerBackend) SyncPodGang(ctx context.Context, podGang *groveschedu
 		},
 	}
 
-	_, err := k8sutils.CreateOrPatchSpec(ctx, b.client, podGroup, func() error {
+	_, err = k8sutils.CreateOrPatchSpec(ctx, b.client, podGroup, func() error {
 		if podGroup.Labels == nil {
 			podGroup.Labels = map[string]string{}
 		}
@@ -116,7 +128,7 @@ func (b *schedulerBackend) SyncPodGang(ctx context.Context, podGang *groveschedu
 			podGroup.Spec.MinMember = minMemberForPodGang(podGang)
 			podGroup.Spec.SubGroupPolicy = subGroupPoliciesForPodGang(podGang)
 		}
-		podGroup.Spec.Queue = effectiveQueueFromAnnotations(podGang.Annotations)
+		podGroup.Spec.Queue = queue
 		podGroup.Spec.PriorityClassName = podGang.Spec.PriorityClassName
 		return nil
 	})
@@ -131,7 +143,7 @@ func recordCapabilityEvent(eventRecorder record.EventRecorder, obj runtime.Objec
 	if obj == nil {
 		return
 	}
-	eventRecorder.Eventf(obj, corev1.EventTypeWarning, "VolcanoCapabilityUnavailable", "%v", err)
+	eventRecorder.Eventf(obj, corev1.EventTypeWarning, reasonVolcanoCapabilityUnavailable, "%v", err)
 }
 
 func (b *schedulerBackend) PreparePod(pod *corev1.Pod) error {
@@ -153,11 +165,11 @@ func (b *schedulerBackend) PodGangMembershipAnnotations(newPodGangName string) m
 	}
 }
 
-func (b *schedulerBackend) ValidatePodCliqueSet(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, _ ...scheduler.ValidateOption) error {
+func (b *schedulerBackend) ValidatePodCliqueSet(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, opts ...scheduler.ValidateOption) error {
 	if err := validateTopologyConstraints(pcs); err != nil {
 		return err
 	}
-	return validateQueueAnnotations(ctx, b.client, pcs)
+	return validateQueueAnnotations(ctx, b.client, pcs, scheduler.NewValidateOptions(opts...).OldPCS)
 }
 
 func validateTopologyConstraints(pcs *grovecorev1beta1.PodCliqueSet) error {

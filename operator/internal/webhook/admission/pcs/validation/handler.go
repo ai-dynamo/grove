@@ -86,7 +86,7 @@ func (h *Handler) ValidateCreate(ctx context.Context, obj runtime.Object) (admis
 	backendWarnings, err := h.validatePodCliqueSetWithBackend(ctx, pcs)
 	warnings = append(warnings, backendWarnings...)
 	if err != nil {
-		allErrs = append(allErrs, field.Invalid(field.NewPath("spec"), pcs.Spec, err.Error()))
+		allErrs = append(allErrs, field.Invalid(field.NewPath("spec"), field.OmitValueType{}, err.Error()))
 	}
 
 	return warnings, allErrs.ToAggregate()
@@ -114,8 +114,11 @@ func (h *Handler) ValidateUpdate(ctx context.Context, oldObj, newObj runtime.Obj
 	backendWarnings, err := h.validatePodCliqueSetWithBackend(ctx, newPCS, scheduler.WithOldPodCliqueSet(oldPCS))
 	warnings = append(warnings, backendWarnings...)
 	if err != nil {
-		errs = append(errs, field.Invalid(field.NewPath("spec"), newPCS.Spec, err.Error()))
+		errs = append(errs, field.Invalid(field.NewPath("spec"), field.OmitValueType{}, err.Error()))
 	}
+
+	// TODO(omerap12): consolidate all warning and error functions under validate()
+	warnings = append(warnings, v.templateReplicasChangeWarnings(oldPCS)...)
 
 	if len(errs) > 0 {
 		return warnings, errs.ToAggregate()

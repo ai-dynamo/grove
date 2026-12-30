@@ -348,6 +348,7 @@ type RollingUpdateConfiguration struct {
 // - The "Replicas" value of that clique
 type PodCliqueSetTemplateSpec struct {
 	// Cliques is a slice of cliques that make up the PodGang. There should be at least one PodClique.
+	// +kubebuilder:validation:MinItems=1
 	// +listType=map
 	// +listMapKey=name
 	Cliques []*PodCliqueTemplateSpec `json:"cliques"`

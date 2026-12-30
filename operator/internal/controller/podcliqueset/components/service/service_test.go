@@ -314,7 +314,7 @@ func TestReplicaIndicesWithRemainingResources(t *testing.T) {
 				require.ErrorAs(t, err, &observationError)
 				assert.Equal(t, errObservePodCliqueSetService, observationError.Code)
 				assert.Equal(t, component.OperationObservePCSReplicaResources, observationError.Operation)
-				assert.NotNil(t, observationError.Cause)
+				assert.Error(t, observationError.Cause)
 				assert.Nil(t, remainingPCSReplicaIndices)
 				return
 			}

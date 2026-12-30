@@ -144,6 +144,8 @@ config:
           underlyingSchedulerName: <scheduler-name>
 ```
 
+If set, `underlyingSchedulerName` must be a valid [DNS-1123 subdomain](https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#dns-subdomain-names) (lowercase alphanumeric characters, `-`, or `.`, starting and ending with an alphanumeric character, up to 253 characters), or the Grove operator exits at startup.
+
 Use a scheduler that honors [Pod scheduling gates](https://kubernetes.io/docs/concepts/scheduling-eviction/pod-scheduling-readiness/). Kueue uses a scheduling gate to hold Pods back until admission.
 
 ### Allowing Kueue Through the Grove Authorizer

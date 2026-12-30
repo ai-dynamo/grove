@@ -160,6 +160,21 @@ func TestNewRegistry(t *testing.T) {
 		assert.Nil(t, reg)
 	})
 
+	t.Run("kueue profile with an invalid underlyingSchedulerName", func(t *testing.T) {
+		cl := testutils.CreateDefaultFakeClient(nil)
+		cfg := configv1beta1.SchedulerConfiguration{
+			Profiles: []configv1beta1.SchedulerProfile{
+				{Name: configv1beta1.SchedulerNameKube},
+				{Name: configv1beta1.SchedulerNameKueue, Config: &runtime.RawExtension{Raw: []byte(`{"underlyingSchedulerName":"Bad Scheduler"}`)}},
+			},
+			DefaultProfileName: string(configv1beta1.SchedulerNameKube),
+		}
+		reg, err := New(cl, cl, cl.Scheme(), record.NewFakeRecorder(10), cfg)
+		require.ErrorContains(t, err, "failed to initialize kueue backend")
+		require.ErrorContains(t, err, "config.underlyingSchedulerName")
+		assert.Nil(t, reg)
+	})
+
 	t.Run("kai scheduler name must not collide with another backend", func(t *testing.T) {
 		cl := testutils.CreateDefaultFakeClient(nil)
 		cfg := configv1beta1.SchedulerConfiguration{
@@ -294,10 +309,10 @@ func TestAll(t *testing.T) {
 		},
 	}
 	require.NotNil(t, reg.All())
-	assert.Equal(t, reg.All(), map[string]scheduler.Backend{
+	assert.Equal(t, map[string]scheduler.Backend{
 		"kube": kubeBackend,
 		"kai":  kaiBackend,
-	})
+	}, reg.All())
 }
 
 // TestGetOrDefault tests that empty name falls back to default and non-empty does a direct lookup.
@@ -367,4 +382,13 @@ func TestAllTopologyAware(t *testing.T) {
 		assert.NotNil(t, result)
 		assert.Empty(t, result)
 	})
+}
+
+// TestBackendConstructorsCoverSupportedNames ensures every supported scheduler profile name has a constructor,
+// so a name added to configv1beta1.SupportedSchedulerNames without one fails here and not at operator startup.
+func TestBackendConstructorsCoverSupportedNames(t *testing.T) {
+	for _, name := range configv1beta1.SupportedSchedulerNames {
+		assert.Contains(t, backendConstructors, name, "scheduler profile %q has no constructor in backendConstructors", name)
+	}
+	assert.Len(t, backendConstructors, len(configv1beta1.SupportedSchedulerNames), "backendConstructors has a name that is not in SupportedSchedulerNames")
 }

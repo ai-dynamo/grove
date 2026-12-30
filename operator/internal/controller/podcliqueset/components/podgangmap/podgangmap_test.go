@@ -190,7 +190,7 @@ func TestReplicaIndicesWithRemainingResources(t *testing.T) {
 				require.ErrorAs(t, err, &observationError)
 				assert.Equal(t, tc.wantErrorCode, observationError.Code)
 				assert.Equal(t, component.OperationObservePCSReplicaResources, observationError.Operation)
-				assert.NotNil(t, observationError.Cause)
+				assert.Error(t, observationError.Cause)
 				assert.Nil(t, pcsReplicaIndicesWithRemainingResources)
 				return
 			}
@@ -346,7 +346,7 @@ func TestSyncReportsListAndGroupingErrors(t *testing.T) {
 			require.ErrorAs(t, err, &syncError)
 			assert.Equal(t, tc.wantErrorCode, syncError.Code)
 			assert.Equal(t, component.OperationSync, syncError.Operation)
-			assert.NotNil(t, syncError.Cause)
+			assert.Error(t, syncError.Cause)
 			if tc.listError != nil {
 				assert.Same(t, tc.listError, syncError.Cause)
 			}

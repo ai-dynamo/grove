@@ -16,6 +16,7 @@ package validation
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -173,6 +174,25 @@ func TestValidateCreate(t *testing.T) {
 			expectError:   true,
 			errorContains: "schedulerName must be an enabled scheduler backend",
 		},
+		{
+			name: "empty cliques reports the missing clique without panic",
+			obj: &grovecorev1beta1.PodCliqueSet{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-pcs",
+					Namespace: "default",
+				},
+				Spec: grovecorev1beta1.PodCliqueSetSpec{
+					Replicas: 1,
+					Template: grovecorev1beta1.PodCliqueSetTemplateSpec{
+						TerminationDelay: ptr.To(metav1.Duration{Duration: 4 * time.Hour}),
+						StartupType:      ptr.To(grovecorev1beta1.CliqueStartupTypeAnyOrder),
+						Cliques:          []*grovecorev1beta1.PodCliqueTemplateSpec{},
+					},
+				},
+			},
+			expectError:   true,
+			errorContains: "at least one PodClique must be defined",
+		},
 	}
 
 	for _, tt := range tests {
@@ -318,6 +338,56 @@ func TestValidateUpdatePassesOldPodCliqueSetToBackend(t *testing.T) {
 	require.ErrorContains(t, err, `does not support changing label "kueue.x-k8s.io/queue-name" ("a" -> "b")`)
 }
 
+type rejectingBackend struct {
+	scheduler.Backend
+	err error
+}
+
+func (b *rejectingBackend) ValidatePodCliqueSet(_ context.Context, _ *grovecorev1beta1.PodCliqueSet, _ ...scheduler.ValidateOption) error {
+	return b.err
+}
+
+// TestBackendRejectionReportsOnlyTheReason tests that a scheduler backend's rejection is reported with its reason
+// alone, on create and on update, and that the PodCliqueSet spec is not printed as the rejected value.
+func TestBackendRejectionReportsOnlyTheReason(t *testing.T) {
+	const reason = `PodCliqueSet default/test-pcs must set label "kueue.x-k8s.io/queue-name" for Kueue queue selection`
+	cl := testutils.NewTestClientBuilder().Build()
+	mgr := &testutils.FakeManager{Client: cl, Scheme: cl.Scheme(), Logger: logr.Discard()}
+	cfg := groveconfigv1beta1.OperatorConfiguration{
+		TopologyAwareScheduling: getDefaultTASConfig(),
+		Network:                 getDefaultNetworkConfig(),
+	}
+	handler := NewHandler(mgr, &cfg, &testutils.FakeSchedulerRegistry{
+		Backends:       map[string]scheduler.Backend{"rejecter": &rejectingBackend{Backend: testutils.NewFakeSchedulerBackend("rejecter"), err: errors.New(reason)}},
+		DefaultBackend: "rejecter",
+	})
+	newPCS := func() *grovecorev1beta1.PodCliqueSet {
+		return testutils.NewPodCliqueSetBuilder("test-pcs", "default", uuid.NewUUID()).
+			WithReplicas(1).
+			WithTerminationDelay(4 * time.Hour).
+			WithCliqueStartupType(ptr.To(grovecorev1beta1.CliqueStartupTypeAnyOrder)).
+			WithPodCliqueTemplateSpec(
+				testutils.NewPodCliqueTemplateSpecBuilder("test").
+					WithReplicas(1).
+					WithRoleName("test-role").
+					WithMinAvailable(1).
+					Build()).
+			Build()
+	}
+
+	_, createErr := handler.ValidateCreate(context.Background(), newPCS())
+	_, updateErr := handler.ValidateUpdate(context.Background(), newPCS(), newPCS())
+
+	for name, err := range map[string]error{"create": createErr, "update": updateErr} {
+		t.Run(name, func(t *testing.T) {
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "spec: Invalid value: "+reason)
+			assert.NotContains(t, err.Error(), `"cliques"`)
+			assert.NotContains(t, err.Error(), `"replicas"`)
+		})
+	}
+}
+
 // TestValidateUpdate tests validation of PodCliqueSet update requests.
 func TestValidateUpdate(t *testing.T) {
 	startupType := ptr.To(grovecorev1beta1.CliqueStartupTypeAnyOrder)
@@ -454,6 +524,91 @@ func TestValidateUpdate(t *testing.T) {
 			} else {
 				assert.NoError(t, err)
 				assert.Empty(t, warnings)
+			}
+		})
+	}
+}
+
+// TestValidateUpdateTemplateReplicasChange tests that changing replicas under spec.template is admitted with a
+// warning per changed clique or scaling group.
+func TestValidateUpdateTemplateReplicasChange(t *testing.T) {
+	newPCS := func(standaloneReplicas, memberReplicas, pcsgReplicas int32) *grovecorev1beta1.PodCliqueSet {
+		return testutils.NewPodCliqueSetBuilder("test-pcs", "default", uuid.NewUUID()).
+			WithReplicas(1).
+			WithTerminationDelay(4 * time.Hour).
+			WithCliqueStartupType(ptr.To(grovecorev1beta1.CliqueStartupTypeAnyOrder)).
+			WithPodCliqueTemplateSpec(
+				testutils.NewPodCliqueTemplateSpecBuilder("standalone").
+					WithReplicas(standaloneReplicas).
+					WithRoleName("standalone-role").
+					WithMinAvailable(1).
+					Build()).
+			WithPodCliqueTemplateSpec(
+				testutils.NewPodCliqueTemplateSpecBuilder("member").
+					WithReplicas(memberReplicas).
+					WithRoleName("member-role").
+					WithMinAvailable(1).
+					Build()).
+			WithPodCliqueScalingGroupConfig(grovecorev1beta1.PodCliqueScalingGroupConfig{
+				Name:         "sg",
+				CliqueNames:  []string{"member"},
+				Replicas:     ptr.To(pcsgReplicas),
+				MinAvailable: ptr.To(int32(1)),
+			}).
+			Build()
+	}
+
+	tests := []struct {
+		// name identifies this test case
+		name string
+		// oldObj is the old version of the object
+		oldObj *grovecorev1beta1.PodCliqueSet
+		// newObj is the new version of the object
+		newObj *grovecorev1beta1.PodCliqueSet
+		// expectedWarnings are substrings expected in the warnings, in order
+		expectedWarnings []string
+	}{
+		{
+			name:   "unchanged replicas produce no warning",
+			oldObj: newPCS(2, 2, 1),
+			newObj: newPCS(2, 2, 1),
+		},
+		{
+			name:   "standalone clique, member clique and scaling group replicas changes each produce a warning",
+			oldObj: newPCS(2, 2, 1),
+			newObj: newPCS(3, 4, 2),
+			expectedWarnings: []string{
+				"spec.template.cliques[standalone].spec.replicas changed from 2 to 3: the new value applies only to PodCliques created from now on; existing ones must be scaled directly with kubectl scale pclq",
+				"spec.template.cliques[member].spec.replicas changed from 2 to 4: the new value applies only to PodCliques created from now on; existing ones must be scaled directly with kubectl scale pclq",
+				"spec.template.podCliqueScalingGroups[sg].replicas changed from 1 to 2: the new value applies only to PodCliqueScalingGroups created from now on; existing ones must be scaled directly with kubectl scale pcsg",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cl := testutils.NewTestClientBuilder().Build()
+			mgr := &testutils.FakeManager{
+				Client: cl,
+				Scheme: cl.Scheme(),
+				Logger: logr.Discard(),
+			}
+			cfg := groveconfigv1beta1.OperatorConfiguration{
+				TopologyAwareScheduling: getDefaultTASConfig(),
+				Network:                 getDefaultNetworkConfig(),
+				Scheduler:               groveconfigv1beta1.SchedulerConfiguration{Profiles: []groveconfigv1beta1.SchedulerProfile{{Name: groveconfigv1beta1.SchedulerNameKube}}, DefaultProfileName: string(groveconfigv1beta1.SchedulerNameKube)},
+			}
+			handler := NewHandler(mgr, &cfg, testutils.NewDefaultFakeRegistry())
+
+			ctx := admission.NewContextWithRequest(context.Background(), admission.Request{
+				AdmissionRequest: admissionv1.AdmissionRequest{Operation: admissionv1.Update},
+			})
+			warnings, err := handler.ValidateUpdate(ctx, tt.oldObj, tt.newObj)
+			require.NoError(t, err)
+
+			require.Len(t, warnings, len(tt.expectedWarnings))
+			for i, expected := range tt.expectedWarnings {
+				assert.Contains(t, warnings[i], expected)
 			}
 		})
 	}

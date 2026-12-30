@@ -16,6 +16,7 @@ package webhook
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 
 	configv1beta1 "github.com/ai-dynamo/grove/operator/api/config/v1beta1"
@@ -25,7 +26,9 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
+	ctrlconversion "sigs.k8s.io/controller-runtime/pkg/webhook/conversion"
 )
 
 // TestGenerateReconcilerServiceAccountUsername tests the generation of service account usernames
@@ -97,6 +100,33 @@ func TestRegisterWebhooks_WithoutAuthorizer(t *testing.T) {
 	}
 	err := Register(mgr, &operatorCfg, &testutils.FakeSchedulerRegistry{})
 	require.NoError(t, err)
+}
+
+// failingConverterRegistry is a converter registry that rejects every converter with err.
+type failingConverterRegistry struct {
+	ctrlconversion.Registry
+	err error
+}
+
+func (r failingConverterRegistry) RegisterConverter(schema.GroupKind, ctrlconversion.Converter) error {
+	return r.err
+}
+
+// TestRegisterWebhooks_WrapsHandlerError tests that the cause of a failed handler registration can be
+// reached with errors.Is.
+func TestRegisterWebhooks_WrapsHandlerError(t *testing.T) {
+	cl := testutils.NewTestClientBuilder().Build()
+	mgr := &testutils.FakeManager{
+		Client:            cl,
+		Scheme:            cl.Scheme(),
+		Logger:            logr.Discard(),
+		WebhookServer:     webhook.NewServer(webhook.Options{}),
+		ConverterRegistry: failingConverterRegistry{err: assert.AnError},
+	}
+
+	err := Register(mgr, &configv1beta1.OperatorConfiguration{}, &testutils.FakeSchedulerRegistry{})
+
+	require.ErrorIs(t, err, assert.AnError)
 }
 
 // TestRegisterWebhooks_WithAuthorizerMissingEnvVar tests that registration fails
@@ -190,13 +220,8 @@ func TestRegisterWebhooks_WithAuthorizerSuccess(t *testing.T) {
 	t.Setenv(constants.EnvVarServiceAccountName, "test-sa")
 
 	// Create a temporary namespace file
-	tmpFile, err := os.CreateTemp("", "namespace")
-	require.NoError(t, err)
-	defer os.Remove(tmpFile.Name())
-
-	_, err = tmpFile.WriteString("test-namespace")
-	require.NoError(t, err)
-	tmpFile.Close()
+	namespaceFile := filepath.Join(t.TempDir(), "namespace")
+	require.NoError(t, os.WriteFile(namespaceFile, []byte("test-namespace"), 0o600))
 
 	// Temporarily override the namespace file path
 	originalNamespaceFile := constants.OperatorNamespaceFile
@@ -216,7 +241,7 @@ func TestRegisterWebhooks_WithAuthorizerSuccess(t *testing.T) {
 		Network:                 configv1beta1.NetworkAcceleration{},
 		Scheduler:               configv1beta1.SchedulerConfiguration{Profiles: []configv1beta1.SchedulerProfile{{Name: configv1beta1.SchedulerNameKube}}, DefaultProfileName: string(configv1beta1.SchedulerNameKube)},
 	}
-	err = Register(mgr, &operatorCfg, &testutils.FakeSchedulerRegistry{})
+	err := Register(mgr, &operatorCfg, &testutils.FakeSchedulerRegistry{})
 	// Will error because it tries to read the hardcoded namespace file path
 	require.Error(t, err)
 }

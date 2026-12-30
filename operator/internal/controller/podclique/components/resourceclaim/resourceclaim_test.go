@@ -513,7 +513,7 @@ func TestReplicaIndicesWithRemainingResourcesRejectsInvalidLegacyMetadata(t *tes
 			require.ErrorAs(t, err, &observationError)
 			assert.Equal(t, errCodeGetPCSReplicaIndex, observationError.Code)
 			assert.Equal(t, component.OperationObservePCSReplicaResources, observationError.Operation)
-			assert.NotNil(t, observationError.Cause)
+			assert.Error(t, observationError.Cause)
 			if tc.wantCause != nil {
 				assert.ErrorIs(t, err, tc.wantCause)
 			}
@@ -817,7 +817,7 @@ func TestSyncRejectsMissingPCSReplicaIndexOnMemberPodClique(t *testing.T) {
 	require.ErrorAs(t, err, &syncError)
 	assert.Equal(t, errCodeGetPCSReplicaIndex, syncError.Code)
 	assert.Equal(t, component.OperationSync, syncError.Operation)
-	assert.NotNil(t, syncError.Cause)
+	assert.Error(t, syncError.Cause)
 
 	claimList := &resourcev1.ResourceClaimList{}
 	require.NoError(t, cl.List(t.Context(), claimList))

@@ -37,11 +37,7 @@ var _ scheduler.TopologyAwareBackend = (*schedulerBackend)(nil)
 
 // TopologyGVR returns the GroupVersionResource of the KAI Topology CRD.
 func (b *schedulerBackend) TopologyGVR() schema.GroupVersionResource {
-	return schema.GroupVersionResource{
-		Group:    "kai.scheduler",
-		Version:  "v1alpha1",
-		Resource: "topologies",
-	}
+	return kaitopologyv1alpha1.GroupVersion.WithResource("topologies")
 }
 
 // TopologyResourceName returns the name of the KAI Topology resource for the given ClusterTopologyBinding.
@@ -57,7 +53,7 @@ func (b *schedulerBackend) SyncTopology(ctx context.Context, k8sClient client.Cl
 	}
 	logger := log.FromContext(ctx)
 
-	desiredTopology, err := buildKAITopology(ct.Name, ct, b.scheme)
+	desiredTopology, err := buildKAITopology(ct, b.scheme)
 	if err != nil {
 		return fmt.Errorf("failed to build KAI Topology: %w", err)
 	}
@@ -98,18 +94,13 @@ func (b *schedulerBackend) OnTopologyDelete(_ context.Context, _ client.Client, 
 	return nil
 }
 
-func buildKAITopology(name string, clusterTopology *grovecorev1beta1.ClusterTopologyBinding, scheme *runtime.Scheme) (*kaitopologyv1alpha1.Topology, error) {
-	kaiTopologyLevels := lo.Map(clusterTopology.Spec.Levels, func(clusterTopologyLevel grovecorev1beta1.TopologyLevel, _ int) kaitopologyv1alpha1.TopologyLevel {
-		return kaitopologyv1alpha1.TopologyLevel{
-			NodeLabel: clusterTopologyLevel.Key,
-		}
-	})
+func buildKAITopology(clusterTopology *grovecorev1beta1.ClusterTopologyBinding, scheme *runtime.Scheme) (*kaitopologyv1alpha1.Topology, error) {
 	kaiTopology := &kaitopologyv1alpha1.Topology{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: name,
+			Name: clusterTopology.Name,
 		},
 		Spec: kaitopologyv1alpha1.TopologySpec{
-			Levels: kaiTopologyLevels,
+			Levels: desiredKAITopologyLevels(clusterTopology),
 		},
 	}
 	if err := controllerutil.SetControllerReference(clusterTopology, kaiTopology, scheme); err != nil {

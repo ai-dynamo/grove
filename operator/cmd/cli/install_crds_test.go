@@ -15,7 +15,6 @@
 package cli
 
 import (
-	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -64,7 +63,7 @@ func TestParseCRDInstallerOptions(t *testing.T) {
 			got, err := ParseCRDInstallerOptions(test.args)
 			if test.wantErr {
 				require.Error(t, err)
-				assert.True(t, errors.Is(err, errParseCLIArgs))
+				assert.ErrorIs(t, err, errParseCLIArgs)
 				return
 			}
 			require.NoError(t, err)

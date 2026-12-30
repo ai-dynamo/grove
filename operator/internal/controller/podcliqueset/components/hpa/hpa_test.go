@@ -150,7 +150,7 @@ func TestComputeExpectedHPAs(t *testing.T) {
 			r := &_resource{}
 			result := r.computeExpectedHPAs(tt.pcs, []int{0})
 
-			assert.Equal(t, len(tt.expected), len(result), "Number of HPAs should match")
+			assert.Len(t, result, len(tt.expected), "Number of HPAs should match")
 
 			for i, expected := range tt.expected {
 				assert.Equal(t, expected.targetScaleResourceKind, result[i].targetScaleResourceKind)
@@ -295,7 +295,7 @@ func TestReplicaIndicesWithRemainingResources(t *testing.T) {
 				require.ErrorAs(t, err, &observationError)
 				assert.Equal(t, tc.wantErrorCode, observationError.Code)
 				assert.Equal(t, component.OperationObservePCSReplicaResources, observationError.Operation)
-				assert.NotNil(t, observationError.Cause)
+				assert.Error(t, observationError.Cause)
 				assert.Nil(t, remainingPCSReplicaIndices)
 				return
 			}
@@ -572,7 +572,7 @@ func TestBuildResource(t *testing.T) {
 			require.ErrorAs(t, err, &referenceError)
 			assert.Equal(t, errCodeSetControllerReference, referenceError.Code)
 			assert.Equal(t, component.OperationSync, referenceError.Operation)
-			assert.NotNil(t, referenceError.Cause)
+			assert.Error(t, referenceError.Cause)
 			assert.Equal(t, tt.expectedMinReplicas, *hpa.Spec.MinReplicas,
 				"MinReplicas should be correctly set")
 			assert.Equal(t, tt.expectedMaxReplicas, hpa.Spec.MaxReplicas,

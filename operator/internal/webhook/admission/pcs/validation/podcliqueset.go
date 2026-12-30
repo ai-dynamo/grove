@@ -83,7 +83,7 @@ func (v *pcsValidator) validate() ([]string, field.ErrorList) {
 	allErrs := field.ErrorList{}
 
 	allErrs = append(allErrs, apivalidation.ValidateObjectMeta(&v.pcs.ObjectMeta, true,
-		apivalidation.NameIsDNSSubdomain, field.NewPath("metadata"))...)
+		v.hostnamePartName(), field.NewPath("metadata"))...)
 	fldPath := field.NewPath("spec")
 	warnings, errs := v.validatePodCliqueSetSpec(fldPath)
 	if len(errs) != 0 {
@@ -91,6 +91,18 @@ func (v *pcsValidator) validate() ([]string, field.ErrorList) {
 	}
 
 	return warnings, allErrs
+}
+
+// hostnamePartName returns the check for the PodCliqueSet, PodClique and
+// PodCliqueScalingGroup names, which become part of Pod hostnames. A new object
+// needs DNS labels (no dots). An update keeps the DNS subdomain check: these
+// names are immutable, so an object created with a dot can still be updated
+// and its finalizer removed.
+func (v *pcsValidator) hostnamePartName() apivalidation.ValidateNameFunc {
+	if v.operation == admissionv1.Create {
+		return apivalidation.NameIsDNSLabel
+	}
+	return apivalidation.NameIsDNSSubdomain
 }
 
 // validatePodCliqueSetSpec validates the specification of a PodCliqueSet object.
@@ -254,7 +266,9 @@ func (v *pcsValidator) validatePodCliqueTemplates(fldPath *field.Path) ([]string
 	var warnings []string
 	cliqueTemplateSpecs := v.pcs.Spec.Template.Cliques
 	if len(cliqueTemplateSpecs) == 0 {
+		// Nothing to validate if cliqueTemplateSpecs is empty
 		allErrs = append(allErrs, field.Required(fldPath, "at least one PodClique must be defined"))
+		return warnings, allErrs
 	}
 
 	// Get all clique names that belong to scaling groups.
@@ -282,7 +296,7 @@ func (v *pcsValidator) validatePodCliqueTemplates(fldPath *field.Path) ([]string
 	schedulerErrs := v.validateSchedulerNames(schedulerNames, fldPath)
 	allErrs = append(allErrs, schedulerErrs...)
 
-	if v.isStartupTypeExplicit() {
+	if v.startupOrdering().ReadsStartsAfter() {
 		allErrs = append(allErrs, validateCliqueDependencies(cliqueTemplateSpecs, fldPath)...)
 	}
 
@@ -309,6 +323,11 @@ func (v *pcsValidator) validateSchedulerNames(schedulerNames []string, fldPath *
 		allErrs = append(allErrs, field.Invalid(specPath, strings.Join(uniqueSchedulerNames, ", "), "the schedulerName for all pods have to be the same"))
 	}
 
+	if len(uniqueSchedulerNames) == 0 {
+		// An empty uniqueSchedulerNames implies an empty pcs.Spec.Template.Cliques
+		return allErrs
+	}
+
 	// Check-2: Validate that the resolved scheduler is enabled.
 	pcsSchedulerName := uniqueSchedulerNames[0]
 	// default-scheduler is always valid; any other name must appear in the registry of enabled OperatorConfiguration backends.
@@ -322,12 +341,12 @@ func (v *pcsValidator) validateSchedulerNames(schedulerNames []string, fldPath *
 	return allErrs
 }
 
-// validatePodCliqueNameConstraints validates that PodClique names meet DNS subdomain requirements and pod naming constraints.
+// validatePodCliqueNameConstraints validates that PodClique names are DNS labels and meet pod naming constraints.
 func (v *pcsValidator) validatePodCliqueNameConstraints(fldPath *field.Path, cliqueTemplateSpec *grovecorev1beta1.PodCliqueTemplateSpec, scalingGroupCliqueNames sets.Set[string]) field.ErrorList {
 	allErrs := field.ErrorList{}
-	if err := apivalidation.NameIsDNSSubdomain(cliqueTemplateSpec.Name, false); err != nil {
+	if msgs := v.hostnamePartName()(cliqueTemplateSpec.Name, false); len(msgs) > 0 {
 		allErrs = append(allErrs, field.Invalid(fldPath.Child("name"), cliqueTemplateSpec.Name,
-			"invalid PodCliqueTemplateSpec name, must be a valid DNS subdomain"))
+			"invalid PodCliqueTemplateSpec name: "+strings.Join(msgs, ", ")))
 	}
 
 	// Only validate pod name constraints for PodCliques that are NOT part of any scaling group
@@ -360,9 +379,9 @@ func (v *pcsValidator) validatePodCliqueScalingGroupConfigs(fldPath *field.Path)
 	var cliqueNamesAcrossAllScalingGroups []string
 
 	for i, scalingGroupConfig := range v.pcs.Spec.Template.PodCliqueScalingGroupConfigs {
-		if err := apivalidation.NameIsDNSSubdomain(scalingGroupConfig.Name, false); err != nil {
+		if msgs := v.hostnamePartName()(scalingGroupConfig.Name, false); len(msgs) > 0 {
 			allErrs = append(allErrs, field.Invalid(fldPath.Index(i).Child("name"), scalingGroupConfig.Name,
-				"invalid PodCliqueScalingGroupConfig name, must be a valid DNS subdomain"))
+				"invalid PodCliqueScalingGroupConfig name: "+strings.Join(msgs, ", ")))
 		}
 		pclqScalingGroupNames = append(pclqScalingGroupNames, scalingGroupConfig.Name)
 		cliqueNamesAcrossAllScalingGroups = append(cliqueNamesAcrossAllScalingGroups, scalingGroupConfig.CliqueNames...)
@@ -662,7 +681,7 @@ func (v *pcsValidator) validatePodCliqueSpec(name string, cliqueSpec grovecorev1
 		}
 	}
 
-	if v.isStartupTypeExplicit() && len(cliqueSpec.StartsAfter) > 0 {
+	if v.startupOrdering().ReadsStartsAfter() && len(cliqueSpec.StartsAfter) > 0 {
 		for _, dep := range cliqueSpec.StartsAfter {
 			if utils.IsEmptyStringType(dep) {
 				allErrs = append(allErrs, field.Required(fldPath.Child("startsAfter"), "clique dependency must not be empty"))
@@ -689,9 +708,8 @@ func (v *pcsValidator) validatePodCliqueSpec(name string, cliqueSpec grovecorev1
 	return warnings, allErrs
 }
 
-// isStartupTypeExplicit returns true if the startup type is Explicit.
-func (v *pcsValidator) isStartupTypeExplicit() bool {
-	return v.pcs.Spec.Template.StartupType != nil && *v.pcs.Spec.Template.StartupType == grovecorev1beta1.CliqueStartupTypeExplicit
+func (v *pcsValidator) startupOrdering() componentutils.StartupOrdering {
+	return componentutils.StartupOrderingFor(v.pcs.Spec.Template.StartupType)
 }
 
 // validateScaleConfig validates autoscaling configuration ensuring minReplicas and maxReplicas are properly set relative to minAvailable.
@@ -717,8 +735,10 @@ func (v *pcsValidator) validatePodSpec(spec corev1.PodSpec, fldPath *field.Path)
 	allErrs := field.ErrorList{}
 	var warnings []string
 
-	if !utils.IsEmptyStringType(spec.RestartPolicy) {
-		warnings = append(warnings, "restartPolicy will be ignored, it will be set to Always")
+	// The defaulting webhook sets an empty restartPolicy to Always and keeps any other value.
+	if !utils.IsEmptyStringType(spec.RestartPolicy) && spec.RestartPolicy != corev1.RestartPolicyAlways {
+		warnings = append(warnings, fmt.Sprintf("%s: with %s, a Pod whose containers exit can reach phase Succeeded or Failed. Grove deletes and replaces such a Pod",
+			fldPath.Child("restartPolicy"), spec.RestartPolicy))
 	}
 
 	specFldPath := fldPath.Child("spec")
@@ -867,6 +887,45 @@ func (v *pcsValidator) validatePodCliqueScalingGroupConfigsUpdate(oldPCS *grovec
 	}
 
 	return allErrs
+}
+
+// templateReplicasChangeWarnings returns one warning per clique or scaling group, matched by name, whose replicas
+// under spec.template changed. Controllers preserve the replicas of existing PodCliques and PodCliqueScalingGroups,
+// so such a change only affects children created afterward.
+// TODO(omerap12): consolidate all warning and error functions under validate()
+func (v *pcsValidator) templateReplicasChangeWarnings(oldPCS *grovecorev1beta1.PodCliqueSet) []string {
+	var warnings []string
+	fldPath := field.NewPath("spec", "template")
+
+	oldCliqueReplicas := make(map[string]int32, len(oldPCS.Spec.Template.Cliques))
+	for _, clique := range oldPCS.Spec.Template.Cliques {
+		if clique != nil {
+			oldCliqueReplicas[clique.Name] = clique.Spec.Replicas
+		}
+	}
+	for _, clique := range v.pcs.Spec.Template.Cliques {
+		if clique == nil {
+			continue
+		}
+		if oldReplicas, ok := oldCliqueReplicas[clique.Name]; ok && oldReplicas != clique.Spec.Replicas {
+			warnings = append(warnings, fmt.Sprintf("%s changed from %d to %d: the new value applies only to PodCliques created from now on; existing ones must be scaled directly with kubectl scale pclq",
+				fldPath.Child("cliques").Key(clique.Name).Child("spec", "replicas"), oldReplicas, clique.Spec.Replicas))
+		}
+	}
+
+	// Replicas defaults to 1 for a PodCliqueScalingGroupConfig.
+	oldPCSGReplicas := lo.SliceToMap(oldPCS.Spec.Template.PodCliqueScalingGroupConfigs, func(config grovecorev1beta1.PodCliqueScalingGroupConfig) (string, int32) {
+		return config.Name, ptr.Deref(config.Replicas, 1)
+	})
+	for _, config := range v.pcs.Spec.Template.PodCliqueScalingGroupConfigs {
+		newReplicas := ptr.Deref(config.Replicas, 1)
+		if oldReplicas, ok := oldPCSGReplicas[config.Name]; ok && oldReplicas != newReplicas {
+			warnings = append(warnings, fmt.Sprintf("%s changed from %d to %d: the new value applies only to PodCliqueScalingGroups created from now on; existing ones must be scaled directly with kubectl scale pcsg",
+				fldPath.Child("podCliqueScalingGroups").Key(config.Name).Child("replicas"), oldReplicas, newReplicas))
+		}
+	}
+
+	return warnings
 }
 
 func (v *pcsValidator) validateTopologyConstraintsUpdate(oldPCS *grovecorev1beta1.PodCliqueSet) field.ErrorList {
@@ -1126,11 +1185,6 @@ func resolveEffectiveTopologyNameFieldErrors(pcs *grovecorev1beta1.PodCliqueSet)
 	return topologyObserver.resolvedTopologyName, nil
 }
 
-// requiresOrderValidation checks if the StartupType requires clique order validation.
-func requiresOrderValidation(startupType *grovecorev1beta1.CliqueStartupType) bool {
-	return startupType != nil && (*startupType == grovecorev1beta1.CliqueStartupTypeInOrder || *startupType == grovecorev1beta1.CliqueStartupTypeExplicit)
-}
-
 // validatePodCliqueUpdate validates that PodClique updates maintain composition, order (when required), and immutable fields.
 func (v *pcsValidator) validatePodCliqueUpdate(oldPCS *grovecorev1beta1.PodCliqueSet, fldPath *field.Path) field.ErrorList {
 	allErrs := field.ErrorList{}
@@ -1148,7 +1202,7 @@ func (v *pcsValidator) validatePodCliqueUpdate(oldPCS *grovecorev1beta1.PodCliqu
 	lo.ForEach(oldCliques, func(clique *grovecorev1beta1.PodCliqueTemplateSpec, i int) {
 		oldCliqueIndexMap[clique.Name] = lo.Tuple2[int, *grovecorev1beta1.PodCliqueTemplateSpec]{A: i, B: clique}
 	})
-	orderIsEnforced := requiresOrderValidation(v.pcs.Spec.Template.StartupType)
+	orderIsEnforced := v.startupOrdering().FixesCliqueOrder()
 	// Validate each new clique against its corresponding old clique
 	for newCliqueIndex, newClique := range newCliques {
 		oldIndexCliqueTuple, exists := oldCliqueIndexMap[newClique.Name]
@@ -1157,9 +1211,6 @@ func (v *pcsValidator) validatePodCliqueUpdate(oldPCS *grovecorev1beta1.PodCliqu
 			continue
 		}
 
-		// Validate clique order for StartupType InOrder and Explicit
-		// If the StartupType is InOrder or Explicit, the order of cliques cannot change
-		// the index new clique is compared with the index of the old clique
 		if orderIsEnforced && newCliqueIndex != oldIndexCliqueTuple.A {
 			allErrs = append(allErrs, field.Invalid(fldPath, newClique.Name,
 				fmt.Sprintf("clique order cannot be changed when StartupType is InOrder or Explicit. Expected '%s' at position %d, got '%s'",
@@ -1209,8 +1260,9 @@ func validateMinAvailableUpdate(
 //
 // After the separators and reservedReplicaIndexDigits for each index, the names may use 49 characters together
 // in a PodCliqueScalingGroup and 54 for a standalone PodClique. The PodClique name (the hostname without the pod
-// index) is then also a valid label value. Pod names, which append a random suffix to the PodClique name, may be
-// longer than 63 characters; that is allowed because Grove sets the hostname explicitly.
+// index) is then also a valid label value. Pod names do not need to fit this budget because Grove sets the hostname
+// explicitly. Pods are created with the GenerateName "<podclique-name>-", and the API server keeps at most 58
+// characters of that prefix, so the name of a Pod does not always start with the full PodClique name.
 func validatePodNameConstraints(pcsName, pcsgName, pclqName string) error {
 	resourceNameLength := len(pcsName) + len(pclqName)
 	replicaIndices := 2
