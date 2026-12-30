@@ -735,8 +735,10 @@ func (v *pcsValidator) validatePodSpec(spec corev1.PodSpec, fldPath *field.Path)
 	allErrs := field.ErrorList{}
 	var warnings []string
 
-	if !utils.IsEmptyStringType(spec.RestartPolicy) {
-		warnings = append(warnings, "restartPolicy will be ignored, it will be set to Always")
+	// The defaulting webhook sets an empty restartPolicy to Always and keeps any other value.
+	if !utils.IsEmptyStringType(spec.RestartPolicy) && spec.RestartPolicy != corev1.RestartPolicyAlways {
+		warnings = append(warnings, fmt.Sprintf("%s: with %s, a Pod whose containers exit can reach phase Succeeded or Failed. Grove deletes and replaces such a Pod",
+			fldPath.Child("restartPolicy"), spec.RestartPolicy))
 	}
 
 	specFldPath := fldPath.Child("spec")

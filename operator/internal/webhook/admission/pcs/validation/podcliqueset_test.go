@@ -2636,6 +2636,41 @@ func TestValidateRevisionHistoryLimit(t *testing.T) {
 	}
 }
 
+// TestRestartPolicyWarning checks that only a restartPolicy other than Always is warned about. The
+// defaulting webhook runs first and sets an empty restartPolicy to Always, so Always must not warn.
+func TestRestartPolicyWarning(t *testing.T) {
+	for _, tc := range []struct {
+		restartPolicy corev1.RestartPolicy
+		wantWarnings  []string
+	}{
+		{restartPolicy: corev1.RestartPolicyAlways},
+		{
+			restartPolicy: corev1.RestartPolicyNever,
+			wantWarnings: []string{
+				"spec.template.cliques[0].spec.podSpec.restartPolicy: with Never, a Pod whose containers exit can reach phase Succeeded or Failed. Grove deletes and replaces such a Pod",
+			},
+		},
+		{
+			restartPolicy: corev1.RestartPolicyOnFailure,
+			wantWarnings: []string{
+				"spec.template.cliques[0].spec.podSpec.restartPolicy: with OnFailure, a Pod whose containers exit can reach phase Succeeded or Failed. Grove deletes and replaces such a Pod",
+			},
+		},
+	} {
+		for _, operation := range []admissionv1.Operation{admissionv1.Create, admissionv1.Update} {
+			t.Run(fmt.Sprintf("%s on %s", tc.restartPolicy, operation), func(t *testing.T) {
+				pcs := createTestPodCliqueSet("test")
+				pcs.Spec.Template.Cliques[0].Spec.PodSpec.RestartPolicy = tc.restartPolicy
+				validator := newPCSValidator(pcs, operation, defaultTASConfig(),
+					groveconfigv1beta1.SchedulerConfiguration{}, nil, testutils.NewDefaultFakeRegistry())
+				warnings, errs := validator.validate()
+				require.Empty(t, errs)
+				assert.Equal(t, tc.wantWarnings, warnings)
+			})
+		}
+	}
+}
+
 // ---------------------------- Helper Functions ----------------------------
 
 // defaultTASConfig returns a default TAS configuration with TAS disabled.
