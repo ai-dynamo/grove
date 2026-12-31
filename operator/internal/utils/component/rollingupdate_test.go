@@ -109,6 +109,12 @@ func TestEffectiveMaxUnavailable(t *testing.T) {
 			minAvailable:   2,
 			want:           5,
 		},
+		{
+			description:    "OnDelete nil rollingUpdate returns the RollingCreate default",
+			rollingUpdate:  nil,
+			updateStrategy: grovecorev1beta1.OnDeleteStrategy,
+			want:           int(DefaultRollingRecreateMaxUnavailable),
+		},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.description, func(t *testing.T) {

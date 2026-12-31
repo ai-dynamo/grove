@@ -15,6 +15,8 @@
 package component
 
 import (
+	"time"
+
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -53,13 +55,11 @@ func CoherentMaxUnavailableByComponent(pcs *grovecorev1beta1.PodCliqueSet, inSco
 // The defaulting webhook preserves nil for omitted MaxUnavailable values so the Coherent default
 // follows changes to MinAvailable.
 func EffectiveMaxUnavailable(rollingUpdate *grovecorev1beta1.RollingUpdateConfiguration, updateStrategy grovecorev1beta1.UpdateStrategyType, minAvailable int32) int {
+	rules := NewRollingUpdateRules(updateStrategy)
 	if rollingUpdate != nil && rollingUpdate.MaxUnavailable != nil {
 		return int(*rollingUpdate.MaxUnavailable)
 	}
-	if updateStrategy == grovecorev1beta1.CoherentStrategy {
-		return int(minAvailable)
-	}
-	return int(DefaultRollingRecreateMaxUnavailable)
+	return int(rules.DefaultMaxUnavailable(minAvailable))
 }
 
 // CoherentMinAvailableByComponent returns the MinAvailable of each in-scope component under the
@@ -92,4 +92,100 @@ func CoherentMinAvailableByComponent(pcs *grovecorev1beta1.PodCliqueSet, inScope
 func ComputeAllowedBudget(desiredNumUnits, numReadyUnits, effectiveMaxUnavailable int) int {
 	unavailable := desiredNumUnits - numReadyUnits
 	return max(0, effectiveMaxUnavailable-unavailable)
+}
+
+// RollingUpdateRules is what one UpdateStrategyType means for a strategy's rollingUpdate settings.
+type RollingUpdateRules interface {
+	// AllowsRollingUpdate reports whether a strategy allows a rolling update.
+	AllowsRollingUpdate() bool
+	// InclusiveLowerBoundMaxUnavailable returns the smallest valid maxUnavailable for a strategy with the given minAvailable.
+	InclusiveLowerBoundMaxUnavailable(minAvailable int32) int32
+	// DefaultMaxUnavailable returns the maxUnavailable to use when the strategy sets none.
+	DefaultMaxUnavailable(minAvailable int32) int32
+	// ExclusiveLowerBoundProgressDeadline returns the value that progressDeadline must be greater than for the strategy.
+	ExclusiveLowerBoundProgressDeadline() time.Duration
+}
+
+// NewRollingUpdateRules returns the RollingUpdateRules for the given update strategy.
+func NewRollingUpdateRules(updateStrategy grovecorev1beta1.UpdateStrategyType) RollingUpdateRules {
+	switch updateStrategy {
+	case grovecorev1beta1.RollingRecreateStrategy:
+		return &RollingRecreateRollingUpdateRules{}
+	case grovecorev1beta1.CoherentStrategy:
+		return &CoherentRollingUpdateRules{}
+	case grovecorev1beta1.OnDeleteStrategy:
+		return &OnDeleteRollingUpdateRules{}
+	default:
+		return &RollingRecreateRollingUpdateRules{}
+	}
+}
+
+// RollingRecreateRollingUpdateRules implements RollingUpdateRules for the RollingRecreate update strategy.
+type RollingRecreateRollingUpdateRules struct{}
+
+// AllowsRollingUpdate reports whether a RollingRecreate strategy allows a rolling update.
+func (r *RollingRecreateRollingUpdateRules) AllowsRollingUpdate() bool {
+	return true
+}
+
+// InclusiveLowerBoundMaxUnavailable returns the smallest valid maxUnavailable for a RollingRecreate strategy with the given minAvailable.
+func (r *RollingRecreateRollingUpdateRules) InclusiveLowerBoundMaxUnavailable(_ int32) int32 {
+	return 1
+}
+
+// DefaultMaxUnavailable returns the maxUnavailable to use when the RollingRecreate strategy sets none.
+func (r *RollingRecreateRollingUpdateRules) DefaultMaxUnavailable(_ int32) int32 {
+	return DefaultRollingRecreateMaxUnavailable
+}
+
+// ExclusiveLowerBoundProgressDeadline returns the value that progressDeadline must be greater than for a RollingRecreate strategy.
+func (r *RollingRecreateRollingUpdateRules) ExclusiveLowerBoundProgressDeadline() time.Duration {
+	return 0
+}
+
+// CoherentRollingUpdateRules implements RollingUpdateRules for the Coherent update strategy.
+type CoherentRollingUpdateRules struct{}
+
+// AllowsRollingUpdate reports whether a Coherent strategy allows a rolling update.
+func (r *CoherentRollingUpdateRules) AllowsRollingUpdate() bool {
+	return true
+}
+
+// InclusiveLowerBoundMaxUnavailable returns the smallest valid maxUnavailable for a Coherent strategy with the given minAvailable.
+func (r *CoherentRollingUpdateRules) InclusiveLowerBoundMaxUnavailable(minAvailable int32) int32 {
+	return minAvailable
+}
+
+// DefaultMaxUnavailable returns the maxUnavailable to use when the Coherent strategy sets none.
+func (r *CoherentRollingUpdateRules) DefaultMaxUnavailable(minAvailable int32) int32 {
+	return minAvailable
+}
+
+// ExclusiveLowerBoundProgressDeadline returns the value that progressDeadline must be greater than for a Coherent strategy.
+func (r *CoherentRollingUpdateRules) ExclusiveLowerBoundProgressDeadline() time.Duration {
+	return 0
+}
+
+// OnDeleteRollingUpdateRules implements RollingUpdateRules for the OnDelete update strategy.
+type OnDeleteRollingUpdateRules struct{}
+
+// AllowsRollingUpdate reports whether a OnDelete strategy allows a rolling update.
+func (r *OnDeleteRollingUpdateRules) AllowsRollingUpdate() bool {
+	return false
+}
+
+// InclusiveLowerBoundMaxUnavailable returns the smallest valid maxUnavailable for a OnDelete strategy with the given minAvailable.
+func (r *OnDeleteRollingUpdateRules) InclusiveLowerBoundMaxUnavailable(_ int32) int32 {
+	return 0
+}
+
+// DefaultMaxUnavailable returns the maxUnavailable to use when the OnDelete strategy sets none.
+func (r *OnDeleteRollingUpdateRules) DefaultMaxUnavailable(_ int32) int32 {
+	// Kept as 1 to preserve existing return value of EffectiveMaxUnavailable for OnDelete.
+	return 1
+}
+
+// ExclusiveLowerBoundProgressDeadline returns the value that progressDeadline must be greater than for a OnDelete strategy.
+func (r *OnDeleteRollingUpdateRules) ExclusiveLowerBoundProgressDeadline() time.Duration {
+	return 0
 }
