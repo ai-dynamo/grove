@@ -819,6 +819,21 @@ func Test_Kueue6_ValidatePodCliqueSetAndScaleRejection(t *testing.T) {
 		}
 	})
 
+	t.Run("changing Pod placement on a rolling update is rejected", func(t *testing.T) {
+		pcs := newPCS("kueue-t6-placement-change")
+		pcs.Spec.Template.Cliques = []*corev1beta1.PodCliqueTemplateSpec{kueueSchedulerClique("worker", 1, 1)}
+		if err := tc.Client.Create(ctx, pcs); err != nil {
+			t.Fatalf("Failed to create PodCliqueSet %s: %v", pcs.Name, err)
+		}
+
+		patch := client.MergeFrom(pcs.DeepCopy())
+		pcs.Spec.Template.Cliques[0].Spec.PodSpec.NodeSelector = map[string]string{"rack": "rack-2"}
+		err := tc.Client.Patch(ctx, pcs, patch)
+		if err == nil || !strings.Contains(err.Error(), `changing nodeSelector of PodClique "worker"`) {
+			t.Fatalf("Expected the Kueue backend to reject a node selector change, got %v", err)
+		}
+	})
+
 	Logger.Info("Test_Kueue6_ValidatePodCliqueSetAndScaleRejection completed successfully!")
 }
 
