@@ -908,6 +908,39 @@ func TestBackend_SyncPodGang_MappingFailuresDoNotCreatePodGroup(t *testing.T) {
 	}
 }
 
+func TestInheritRuntimeManagedFields_TopologyConstraint(t *testing.T) {
+	preferred := kaischedulingv2alpha2.TopologyConstraint{Topology: "pool", PreferredTopologyLevel: "host"}
+	required := kaischedulingv2alpha2.TopologyConstraint{Topology: "workload", RequiredTopologyLevel: "rack"}
+	tests := []struct {
+		name    string
+		source  string
+		desired kaischedulingv2alpha2.TopologyConstraint
+		want    kaischedulingv2alpha2.TopologyConstraint
+	}{
+		{name: "preserve the node pool preference", source: "system", want: preferred},
+		{name: "explicit workload placement takes precedence", source: "system", desired: required, want: required},
+		{name: "clear stale user placement", source: "user"},
+		{name: "clear stale placement without a system source"},
+	}
+
+	b := &schedulerBackend{}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			existing := &kaischedulingv2alpha2.PodGroup{}
+			if tt.source != "" {
+				existing.Annotations = map[string]string{"topology.kai/source": tt.source}
+			}
+			existing.Spec.TopologyConstraint = preferred
+			desired := &kaischedulingv2alpha2.PodGroup{}
+			desired.Spec.TopologyConstraint = tt.desired
+
+			got := b.inheritRuntimeManagedFields(existing, desired)
+			assert.Equal(t, tt.want, got.Spec.TopologyConstraint)
+			assert.Equal(t, tt.desired, desired.Spec.TopologyConstraint)
+		})
+	}
+}
+
 func TestPodGroupsEqual_AllowsTargetOnlyMetadata(t *testing.T) {
 	desired := &kaischedulingv2alpha2.PodGroup{
 		ObjectMeta: metav1.ObjectMeta{
