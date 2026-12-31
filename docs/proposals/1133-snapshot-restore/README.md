@@ -85,7 +85,6 @@ flowchart TB
 ```
 
 - **Snapshot saves the capture pod once the app is ready.** It uses a check the app already has, such as its readiness route ([Part 4](#part-4-capturing-a-snapshot-steps-1-to-3-in-the-diagram)).
-- **A restored pod turns Ready only once Snapshot finishes the restore** ([Part 5](#part-5-creating-pods-from-a-snapshot-steps-4-and-5-in-the-diagram)).
 - **A restored app keeps the capture pod's startup values.** Values it read at startup, such as its pod index, are the capture pod's, not its own ([Limitations](#limitations)).
 
 ### Modes and their trade-off
