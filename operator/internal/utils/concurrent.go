@@ -79,6 +79,9 @@ func (r *RunResult) GetSummary() string {
 // Each successful batch doubles the size of the next batch. On any batch failure, execution halts immediately
 // and remaining tasks are marked as skipped. This prevents overwhelming kube-apiserver with concurrent requests.
 func RunConcurrentlyWithSlowStart(ctx context.Context, logger logr.Logger, initialBatchSize int, tasks []Task) RunResult {
+	// A non-positive initial batch size would run no tasks at all and report an empty
+	// result, so treat it as the smallest useful batch.
+	initialBatchSize = max(initialBatchSize, 1)
 	remaining := len(tasks)
 	aggregatedRunResult := RunResult{}
 	nextRunStartIndex := 0
@@ -104,9 +107,10 @@ func RunConcurrentlyAndWait(ctx context.Context, logger logr.Logger, tasks []Tas
 	return RunConcurrentlyWithBounds(ctx, logger, tasks, len(tasks))
 }
 
-// RunConcurrentlyWithBounds executes a slice of Tasks with at most `bound` taskConfigs running concurrently.
+// RunConcurrentlyWithBounds executes a slice of Tasks with at most `bound` tasks running concurrently.
+// A bound below 1 is treated as 1, so the tasks still run instead of being dropped or panicking.
 func RunConcurrentlyWithBounds(ctx context.Context, logger logr.Logger, tasks []Task, bound int) RunResult {
-	rg := newRunGroup(bound, logger)
+	rg := newRunGroup(len(tasks), max(bound, 1), logger)
 	for _, task := range tasks {
 		rg.trigger(ctx, task)
 	}
@@ -159,23 +163,31 @@ type runGroup struct {
 	logger    logr.Logger
 	wg        sync.WaitGroup
 	errTaskCh chan lo.Tuple2[string, error]
+	// sem holds one token per task allowed to run at the same time. trigger acquires a
+	// token before starting a task and the task releases it when it returns.
+	sem chan struct{}
 }
 
-// newRunGroup creates a new runGroup with a buffered error channel sized for the number of tasks.
-func newRunGroup(numTasks int, logger logr.Logger) *runGroup {
+// newRunGroup creates a runGroup that runs at most bound tasks at the same time, with a
+// buffered error channel sized for the number of tasks.
+func newRunGroup(numTasks, bound int, logger logr.Logger) *runGroup {
 	return &runGroup{
 		logger:    logger,
 		wg:        sync.WaitGroup{},
 		errTaskCh: make(chan lo.Tuple2[string, error], numTasks),
+		sem:       make(chan struct{}, bound),
 	}
 }
 
-// trigger starts a task in a new goroutine, capturing panics and errors.
+// trigger starts a task in a new goroutine, capturing panics and errors. It blocks until
+// fewer than the bound of tasks are running, so at most bound tasks execute at once.
 func (rg *runGroup) trigger(ctx context.Context, task Task) {
+	rg.sem <- struct{}{}
 	rg.wg.Add(1)
 	rg.logger.V(4).Info("triggering concurrent execution of task", "taskName", task.Name)
 	go func(task Task) {
 		defer rg.wg.Done()
+		defer func() { <-rg.sem }()
 		defer func() {
 			if v := recover(); v != nil {
 				stack := debug.Stack()
