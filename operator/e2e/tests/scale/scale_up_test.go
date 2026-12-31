@@ -182,9 +182,10 @@ func runScaleUpTest(t *testing.T, v scaleUpVariant) {
 		})
 
 		addFinalCheckAndDeletePhases(tracker, tc, scaleFinalCheckConfig{
-			targetReplicas: v.targetReplicas,
-			targetPods:     v.targetPods,
-			workloadName:   v.workloadName,
+			targetReplicas:    v.targetReplicas,
+			targetPods:        v.targetPods,
+			workloadName:      v.workloadName,
+			replicaIndexLimit: v.targetReplicas,
 		}, baseline)
 	})
 }

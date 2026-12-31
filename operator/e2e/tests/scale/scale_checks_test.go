@@ -53,6 +53,9 @@ type scaleFinalCheckConfig struct {
 	targetReplicas int
 	targetPods     int
 	workloadName   string
+	// Exclusive bound for a single scale operation. Leave unset for soak
+	// cycles, where retiring replicas can reserve indices across scale-outs.
+	replicaIndexLimit int
 }
 
 // addOperatorBaselinePhase snapshots grove-operator pod restart counts before
@@ -142,7 +145,7 @@ func runScaleFinalChecks(ctx context.Context, tc *testctx.TestContext, cfg scale
 		return fmt.Errorf("get PCS: %w", err)
 	}
 
-	if err := checkExpectedObjectGraph(pods, pclqList, pcsgList, cfg.targetReplicas, cfg.targetPods); err != nil {
+	if err := checkExpectedObjectGraph(pods, pclqList, pcsgList, cfg); err != nil {
 		return err
 	}
 	if err := checkNoStuckDeletions(pods, pclqList, pcsgList, podGangs); err != nil {
@@ -226,15 +229,13 @@ func snapshotOperatorRestarts(ctx context.Context, tc *testctx.TestContext) (map
 	return out, nil
 }
 
-// checkExpectedObjectGraph (check #1) asserts the post-scale child object graph:
-// exact live pod and PodClique counts match the target, zero PCSGs (all scale
-// fixtures use standalone cliques only), and no object carries a replica index
-// from beyond the target — the canonical leak signal.
-func checkExpectedObjectGraph(pods *corev1.PodList, pclqList *grovecorev1beta1.PodCliqueList, pcsgList *grovecorev1beta1.PodCliqueScalingGroupList, targetReplicas, targetPods int) error {
-	if got, want := len(pods.Items), targetPods; got != want {
+// Each scale fixture has one standalone PodClique per PCS replica. After
+// availability-aware scale-in, the surviving indices need not be contiguous.
+func checkExpectedObjectGraph(pods *corev1.PodList, pclqList *grovecorev1beta1.PodCliqueList, pcsgList *grovecorev1beta1.PodCliqueScalingGroupList, cfg scaleFinalCheckConfig) error {
+	if got, want := len(pods.Items), cfg.targetPods; got != want {
 		return fmt.Errorf("live pod count = %d, want %d (potential leak)", got, want)
 	}
-	if got, want := len(pclqList.Items), targetReplicas; got != want {
+	if got, want := len(pclqList.Items), cfg.targetReplicas; got != want {
 		return fmt.Errorf("PodClique count = %d, want %d (potential leak)", got, want)
 	}
 	if len(pcsgList.Items) != 0 {
@@ -246,12 +247,13 @@ func checkExpectedObjectGraph(pods *corev1.PodList, pclqList *grovecorev1beta1.P
 	if err != nil {
 		return err
 	}
-	expectedPCSReplicaIndices := sets.New[int]()
-	for pcsReplicaIndex := range targetReplicas {
-		expectedPCSReplicaIndices.Insert(pcsReplicaIndex)
+	if got := len(pclqPCSReplicaIndices); got != cfg.targetReplicas {
+		return fmt.Errorf("distinct PodClique PCS replica indices = %d, want %d", got, cfg.targetReplicas)
 	}
-	if !pclqPCSReplicaIndices.Equal(expectedPCSReplicaIndices) {
-		return fmt.Errorf("PodClique PCS replica indices = %v, want %v", sets.List(pclqPCSReplicaIndices), sets.List(expectedPCSReplicaIndices))
+	for index := range pclqPCSReplicaIndices {
+		if cfg.replicaIndexLimit > 0 && index >= cfg.replicaIndexLimit {
+			return fmt.Errorf("PodClique PCS replica index %d outside [0, %d)", index, cfg.replicaIndexLimit)
+		}
 	}
 	podPCSReplicaIndices, err := pcsReplicaIndicesFromLabels(pods.Items, func(pod *corev1.Pod) (map[string]string, string) {
 		return pod.Labels, pod.Name
@@ -276,6 +278,9 @@ func pcsReplicaIndicesFromLabels[T any](objects []T, objectMetadata func(*T) (ma
 		pcsReplicaIndex, err := strconv.Atoi(raw)
 		if err != nil {
 			return nil, fmt.Errorf("object %s has non-integer %s label %q: %w", name, common.LabelPodCliqueSetReplicaIndex, raw, err)
+		}
+		if pcsReplicaIndex < 0 {
+			return nil, fmt.Errorf("object %s has negative %s label %q", name, common.LabelPodCliqueSetReplicaIndex, raw)
 		}
 		pcsReplicaIndices.Insert(pcsReplicaIndex)
 	}
