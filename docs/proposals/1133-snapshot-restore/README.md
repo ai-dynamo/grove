@@ -145,7 +145,7 @@ An admin turns the integration on in Grove's operator configuration. Without Sna
 **Where** The section's defaults and validation go next to the configuration's own ([defaults.go](https://github.com/ai-dynamo/grove/blob/72a3335bea7ed6dc2681b3fef53a870047aca955/operator/api/config/v1beta1/defaults.go#L63), [validation.go](https://github.com/ai-dynamo/grove/blob/72a3335bea7ed6dc2681b3fef53a870047aca955/operator/api/config/validation/validation.go#L34)), and Helm renders it after `config.network` ([_helpers.tpl](https://github.com/ai-dynamo/grove/blob/72a3335bea7ed6dc2681b3fef53a870047aca955/operator/charts/templates/_helpers.tpl#L76)).
 
 - **A `snapshot` section in the operator configuration.** It sits next to `network` ([types.go](https://github.com/ai-dynamo/grove/blob/72a3335bea7ed6dc2681b3fef53a870047aca955/operator/api/config/v1beta1/types.go#L182)), and Helm sets it as `config.snapshot`, like `config.network` ([values.yaml](https://github.com/ai-dynamo/grove/blob/72a3335bea7ed6dc2681b3fef53a870047aca955/operator/charts/values.yaml#L135)). `enabled` is off by default, so an admin opts each cluster in.
-- **Snapshot detection.** Grove checks only at startup, so installing Snapshot later takes an operator restart.
+- **Snapshot detection.** Grove looks up Snapshot's `SnapshotJob` and `PodSnapshot` APIs only at startup, so installing Snapshot later takes an operator restart.
 - **Permissions.** Grove's ClusterRole gains access to `SnapshotJob`s and `PodSnapshot`s.
 
 ```yaml
