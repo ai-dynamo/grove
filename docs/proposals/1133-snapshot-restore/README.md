@@ -91,7 +91,7 @@ flowchart TB
 ### Modes and their trade-off
 
 - **Snapshot-first, the default.** Every pod restores, and the user pays in time: the gang waits for the capture.
-- **Background.** Pods start cold at once and later pods restore, and the user pays in GPUs: the capture pod runs beside the serving pods.
+- **Background.** Pods start cold at once and later pods restore, and the user pays in GPUs until the capture completes: the capture pod runs beside the serving pods.
 - **Turned off.** Pods start cold, as today, so every pod pays the full startup time ([Part 2](#part-2-settings-on-the-clique)).
 
 ### Sequence in snapshot-first mode
