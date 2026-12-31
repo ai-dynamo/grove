@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"strconv"
 	"testing"
+	"time"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	"github.com/ai-dynamo/grove/operator/api/common/constants"
@@ -1100,4 +1101,82 @@ func newCoherentPCSGTest(replicas, minAvailable int32, maxUnavailable *int32, co
 	}
 	pgm := &grovecorev1beta1.PodGangMap{Spec: grovecorev1beta1.PodGangMapSpec{Entries: entries}}
 	return r, snap, pgm
+}
+
+func TestCoherentReadinessDurationUsesComponentBudget(t *testing.T) {
+	now := time.Unix(1000, 0)
+	pcs := testutils.NewPodCliqueSetBuilder("pcs", "default", "uid").WithPodCliqueTemplateSpec(testutils.NewPodCliqueTemplateSpecBuilder("worker").WithReplicas(3).WithMinAvailable(1).Build()).Build()
+	pcs.Status.CurrentGenerationHash = ptr.To("new")
+	pcs.Spec.Template.Cliques[0].RollingUpdate = &grovecorev1beta1.RollingUpdateConfiguration{MinReadyDuration: &metav1.Duration{Duration: 30 * time.Second}}
+	clique := testutils.NewPodCliqueBuilder("pcs", "pcs-uid", "worker", "default", 0).WithReplicas(3).Build()
+	clique.UID = "clique"
+	hash := componentutils.ComputePCLQPodTemplateHash(pcs.Spec.Template.Cliques[0], pcs.Spec.Template.PriorityClassName)
+	clique.Labels[apicommon.LabelPodTemplateHash] = hash
+	rnr := apicommon.ResourceNameReplica{Name: "pcs", Replica: 0}
+	oldGang := apicommon.GenerateAnchorPodGangName(rnr, "1")
+	newGang := apicommon.GenerateAnchorPodGangName(rnr, "2")
+	pods := []client.Object{}
+	for i, gang := range []string{oldGang, oldGang, newGang} {
+		pods = append(pods, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("pod-%d", i), Namespace: "default", Labels: map[string]string{apicommon.LabelPodGang: gang, apicommon.LabelPodTemplateHash: hash}, OwnerReferences: []metav1.OwnerReference{{UID: clique.UID, Controller: ptr.To(true)}}}, Status: corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue, LastTransitionTime: metav1.NewTime(now)}}}})
+	}
+	entries := []grovecorev1beta1.PodGangEntry{{Role: grovecorev1beta1.PodGangEntryRoleAnchor, Epoch: "1", PodCliqueSetGenerationHash: "old"}, {Role: grovecorev1beta1.PodGangEntryRoleAnchor, Epoch: "2", PodCliqueSetGenerationHash: "new"}}
+	clock := clocktesting.NewFakeClock(now)
+	r := _resource{client: testutils.NewTestClientBuilder().WithPodControllerUIDIndex().WithObjects(pods...).Build(), clk: clock}
+	counts, err := r.gatherStandalonePodCounts(t.Context(), pcs, 0, entries, map[string]grovecorev1beta1.PodClique{"worker": *clique})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, counts.newNotReadyByPCLQ["worker"])
+	planner := &subStepPlanner{desiredReplicas: map[string]int32{"worker": 3}, maxUnavailableByComponent: map[string]int32{"worker": 1}, pclqPodCounts: counts}
+	require.False(t, planner.maxUnavailableBudgetSatisfied(map[string]int32{"worker": 1}))
+	planner.maxUnavailableByComponent["worker"] = 2
+	require.True(t, planner.maxUnavailableBudgetSatisfied(map[string]int32{"worker": 1}), "spare component budget permits another sub-step before the interval ends")
+	clock.Step(30 * time.Second)
+	counts, err = r.gatherStandalonePodCounts(t.Context(), pcs, 0, entries, map[string]grovecorev1beta1.PodClique{"worker": *clique})
+	require.NoError(t, err)
+	planner.pclqPodCounts = counts
+	planner.maxUnavailableByComponent["worker"] = 1
+	require.True(t, planner.maxUnavailableBudgetSatisfied(map[string]int32{"worker": 1}))
+	planner.pcsgReplicaInfos = map[string][]pcsgReplicaInfo{"group": {{atCurrentHash: true, state: componentutils.PCSGReplicaStateReady, stabilizing: true}, {state: componentutils.PCSGReplicaStateReady}}}
+	planner.desiredReplicas["group"] = 2
+	planner.maxUnavailableByComponent["group"] = 1
+	require.False(t, planner.maxUnavailableBudgetSatisfied(map[string]int32{"group": 1}))
+	planner.maxUnavailableByComponent["group"] = 2
+	require.True(t, planner.maxUnavailableBudgetSatisfied(map[string]int32{"group": 1}))
+}
+
+// The PCS planner can run before PCSG status is reconciled after an operator restart.
+func TestCoherentRevalidatesPCSGReadinessAfterRestart(t *testing.T) {
+	start := time.Unix(1000, 0)
+	pcs := testutils.NewPodCliqueSetBuilder("pcs", "default", "uid").WithPodCliqueTemplateSpec(testutils.NewPodCliqueTemplateSpecBuilder("worker").WithMinAvailable(1).Build()).WithScalingGroup("group", []string{"worker"}).Build()
+	pcs.Status.CurrentGenerationHash = ptr.To("new")
+	pcs.Spec.Template.PodCliqueScalingGroupConfigs[0].RollingUpdate = &grovecorev1beta1.RollingUpdateConfiguration{MinReadyDuration: &metav1.Duration{Duration: 30 * time.Second}}
+	pcsg := testutils.NewPodCliqueScalingGroupBuilder("pcs-0-group", "default", "pcs", 0).WithReplicas(1).WithCliqueNames([]string{"worker"}).Build()
+	pcsg.Status.UpdateProgress = &grovecorev1beta1.PodCliqueScalingGroupUpdateProgress{PodCliqueSetGenerationHash: "new"}
+	member := testutils.NewPCSGPodCliqueBuilder("pcs-0-group-0-worker", "default", "pcs", pcsg.Name, 0, 0).WithMinAvailable(1).Build()
+	pcsg.UID = "pcsg-uid"
+	member.UID = "member"
+	member.OwnerReferences = []metav1.OwnerReference{{UID: pcsg.UID, Controller: ptr.To(true)}}
+	member.Status.ReadyReplicas = 1
+	member.Status.ScheduledReplicas = 1
+	hash := componentutils.GetPCLQTemplateHashes(pcs, pcsg)[member.Name]
+	gang := apicommon.GenerateAnchorPodGangName(apicommon.ResourceNameReplica{Name: "pcs", Replica: 0}, "2")
+	member.Labels[apicommon.LabelPodTemplateHash] = hash
+	member.Labels[apicommon.LabelPodCliqueSetGenerationHash] = "new"
+	member.Labels[apicommon.LabelPodGang] = gang
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "worker", Namespace: "default", Labels: map[string]string{apicommon.LabelPodGang: gang, apicommon.LabelPodTemplateHash: hash}, OwnerReferences: []metav1.OwnerReference{{UID: member.UID, Controller: ptr.To(true)}}}, Status: corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue, LastTransitionTime: metav1.NewTime(start)}}}}
+	cl := testutils.NewTestClientBuilder().WithPodControllerUIDIndex().WithObjects(member, pod).Build()
+	observation, err := componentutils.ObservePCSGReplicaReadiness(t.Context(), cl, pcs, pcsg, 0, []grovecorev1beta1.PodClique{*member}, gang, start.Add(10*time.Second))
+	require.NoError(t, err)
+	pcsg.Status.UpdateProgress.ReplicaReadiness = []grovecorev1beta1.PodCliqueScalingGroupReplicaReadiness{observation}
+	entries := []grovecorev1beta1.PodGangEntry{{Role: grovecorev1beta1.PodGangEntryRoleAnchor, Epoch: "2", PodCliqueSetGenerationHash: "new", PCSGReplicaIndices: map[string][]int32{"group": {0}}}}
+	clock := clocktesting.NewFakeClock(start.Add(40 * time.Second))
+	// Readiness was lost at 15 and restored at 20 while the operator was stopped.
+	pod.Status.Conditions[0].LastTransitionTime = metav1.NewTime(start.Add(20 * time.Second))
+	r := _resource{client: testutils.NewTestClientBuilder().WithPodControllerUIDIndex().WithObjects(member, pod).Build(), clk: clock}
+	infos, err := r.gatherPCSGReplicaInfos(t.Context(), pcs, entries, map[string]grovecorev1beta1.PodCliqueScalingGroup{"group": *pcsg})
+	require.NoError(t, err)
+	require.True(t, infos["group"][0].stabilizing, "stale persisted Ready must not earn budget at second 40")
+	clock.Step(10 * time.Second)
+	infos, err = r.gatherPCSGReplicaInfos(t.Context(), pcs, entries, map[string]grovecorev1beta1.PodCliqueScalingGroup{"group": *pcsg})
+	require.NoError(t, err)
+	require.False(t, infos["group"][0].stabilizing, "the supported interval earns budget at second 50")
 }

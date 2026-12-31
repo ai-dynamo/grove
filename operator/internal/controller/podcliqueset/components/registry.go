@@ -66,7 +66,7 @@ func CreateOperatorRegistry(mgr manager.Manager,
 	reg.Register(component.KindPodCliqueScalingGroup, podcliquescalinggroup.New(cl, mgr.GetScheme(), eventRecorder), component.AsReplicaScoped())
 	reg.Register(component.KindHorizontalPodAutoscaler, hpa.New(cl, mgr.GetScheme()), component.AsReplicaScoped())
 	reg.Register(component.KindPodGang, podgang.New(cl, mgr.GetScheme(), eventRecorder, topologyAwareSchedulingConfig, schedRegistry), component.AsReplicaScoped())
-	reg.Register(component.KindPodGangMap, podgangmap.New(cl, mgr.GetScheme(), clock.RealClock{}), component.AsReplicaScoped())
+	reg.Register(component.KindPodGangMap, podgangmap.New(cl, mgr.GetScheme(), eventRecorder, clock.RealClock{}), component.AsReplicaScoped())
 	reg.Register(component.KindPodGangMigrator, podgangmigrator.New(cl, mgr.GetScheme(), schedRegistry))
 	reg.Register(component.KindPodCliqueSetReplica, podcliquesetreplica.New(cl, eventRecorder, scalingProgressExpectations, currentlyUpdatingExpectations, generationHashExpectations, clock.RealClock{}))
 	if computedomain.ShouldRegister(mgr.GetRESTMapper(), networkConfig.AutoMNNVLEnabled, ctrl.Log.WithName("computedomain")) {

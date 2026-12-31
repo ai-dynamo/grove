@@ -753,7 +753,7 @@ func TestSyncUpdatesStandaloneTemplateAfterScaleToZero(t *testing.T) {
 	pcsg := testutils.NewPodCliqueScalingGroupBuilder(pcs.Name+"-0-decode", pcs.Namespace, pcs.Name, 0).
 		WithReplicas(1).WithOwnerReference(apiconstants.KindPodCliqueSet, pcs.Name, pcs.UID).Build()
 	cl := testutils.CreateDefaultFakeClient([]client.Object{pcs, pclq, pcsg})
-	pgmOperator := pgmcomponent.New(cl, groveclientscheme.Scheme, clocktesting.NewFakeClock(time.Unix(0, 1000)))
+	pgmOperator := pgmcomponent.New(cl, groveclientscheme.Scheme, nil, clocktesting.NewFakeClock(time.Unix(0, 1000)))
 	pclqOperator := New(cl, groveclientscheme.Scheme, record.NewFakeRecorder(20))
 	state := &pcssync.State{ExpectedReplicaIndices: []int{0}}
 	pgmKey := client.ObjectKey{Namespace: pcs.Namespace, Name: pcs.Name + "-0"}

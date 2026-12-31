@@ -139,9 +139,35 @@ type PodCliqueScalingGroupUpdateProgress struct {
 	// +optional
 	// +kubebuilder:default=0
 	TotalPodCliquesCount int32 `json:"totalPodCliquesCount,omitempty"`
+	// ReplicaReadiness records replacement readiness for this update target. Entries are
+	// retained until the PCS replica update ends, even after this component completes.
+	// +optional
+	// +listType=map
+	// +listMapKey=replicaIndex
+	ReplicaReadiness []PodCliqueScalingGroupReplicaReadiness `json:"replicaReadiness,omitempty"`
 }
 
 // SetLastErrors sets the last errors observed by the controller when reconciling the PodCliqueScalingGroup.
 func (pcsg *PodCliqueScalingGroup) SetLastErrors(lastErrs ...LastError) {
 	pcsg.Status.LastErrors = lastErrs
+}
+
+// PodCliqueScalingGroupReplicaReadiness records aggregate readiness of a replacement replica.
+type PodCliqueScalingGroupReplicaReadiness struct {
+	// ReplicaIndex identifies the replica within its PodCliqueScalingGroup.
+	// +kubebuilder:validation:Minimum=0
+	ReplicaIndex int32 `json:"replicaIndex"`
+	// Conditions records Ready for the target revision and placement. LastTransitionTime
+	// is the beginning of the supported interval, which can advance after an observation gap.
+	// +optional
+	// +listType=map
+	// +listMapKey=type
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+	// Identity binds the observation to member UIDs, target templates and placement.
+	// +optional
+	Identity string `json:"identity,omitempty"`
+	// ObservedAt is the last aggregate observation. Pod intervals must overlap it to
+	// extend an earlier aggregate interval across Pod turnover or an operator restart.
+	// +optional
+	ObservedAt metav1.Time `json:"observedAt,omitempty"`
 }

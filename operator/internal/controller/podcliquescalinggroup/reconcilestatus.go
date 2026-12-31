@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"time"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	"github.com/ai-dynamo/grove/operator/api/common/constants"
@@ -72,6 +73,9 @@ func (r *Reconciler) reconcileStatus(ctx context.Context, logger logr.Logger, pc
 	// Replica-index strays (idx >= Spec.Replicas) are also dropped for hygiene, though
 	// mutateReplicas already ignores them via its [0, Spec.Replicas) loop bounds.
 	pclqsPerPCSGReplica = pruneStrayPCSGPCLQs(pcsg, pclqsPerPCSGReplica)
+	if err := r.mutateReplicaReadiness(ctx, pcs, pcsg, pclqsPerPCSGReplica, time.Now()); err != nil {
+		return ctrlcommon.ReconcileWithErrors("failed to observe replacement replica readiness", err)
+	}
 	mutateReplicas(logger, pcs, pcsg, pclqsPerPCSGReplica)
 	mutateMinAvailableBreachedCondition(logger, pcsg, pclqsPerPCSGReplica)
 	progressDeadline, err := progressDeadlineForPCSG(pcs, pcsg)
@@ -101,6 +105,9 @@ func (r *Reconciler) reconcileStatus(ctx context.Context, logger logr.Logger, pc
 		}
 	}
 
+	if pcsg.Status.UpdateProgress != nil && len(pcsg.Status.UpdateProgress.ReplicaReadiness) > 0 {
+		return ctrlcommon.ReconcileAfter(internalconstants.ComponentSyncRetryInterval, "observing replacement readiness for the active PCS replica")
+	}
 	return ctrlcommon.ContinueReconcile()
 }
 
@@ -547,4 +554,30 @@ func computeUpdateInProgressCondition(pcsg *grovecorev1beta1.PodCliqueScalingGro
 		Message:            "Rolling update is in progress",
 		LastTransitionTime: now,
 	}
+}
+
+// mutateReplicaReadiness keeps evidence while the selected PCS replica can consume its budget.
+func (r *Reconciler) mutateReplicaReadiness(ctx context.Context, pcs *grovecorev1beta1.PodCliqueSet, pcsg *grovecorev1beta1.PodCliqueScalingGroup, members map[int][]grovecorev1beta1.PodClique, now time.Time) error {
+	progress := pcsg.Status.UpdateProgress
+	if progress == nil {
+		return nil
+	}
+	index, err := k8sutils.GetPodCliqueSetReplicaIndex(pcsg.ObjectMeta)
+	if err != nil {
+		return err
+	}
+	if componentutils.PCSGMinReadyDuration(pcs, pcsg) == 0 || !componentutils.IsPCSReplicaSelectedForUpdate(pcs, index) || componentutils.IsPCSReplicaRecreationInProgress(pcs) || pcs.Status.CurrentGenerationHash == nil || progress.PodCliqueSetGenerationHash != *pcs.Status.CurrentGenerationHash {
+		progress.ReplicaReadiness = nil
+		return nil
+	}
+	records := make([]grovecorev1beta1.PodCliqueScalingGroupReplicaReadiness, 0, pcsg.Spec.Replicas)
+	for replica := 0; replica < int(pcsg.Spec.Replicas); replica++ {
+		observation, err := componentutils.ObservePCSGReplicaReadiness(ctx, r.client, pcs, pcsg, replica, members[replica], "", now)
+		if err != nil {
+			observation.Conditions = []metav1.Condition{{Type: "Ready", Status: metav1.ConditionUnknown, Reason: "ObservationFailed", Message: err.Error(), LastTransitionTime: metav1.NewTime(now)}}
+		}
+		records = append(records, observation)
+	}
+	progress.ReplicaReadiness = records
+	return nil
 }

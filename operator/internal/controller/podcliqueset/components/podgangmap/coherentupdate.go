@@ -17,6 +17,8 @@ package podgangmap
 import (
 	"context"
 	"fmt"
+	"strings"
+	"time"
 
 	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	grovecorev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
@@ -25,6 +27,7 @@ import (
 	componentutils "github.com/ai-dynamo/grove/operator/internal/utils/component"
 	k8sutils "github.com/ai-dynamo/grove/operator/internal/utils/kubernetes"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -91,6 +94,23 @@ func (r _resource) buildCoherentUpdateEntries(ctx context.Context, syncSnap *syn
 		return nil, false, err
 	}
 	if !canEmit {
+		if holdReason == "maxUnavailableBudgetSatisfied=false" && r.eventRecorder != nil {
+			var waiting []string
+			for name, drain := range ss.drainCountByComponent() {
+				if drain <= 0 {
+					continue
+				}
+				waiting = append(waiting, planner.pclqPodCounts.stabilizingPods[name]...)
+				for _, info := range planner.pcsgReplicaInfos[name] {
+					if info.stabilizing {
+						waiting = append(waiting, info.stabilizationMessage)
+					}
+				}
+			}
+			if len(waiting) > 0 {
+				r.eventRecorder.Event(syncSnap.pcs, corev1.EventTypeNormal, componentutils.ReasonRolloutStabilizing, "Waiting for component disruption budget: "+strings.Join(waiting, ", "))
+			}
+		}
 		syncSnap.logger.Info("Holding coherent update sub-step", "pcsReplicaIndex", pcsReplicaIndex, "reason", holdReason)
 		return planner.heldEntries(), false, nil
 	}
@@ -363,7 +383,7 @@ func (p *subStepPlanner) pcsgDisruptionBudget(componentName string) int32 {
 	requiredAvailable := p.desiredReplicas[componentName] - p.maxUnavailableByComponent[componentName]
 	var newNotReady int32
 	for _, info := range infos {
-		if info.atCurrentHash && info.state != componentutils.PCSGReplicaStateReady {
+		if info.atCurrentHash && (info.state != componentutils.PCSGReplicaStateReady || info.stabilizing) {
 			newNotReady++
 		}
 	}
@@ -427,6 +447,7 @@ type standalonePCLQPodCounts struct {
 	// newNotReadyByPCLQ is the count of non-terminating, not-Ready Pods on current-hash anchors per clique.
 	// It is the in-flight-replacement figure the count-anchored budget subtracts.
 	newNotReadyByPCLQ map[string]int32
+	stabilizingPods   map[string][]string
 }
 
 // gatherStandalonePodCounts lists the Pods of every in-scope standalone PodClique of the replica under
@@ -454,6 +475,7 @@ func (r _resource) gatherStandalonePodCounts(ctx context.Context, pcs *grovecore
 		livePodCountsByAnchor: make(map[cliqueAndEpochKey]anchorLivePods),
 		nonTerminatingByPCLQ:  make(map[string]int32, len(standalonePCLQByComponent)),
 		newNotReadyByPCLQ:     make(map[string]int32, len(standalonePCLQByComponent)),
+		stabilizingPods:       make(map[string][]string),
 	}
 	for cliqueName, pclq := range standalonePCLQByComponent {
 		pods, err := componentutils.GetPCLQPods(ctx, r.client, &pclq)
@@ -485,6 +507,20 @@ func (r _resource) gatherStandalonePodCounts(ctx context.Context, pcs *grovecore
 					newNotReady++
 				}
 			}
+			if podReady && currentHashAnchorEpochs.Has(epoch) {
+				config := componentutils.FindPodCliqueTemplateSpecByName(pcs, cliqueName)
+				if config != nil && componentutils.MinReadyDuration(config.RollingUpdate) > 0 {
+					since := componentutils.PodReadySince(pod)
+					if pod.Labels[apicommon.LabelPodTemplateHash] != componentutils.ComputePCLQPodTemplateHash(config, pcs.Spec.Template.PriorityClassName) || since.IsZero() || r.clk.Now().Before(since.Add(componentutils.MinReadyDuration(config.RollingUpdate))) {
+						newNotReady++
+						remaining := componentutils.MinReadyDuration(config.RollingUpdate)
+						if !since.IsZero() {
+							remaining = max(0, since.Add(remaining).Sub(r.clk.Now()))
+						}
+						counts.stabilizingPods[cliqueName] = append(counts.stabilizingPods[cliqueName], fmt.Sprintf("%s Pod %s (%s remaining)", cliqueName, pod.Name, remaining.Round(time.Second)))
+					}
+				}
+			}
 			counts.livePodCountsByAnchor[key] = livePods
 		}
 		counts.nonTerminatingByPCLQ[cliqueName] = nonTerminating
@@ -514,7 +550,9 @@ type pcsgReplicaInfo struct {
 	// atCurrentHash is true when a current-hash entry commits this replica index, meaning the plan has
 	// moved it to the current generation. It does not imply the replica's Pods have rolled or are Ready, a
 	// committed-but-not-Ready index is exactly what the newNotReady budget term counts.
-	atCurrentHash bool
+	atCurrentHash        bool
+	stabilizing          bool
+	stabilizationMessage string
 }
 
 // gatherPCSGReplicaInfos returns the pcsgReplicaInfo for each present replica index of every in-scope
@@ -543,10 +581,38 @@ func (r _resource) gatherPCSGReplicaInfos(ctx context.Context, pcs *grovecorev1b
 		infos := make([]pcsgReplicaInfo, 0, pcsg.Spec.Replicas)
 		for replicaIndex := 0; replicaIndex < int(pcsg.Spec.Replicas); replicaIndex++ {
 			members := membersByReplicaIndex[replicaIndex]
+			stabilizing := false
+			stabilizationMessage := ""
+			if window := componentutils.PCSGMinReadyDuration(pcs, &pcsg); committedIndices.Has(replicaIndex) && window > 0 {
+				pcsIndex, err := k8sutils.GetPodCliqueSetReplicaIndex(pcsg.ObjectMeta)
+				if err != nil {
+					return nil, err
+				}
+				rnr := apicommon.ResourceNameReplica{Name: pcs.Name, Replica: pcsIndex}
+				gang, err := componentutils.PodGangNameForPCSGReplica(&grovecorev1beta1.PodGangMap{Spec: grovecorev1beta1.PodGangMapSpec{Entries: entries}}, rnr, componentName, int32(replicaIndex))
+				if err != nil {
+					return nil, err
+				}
+				observation, err := componentutils.ObservePCSGReplicaReadiness(ctx, r.client, pcs, &pcsg, replicaIndex, members, gang, r.clk.Now())
+				if err != nil {
+					return nil, err
+				}
+				since := componentutils.ReplicaReadySince(observation)
+				stabilizing = since.IsZero() || r.clk.Now().Before(since.Add(window))
+				if stabilizing {
+					remaining := window
+					if !since.IsZero() {
+						remaining = max(0, since.Add(window).Sub(r.clk.Now()))
+					}
+					stabilizationMessage = fmt.Sprintf("%s replica %d (%s remaining)", componentName, replicaIndex, remaining.Round(time.Second))
+				}
+			}
 			infos = append(infos, pcsgReplicaInfo{
-				index:         replicaIndex,
-				state:         componentutils.ComputePCSGReplicaState(members, len(pcsg.Spec.CliqueNames)),
-				atCurrentHash: committedIndices.Has(replicaIndex),
+				index:                replicaIndex,
+				state:                componentutils.ComputePCSGReplicaState(members, len(pcsg.Spec.CliqueNames)),
+				atCurrentHash:        committedIndices.Has(replicaIndex),
+				stabilizing:          stabilizing,
+				stabilizationMessage: stabilizationMessage,
 			})
 		}
 		infosByComponent[componentName] = infos

@@ -1344,3 +1344,37 @@ func assertCondition(t *testing.T, pcsg *grovecorev1beta1.PodCliqueScalingGroup,
 	isBreached := condition.Status == metav1.ConditionTrue
 	assert.Equal(t, expectBreached, isBreached, "condition breach status mismatch")
 }
+
+func TestReplicaReadinessRetainedUntilPCSReplicaHandoff(t *testing.T) {
+	pcs := testutils.NewPodCliqueSetBuilder("pcs", "default", "uid").WithPodCliqueSetGenerationHash(ptr.To("target")).WithScalingGroup("sg", []string{"worker"}).WithUpdateStrategy(&grovecorev1beta1.PodCliqueSetUpdateStrategy{Type: grovecorev1beta1.CoherentStrategy}).Build()
+	pcs.Status.UpdateProgress = &grovecorev1beta1.PodCliqueSetUpdateProgress{CurrentlyUpdating: []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{ReplicaIndex: 0}}}
+	pcs.Spec.Template.PodCliqueScalingGroupConfigs[0].RollingUpdate = &grovecorev1beta1.RollingUpdateConfiguration{MinReadyDuration: &metav1.Duration{Duration: time.Minute}}
+	pcsg := testutils.NewPodCliqueScalingGroupBuilder("pcs-0-sg", "default", "pcs", 0).WithReplicas(1).WithCliqueNames([]string{"worker"}).Build()
+	pcsg.Status.UpdateProgress = &grovecorev1beta1.PodCliqueScalingGroupUpdateProgress{PodCliqueSetGenerationHash: "target", UpdateEndedAt: ptr.To(metav1.Now())}
+	r := &Reconciler{client: testutils.NewTestClientBuilder().Build()}
+	require.NoError(t, r.mutateReplicaReadiness(t.Context(), pcs, pcsg, nil, time.Unix(1000, 0)))
+	require.Len(t, pcsg.Status.UpdateProgress.ReplicaReadiness, 1, "component completion must not remove evidence still used by the PCS replica")
+	pcs.Status.UpdateProgress.CurrentlyUpdating = nil
+	require.NoError(t, r.mutateReplicaReadiness(t.Context(), pcs, pcsg, nil, time.Unix(1010, 0)))
+	require.Empty(t, pcsg.Status.UpdateProgress.ReplicaReadiness)
+	pcs.Status.UpdateProgress.CurrentlyUpdating = []grovecorev1beta1.PodCliqueSetReplicaUpdateProgress{{ReplicaIndex: 0}}
+	require.NoError(t, r.mutateReplicaReadiness(t.Context(), pcs, pcsg, nil, time.Unix(1020, 0)))
+	require.Len(t, pcsg.Status.UpdateProgress.ReplicaReadiness, 1)
+	for _, reason := range []string{"disabled", "superseded", "scaled-in", "structural recreation"} {
+		t.Run(reason, func(t *testing.T) {
+			parent, group := pcs.DeepCopy(), pcsg.DeepCopy()
+			switch reason {
+			case "disabled":
+				parent.Spec.Template.PodCliqueScalingGroupConfigs[0].RollingUpdate.MinReadyDuration = nil
+			case "superseded":
+				parent.Status.CurrentGenerationHash = ptr.To("new-target")
+			case "scaled-in":
+				group.Spec.Replicas = 0
+			case "structural recreation":
+				parent.Status.UpdateProgress.RequiresReplicaRecreation = ptr.To(true)
+			}
+			require.NoError(t, r.mutateReplicaReadiness(t.Context(), parent, group, nil, time.Unix(1030, 0)))
+			require.Empty(t, group.Status.UpdateProgress.ReplicaReadiness)
+		})
+	}
+}

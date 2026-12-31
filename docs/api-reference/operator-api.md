@@ -337,6 +337,25 @@ _Appears in:_
 | `topologyConstraint` _[TopologyConstraint](#topologyconstraint)_ | TopologyConstraint defines topology placement requirements for PodCliqueScalingGroup.<br />Must be equal to or stricter than parent PodCliqueSet constraints. |  |  |
 
 
+#### PodCliqueScalingGroupReplicaReadiness
+
+
+
+PodCliqueScalingGroupReplicaReadiness records aggregate readiness of a replacement replica.
+
+
+
+_Appears in:_
+- [PodCliqueScalingGroupUpdateProgress](#podcliquescalinggroupupdateprogress)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `replicaIndex` _integer_ | ReplicaIndex identifies the replica within its PodCliqueScalingGroup. |  | Minimum: 0 <br /> |
+| `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#condition-v1-meta) array_ | Conditions records Ready for the target revision and placement. LastTransitionTime<br />is the beginning of the supported interval, which can advance after an observation gap. |  |  |
+| `identity` _string_ | Identity binds the observation to member UIDs, target templates and placement. |  |  |
+| `observedAt` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#time-v1-meta)_ | ObservedAt is the last aggregate observation. Pod intervals must overlap it to<br />extend an earlier aggregate interval across Pod turnover or an operator restart. |  |  |
+
+
 #### PodCliqueScalingGroupSpec
 
 
@@ -399,6 +418,7 @@ _Appears in:_
 | `podCliqueSetGenerationHash` _string_ | PodCliqueSetGenerationHash is the generation hash corresponding to the latest PodCliqueSet spec that this<br />PodCliqueScalingGroup should converge to. PodCliqueScalingGroupStatus.CurrentPodCliqueSetGenerationHash is set to<br />this hash once UpdateEndedAt is set, which marks the end of the update. |  |  |
 | `updatedPodCliquesCount` _integer_ | UpdatedPodCliquesCount is the number of PodCliques that have been updated to the desired<br />PodCliqueSet generation hash. Recomputed each reconcile from child generation-hash labels. | 0 |  |
 | `totalPodCliquesCount` _integer_ | TotalPodCliquesCount is the total number of PodCliques expected to exist for the PodCliqueScalingGroup<br />at the current spec. | 0 |  |
+| `replicaReadiness` _[PodCliqueScalingGroupReplicaReadiness](#podcliquescalinggroupreplicareadiness) array_ | ReplicaReadiness records replacement readiness for this update target. Entries are<br />retained until the PCS replica update ends, even after this component completes. |  |  |
 
 
 #### PodCliqueSet
@@ -891,6 +911,7 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `maxUnavailable` _integer_ | MaxUnavailable is the maximum number of replicas of a resource that may be unavailable<br />at any moment during an update, measured against the desired replica count.<br />When omitted, this field remains unset in the resource. The operator resolves its<br />effective value at runtime:<br />  - RollingRecreate: 1.<br />  - Coherent: the component's minAvailable.<br />A stored value takes precedence, including defaults persisted by older webhooks.<br />Grove cannot distinguish those defaults from user-configured values. Remove the<br />stored value to use the runtime default.<br />Validation:<br />  - When set, must be greater than 0.<br />  - Coherent: must not be less than the component's minAvailable.<br />  - OnDelete: RollingUpdate must not be set. The PodCliqueSet validating webhook rejects a<br />    RollingUpdateConfiguration on any component when the strategy is OnDelete. |  |  |
 | `progressDeadline` _[Duration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#duration-v1-meta)_ | ProgressDeadline tracks the progress of this component's rolling update. If the component,<br />a PodClique or a PodCliqueScalingGroup, shows no observable progress within this duration, the<br />breach is reported through the UpdateInProgress condition, whose Status is set to Unknown with<br />reason ProgressDeadlineExceeded. If nil, this component does not report progress-deadline<br />breaches and its update can wait indefinitely for progress. |  |  |
+| `minReadyDuration` _[Duration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#duration-v1-meta)_ | MinReadyDuration is the continuous readiness duration before replacement capacity<br />replenishes this component's disruption budget. Readiness is per Pod for a standalone<br />PodClique and per replica for a PodCliqueScalingGroup. Nil or zero disables the wait.<br />Negative durations are invalid. This does not delay PCS replica completion. |  |  |
 
 
 #### SchedulerTopologyBinding
@@ -1330,6 +1351,25 @@ _Appears in:_
 | `topologyConstraint` _[TopologyConstraint](#topologyconstraint)_ | TopologyConstraint defines topology placement requirements for PodCliqueScalingGroup.<br />Must be equal to or stricter than parent PodCliqueSet constraints.<br />With the kueue scheduler backend, each PodClique of a replica is packed into a domain on its own, unless the<br />backend's enablePodSetGroupTopology option is enabled. Then the replica's PodCliques are packed into one domain<br />together, and a required constraint that Kueue cannot place as one group is rejected. See<br />KueueSchedulerConfiguration.EnablePodSetGroupTopology for the supported shapes. |  |  |
 
 
+#### PodCliqueScalingGroupReplicaReadiness
+
+
+
+PodCliqueScalingGroupReplicaReadiness records aggregate readiness of a replacement replica.
+
+
+
+_Appears in:_
+- [PodCliqueScalingGroupUpdateProgress](#podcliquescalinggroupupdateprogress)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `replicaIndex` _integer_ | ReplicaIndex identifies the replica within its PodCliqueScalingGroup. |  | Minimum: 0 <br /> |
+| `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#condition-v1-meta) array_ | Conditions records Ready for the target revision and placement. LastTransitionTime<br />is the beginning of the supported interval, which can advance after an observation gap. |  |  |
+| `identity` _string_ | Identity binds the observation to member UIDs, target templates and placement. |  |  |
+| `observedAt` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#time-v1-meta)_ | ObservedAt is the last aggregate observation. Pod intervals must overlap it to<br />extend an earlier aggregate interval across Pod turnover or an operator restart. |  |  |
+
+
 #### PodCliqueScalingGroupSpec
 
 
@@ -1392,6 +1432,7 @@ _Appears in:_
 | `podCliqueSetGenerationHash` _string_ | PodCliqueSetGenerationHash is the generation hash corresponding to the latest PodCliqueSet spec that this<br />PodCliqueScalingGroup should converge to. PodCliqueScalingGroupStatus.CurrentPodCliqueSetGenerationHash is set to<br />this hash once UpdateEndedAt is set, which marks the end of the update. |  |  |
 | `updatedPodCliquesCount` _integer_ | UpdatedPodCliquesCount is the number of PodCliques that have been updated to the desired<br />PodCliqueSet generation hash. Recomputed each reconcile from child generation-hash labels. | 0 |  |
 | `totalPodCliquesCount` _integer_ | TotalPodCliquesCount is the total number of PodCliques expected to exist for the PodCliqueScalingGroup<br />at the current spec. | 0 |  |
+| `replicaReadiness` _[PodCliqueScalingGroupReplicaReadiness](#podcliquescalinggroupreplicareadiness) array_ | ReplicaReadiness records replacement readiness for this update target. Entries are<br />retained until the PCS replica update ends, even after this component completes. |  |  |
 
 
 #### PodCliqueSet
@@ -1844,6 +1885,7 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `maxUnavailable` _integer_ | MaxUnavailable is the maximum number of replicas of a resource that may be unavailable<br />at any moment during an update, measured against the desired replica count.<br />When omitted, this field remains unset in the resource. The operator resolves its<br />effective value at runtime:<br />  - RollingRecreate: 1.<br />  - Coherent: the component's minAvailable.<br />A stored value takes precedence, including defaults persisted by older webhooks.<br />Grove cannot distinguish those defaults from user-configured values. Remove the<br />stored value to use the runtime default.<br />Validation:<br />  - When set, must be greater than 0.<br />  - Coherent: must not be less than the component's minAvailable.<br />  - OnDelete: RollingUpdate must not be set. The PodCliqueSet validating webhook rejects a<br />    RollingUpdateConfiguration on any component when the strategy is OnDelete. |  |  |
 | `progressDeadline` _[Duration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#duration-v1-meta)_ | ProgressDeadline tracks the progress of this component's rolling update. If the component,<br />a PodClique or a PodCliqueScalingGroup, shows no observable progress within this duration, the<br />breach is reported through the UpdateInProgress condition, whose Status is set to Unknown with<br />reason ProgressDeadlineExceeded. If nil, this component does not report progress-deadline<br />breaches and its update can wait indefinitely for progress. |  |  |
+| `minReadyDuration` _[Duration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#duration-v1-meta)_ | MinReadyDuration is the continuous readiness duration before replacement capacity<br />replenishes this component's disruption budget. Readiness is per Pod for a standalone<br />PodClique and per replica for a PodCliqueScalingGroup. Nil or zero disables the wait.<br />Negative durations are invalid. This does not delay PCS replica completion. |  |  |
 
 
 #### SchedulerTopologyBinding
