@@ -114,7 +114,7 @@ sequenceDiagram
     PCLQ->>NA: Create restore pods
     NA-->>PCLQ: Restore and set nvidia.com/Restored
     opt A restore fails
-        PCLQ->>PCLQ: Replace the pod and count the failure
+        PCLQ->>PCLQ: Count the failure, and replace the pod unless it started cold
     end
 ```
 
@@ -133,7 +133,7 @@ sequenceDiagram
 
 **API changes:**
 
-- **Operator configuration:** a `snapshot` section with `enabled`, `defaultMode` and `restoreFailureLimit` ([Part 1](#part-1-turning-the-integration-on)).
+- **Operator configuration:** a `snapshot` section with `enabled`, `defaultMode`, `restoreRetryLimit` and `restoreFailureLimit` ([Part 1](#part-1-turning-the-integration-on)).
 - **Clique template annotations:** `grove.io/snapshot` and `grove.io/snapshot-mode` ([Part 2](#part-2-settings-on-the-clique)).
 - **PodClique status:** a new `SnapshotAvailable` condition, and the reason `SnapshotCaptureInProgress` on `MinAvailableBreached` ([Monitoring](#monitoring), [Part 5](#part-5-creating-pods-from-a-snapshot-steps-4-and-5-in-the-diagram)).
 
@@ -151,6 +151,7 @@ An admin turns the integration on in Grove's operator configuration. Without Sna
 snapshot:
   enabled: true    # off by default
   defaultMode: snapshot-first
+  restoreRetryLimit: 2
   restoreFailureLimit: 3
 ```
 
@@ -255,11 +256,12 @@ case mode == ModeSnapshotFirst && (snap.State == None || snap.State == Capturing
 
 ### Part 6: Restore failures (step 7 in the diagram)
 
-A failed restore turns the pod's `nvidia.com/Restored` condition `False`. Grove then replaces the pod, as it replaces a failed pod, and counts the failure against the snapshot.
+A failed restore turns the pod's `nvidia.com/Restored` condition `False`. Grove counts the failure against the snapshot, and replaces the pod unless Snapshot started it cold.
 
-**Where** The PodClique controller finds failed restores where it deletes terminal pods, and records each one before deleting the pod ([syncflow.go](https://github.com/ai-dynamo/grove/blob/72a3335bea7ed6dc2681b3fef53a870047aca955/operator/internal/controller/podclique/components/pod/syncflow.go#L402)). Once the snapshot is unusable, pod creation skips the restore settings right after `buildResource` ([task.go](https://github.com/ai-dynamo/grove/blob/72a3335bea7ed6dc2681b3fef53a870047aca955/operator/internal/controller/podclique/components/pod/task.go#L44)), so new pods start cold.
+**Where** The PodClique controller finds failed restores where it deletes terminal pods, and records each one there ([syncflow.go](https://github.com/ai-dynamo/grove/blob/72a3335bea7ed6dc2681b3fef53a870047aca955/operator/internal/controller/podclique/components/pod/syncflow.go#L402)). Once the snapshot is unusable, pod creation skips the restore settings right after `buildResource` ([task.go](https://github.com/ai-dynamo/grove/blob/72a3335bea7ed6dc2681b3fef53a870047aca955/operator/internal/controller/podclique/components/pod/task.go#L44)), so new pods start cold.
 
-- **Snapshot retries first.** Grove leaves the retry limit to Snapshot's cluster setting, off by default ([agent config](https://github.com/ai-dynamo/snapshot/blob/20da86685e0bef7282aec5a9c1eccd862b524270/docs/reference/helm-values.md#agent-config-config)).
+- **Snapshot retries first.** Grove sets each restore pod's retry limit from `restoreRetryLimit`, two by default ([restore_retry.go](https://github.com/ai-dynamo/snapshot/blob/20da86685e0bef7282aec5a9c1eccd862b524270/api/podcontract/restore_retry.go#L12-L16)).
+- **Then Snapshot starts it cold in the same pod.** Grove asks for Snapshot's cold start on every restore pod ([restore_failure_policy.go](https://github.com/ai-dynamo/snapshot/blob/20da86685e0bef7282aec5a9c1eccd862b524270/api/podcontract/restore_failure_policy.go#L11-L14)), so a restore that fails before it touches the container runs the clique's own command. Grove counts that pod and keeps it.
 - **One failure per pod.** A pod counts once when Snapshot ends its restore, hung ones included, however many attempts it made.
 - **Counted in memory.** The operator keeps each snapshot's failed pods in memory.
 - **Unusable at the limit.** At `restoreFailureLimit`, three by default, Grove marks the snapshot unusable.
@@ -270,7 +272,9 @@ for _, pod := range terminalOrFailedRestorePods(pclq) {
     if isFailedRestore(pod) {
         failures.Add(snapshotOf(pod), pod.UID)
     }
-    deletePod(pod)
+    if !startedCold(pod) {
+        deletePod(pod)
+    }
 }
 unusable := failures.Count(snap) >= cfg.RestoreFailureLimit
 ```
@@ -316,6 +320,7 @@ Debug path, from what the user sees down to the node:
 - **Snapshot v0.4.0 or later**, the first release with restoring again and `refresh-environment` ([v0.4.0](https://github.com/ai-dynamo/snapshot/releases/tag/v0.4.0)).
 - **Snapshot's node agent and restore proxy on every GPU node** the clique's pods can use, which need containerd 2.2 or later with NRI ([limitations.md](https://github.com/ai-dynamo/snapshot/blob/20da86685e0bef7282aec5a9c1eccd862b524270/docs/overview/limitations.md#current-limitations)).
 - **Snapshot's Go API, at build time.** Grove imports it, which moves Grove's operator module to Go 1.27.5 ([go.mod](https://github.com/ai-dynamo/snapshot/blob/20da86685e0bef7282aec5a9c1eccd862b524270/api/go.mod#L3)).
+- **Snapshot documenting how to tell a cold-started pod.** Such a pod still reports `nvidia.com/Restored=False`, and today only Snapshot's code marks it, with a message that ends "Falling back to the container command." ([cold_start.go](https://github.com/ai-dynamo/snapshot/blob/20da86685e0bef7282aec5a9c1eccd862b524270/agent/internal/controller/cold_start.go#L135-L138)). Snapshot's proposal plans to document it ([SNEP-322](https://github.com/ai-dynamo/snapshot/blob/20da86685e0bef7282aec5a9c1eccd862b524270/docs/proposals/322-cold-start-fallback/README.md#gaps-in-how-the-condition-is-read)).
 - **Kueue's configuration, for a clique on Kueue.** `manageJobsWithoutQueueName` off, its default, and no LocalQueue named `default` in the namespace, or Kueue suspends Snapshot's job and a snapshot-first clique waits until Kueue admits it ([job_webhook.go](https://github.com/kubernetes-sigs/kueue/blob/237d77ecdf4a7551784bb5c07a497bb64c5dff2f/pkg/controller/jobs/job/job_webhook.go#L112-L120)). `waitForPodsReady.recoveryTimeout` also covers a capture, since a snapshot-first update's new pods wait for it.
 
 ### Test Plan
@@ -339,7 +344,6 @@ Debug path, from what the user sees down to the node:
 
 Future work:
 
-- Snapshot's `cold-start` restore failure policy, once wired, to fall back inside the same pod ([restore_failure_policy.go](https://github.com/ai-dynamo/snapshot/blob/20da86685e0bef7282aec5a9c1eccd862b524270/api/podcontract/restore_failure_policy.go#L14)).
 - Steering restore pods to compatible nodes with Snapshot's planned node labels.
 - Counting only snapshot faults toward the failure limit, using the `nvidia.com/Restored` reason.
 - Recapturing a failed or unusable snapshot without a template change.
