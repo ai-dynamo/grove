@@ -189,6 +189,7 @@ Now that you understand the basics, explore:
 - **[Core Concepts Tutorial](user-guide/01_core-concepts/01_overview.md)** - Step-by-step hands-on tutorial on Grove application development
 - **[API Reference](api-reference/operator-api.md)** - Deep dive into all configuration options
 - **[Samples](../operator/samples/)** - Explore more examples
+- **[Model Samples](../operator/samples/models/)** - Deploy real models, including multi-node ones, with a plain PodCliqueSet
 
 ## Key Concepts Recap
 
