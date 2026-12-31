@@ -56,6 +56,20 @@ const (
 	ReasonPodDeleteFailed = "PodDeleteFailed"
 )
 
+// constants for why Grove holds its scheduling gate on a Pod. Used in the Pod condition and in Pod events.
+const (
+	// ReasonWaitingForPodGangLabel means that the Pod has no PodGang label.
+	ReasonWaitingForPodGangLabel = "WaitingForPodGangLabel"
+	// ReasonWaitingForPodGang means that the PodGang of the Pod does not exist.
+	ReasonWaitingForPodGang = "WaitingForPodGang"
+	// ReasonWaitingForPodReference means that the PodGang does not list the Pod.
+	ReasonWaitingForPodReference = "WaitingForPodReference"
+	// ReasonWaitingForEpoch means that the PodGang has no epoch, or that the PodGangMap does not include it.
+	ReasonWaitingForEpoch = "WaitingForEpoch"
+	// ReasonWaitingForDependency means that a dependency epoch has PodGangs that were never scheduled.
+	ReasonWaitingForDependency = "WaitingForDependency"
+)
+
 // constants for PodClique lifecycle events
 const (
 	// ReasonPodCliqueCreateSuccessful is an event reason which represents a successful creation of a PodClique.

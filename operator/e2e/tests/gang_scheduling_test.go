@@ -21,11 +21,18 @@ import (
 	"testing"
 	"time"
 
+	apicommon "github.com/ai-dynamo/grove/operator/api/common"
 	"github.com/ai-dynamo/grove/operator/e2e/grove/podgang"
 	"github.com/ai-dynamo/grove/operator/e2e/testctx"
+	"github.com/ai-dynamo/grove/operator/internal/constants"
 	groveschedulerv1alpha1 "github.com/ai-dynamo/grove/scheduler/api/core/v1alpha1"
+	"github.com/samber/lo"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // Test_GS1_GangSchedulingWithFullReplicas tests gang-scheduling behavior with insufficient resources
@@ -330,13 +337,21 @@ func Test_GS5_GangSchedulingWithMinReplicas(t *testing.T) {
 
 	Logger.Info("2. Deploy workload WL2, and verify 10 newly created pods")
 	// workloadNamespace set via tc.Namespace
-	_, err := tc.DeployAndVerifyWorkload()
+	pods, err := tc.DeployAndVerifyWorkload()
 	if err != nil {
 		t.Fatalf("Failed to deploy workload: %v", err)
 	}
 
 	Logger.Info("3. Verify all workload pods are pending due to insufficient resources")
 	tc.VerifyAllPodsArePendingWithSleep()
+
+	// The second sg-x replica belongs to the tail. Its PodGang waits for the
+	// anchor's three required Pods, which cannot fit on just two nodes.
+	tail, found := lo.Find(pods.Items, func(p corev1.Pod) bool {
+		return p.Labels[apicommon.LabelPodClique] == "workload2-0-sg-x-1-pc-b"
+	})
+	require.True(t, found, "expected a tail Pod in sg-x replica 1")
+	waitForDependencyGate(t, tc, &tail, true)
 
 	tc.UncordonNodes(nodesToCordon[:1])
 
@@ -350,6 +365,10 @@ func Test_GS5_GangSchedulingWithMinReplicas(t *testing.T) {
 		t.Fatalf("Failed to wait for 3 scheduled pods to become ready: %v", err)
 	}
 
+	// Once the anchor is scheduled, the same Pod remains Pending for capacity
+	// alone. Grove must remove both its gate and its diagnostic condition.
+	waitForDependencyGate(t, tc, &tail, false)
+
 	Logger.Info("6. Uncordon 7 nodes and verify all remaining workload pods get scheduled")
 	tc.UncordonNodes(nodesToCordon[1:])
 
@@ -362,6 +381,27 @@ func Test_GS5_GangSchedulingWithMinReplicas(t *testing.T) {
 	tc.ListPodsAndAssertDistinctNodes()
 
 	Logger.Info("🎉 Gang-scheduling min-replicas test (GS-5) completed successfully!")
+}
+
+func waitForDependencyGate(t *testing.T, tc *testctx.TestContext, tail *corev1.Pod, gated bool) {
+	t.Helper()
+	key := client.ObjectKeyFromObject(tail)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		var pod corev1.Pod
+		require.NoError(c, tc.Client.Get(tc.Ctx, key, &pod))
+		require.Equal(c, tail.UID, pod.UID)
+		assert.Equal(c, corev1.PodPending, pod.Status.Phase)
+		assert.Equal(c, gated, hasSchedulingGate(&pod, "grove.io/podgang-pending-creation"))
+		cond, found := lo.Find(pod.Status.Conditions, func(cond corev1.PodCondition) bool {
+			return cond.Type == "grove.io/SchedulingGated"
+		})
+		require.Equal(c, gated, found, "conditions on %s: %v", key, pod.Status.Conditions)
+		if gated {
+			assert.Equal(c, corev1.ConditionTrue, cond.Status)
+			assert.Equal(c, constants.ReasonWaitingForDependency, cond.Reason)
+			assert.NotEmpty(c, cond.Message)
+		}
+	}, tc.Timeout, tc.Interval, "waiting for Grove gate on %s, gated=%t", key, gated)
 }
 
 // Test_GS6_GangSchedulingWithPCSGScalingMinReplicas tests gang-scheduling behavior with PCSG scaling and min-replicas
