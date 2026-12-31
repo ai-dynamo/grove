@@ -78,6 +78,9 @@ const (
 	labelSubGroup          = "kai.scheduler/subgroup-name"
 	podGangFinalizer       = "kai.scheduler/pcs-replica-podgroup"
 
+	annotationKeyTopologySource = "topology.kai/source"
+	topologySourceSystem        = "system"
+
 	// stalenessGracePeriodNeverEvict disables KAI stale gang eviction, because Grove terminates gangs itself.
 	stalenessGracePeriodNeverEvict = -1 * time.Second
 )
@@ -493,6 +496,11 @@ func (b *schedulerBackend) inheritRuntimeManagedFields(oldPodGroup, newPodGroup 
 	newPodGroupCopy.Spec.MarkUnschedulable = oldPodGroup.Spec.MarkUnschedulable
 	newPodGroupCopy.Spec.SchedulingBackoff = oldPodGroup.Spec.SchedulingBackoff
 	newPodGroupCopy.Spec.Queue = oldPodGroup.Spec.Queue
+	// A node pool can supply a default after creation. Explicit workload placement takes precedence.
+	if oldPodGroup.Annotations[annotationKeyTopologySource] == topologySourceSystem &&
+		newPodGroupCopy.Spec.TopologyConstraint == (kaischedulingv2alpha2.TopologyConstraint{}) {
+		newPodGroupCopy.Spec.TopologyConstraint = oldPodGroup.Spec.TopologyConstraint
+	}
 
 	if newPodGroupCopy.Labels == nil {
 		newPodGroupCopy.Labels = map[string]string{}
