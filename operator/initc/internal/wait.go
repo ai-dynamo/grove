@@ -18,7 +18,6 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
@@ -233,31 +232,36 @@ func (c *ParentPodCliqueDependencies) registerEventHandler(factory informers.Sha
 
 // refreshReadyPodsOfPodClique updates the ready pod count for the PodClique that owns the given pod.
 func (c *ParentPodCliqueDependencies) refreshReadyPodsOfPodClique(pod *corev1.Pod, deletionEvent bool) {
-	// Find which parent PodClique this pod belongs to by name prefix matching
-	podCliqueName, ok := lo.Find(lo.Keys(c.pclqFQNToMinAvailable), func(podCliqueFQN string) bool {
-		return strings.HasPrefix(pod.Name, podCliqueFQN)
-	})
+	// Drop any earlier record of this pod first, so a pod whose PodClique label was removed or changed
+	// is not left counted as ready under its old PodClique.
+	for _, readyPods := range c.currentPCLQReadyPods {
+		readyPods.Delete(pod.Name)
+	}
+	if deletionEvent {
+		return
+	}
+
+	// Find which parent PodClique this pod belongs to using the PodClique label set on every Grove pod.
+	podCliqueName, ok := pod.Labels[apicommon.LabelPodClique]
 	if !ok {
+		return // Pod is not managed by a PodClique
+	}
+	if _, tracked := c.pclqFQNToMinAvailable[podCliqueName]; !tracked {
 		return // Pod doesn't belong to any tracked parent PodClique
 	}
 
 	// A Pod with a deletionTimestamp is going away even if its Ready condition is still true during the
 	// grace period; the operator already leaves such Pods out of PodClique.Status.ReadyReplicas, so do the same here.
-	if deletionEvent || pod.DeletionTimestamp != nil {
-		c.currentPCLQReadyPods[podCliqueName].Delete(pod.Name)
+	if pod.DeletionTimestamp != nil {
 		return
 	}
 
-	// Check if pod is in Ready state
-	readyCondition, ok := lo.Find(pod.Status.Conditions, func(podCondition corev1.PodCondition) bool {
+	// Count the pod only while it is in Ready state
+	readyCondition, found := lo.Find(pod.Status.Conditions, func(podCondition corev1.PodCondition) bool {
 		return podCondition.Type == corev1.PodReady
 	})
-	podReady := ok && readyCondition.Status == corev1.ConditionTrue
-
-	if podReady {
+	if found && readyCondition.Status == corev1.ConditionTrue {
 		c.currentPCLQReadyPods[podCliqueName].Insert(pod.Name)
-	} else {
-		c.currentPCLQReadyPods[podCliqueName].Delete(pod.Name)
 	}
 }
 
