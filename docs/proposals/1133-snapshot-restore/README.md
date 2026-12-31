@@ -87,7 +87,6 @@ flowchart TB
 - **Snapshot saves the capture pod once the app is ready.** It uses a check the app already has, such as its readiness route ([Part 4](#part-4-capturing-a-snapshot-steps-1-to-3-in-the-diagram)).
 - **A restored pod turns Ready only once Snapshot finishes the restore** ([Part 5](#part-5-creating-pods-from-a-snapshot-steps-4-and-5-in-the-diagram)).
 - **A restored app keeps the capture pod's startup values.** Values it read at startup, such as its pod index, are the capture pod's, not its own ([Limitations](#limitations)).
-- **The capture pod doesn't carry the labels set on the clique.** So a network policy that selects pods by those labels doesn't cover it. For example, if such a policy is what lets the clique's pods download the model, the capture can't download it, and the clique starts cold ([Limitations](#limitations)).
 
 ### Modes and their trade-off
 
@@ -126,7 +125,6 @@ sequenceDiagram
 
 - **A restored app keeps the capture pod's per-pod values.** An app that reads its `GROVE_*` values at startup ([common patterns](https://github.com/ai-dynamo/grove/blob/72a3335bea7ed6dc2681b3fef53a870047aca955/docs/user-guide/03_environment-variables-for-pod-discovery/04_common-patterns-and-takeaways.md#key-takeaways)) holds the capture pod's after a restore, and the system gives the restored process the capture pod's hostname too, because Snapshot restores the process as it was ([refreshing the environment](https://github.com/ai-dynamo/snapshot/blob/20da86685e0bef7282aec5a9c1eccd862b524270/docs/reference/workload-contract.md#refreshing-the-environment)). The pod's labels and DNS name stay its own. Grove's user guide will document this.
 - **Snapshot's own limits apply.** Pods that Snapshot can't save or restore can't use snapshots ([Snapshot's limitations](https://github.com/ai-dynamo/snapshot/blob/20da86685e0bef7282aec5a9c1eccd862b524270/docs/overview/limitations.md#current-limitations)), such as an app that needs io_uring, a pod on MIG or vGPU, or a restore onto a node whose kernel, driver or GPUs differ from the capture's ([checks.go](https://github.com/ai-dynamo/snapshot/blob/20da86685e0bef7282aec5a9c1eccd862b524270/api/compat/checks.go)). After a driver or kernel upgrade, restores fail on upgraded nodes until the failure limit turns the snapshot off ([Part 6](#part-6-restore-failures-step-7-in-the-diagram)).
-- **A network policy can block the capture.** The capture pod carries none of the labels set on the clique, so NetworkPolicies that select the clique's pods by those labels don't apply to it. In a namespace that blocks traffic by default, a capture that needs to reach a model store or another service fails, and the clique starts cold.
 - **Apps that need another clique to start can't be captured in snapshot-first mode.** The capture pod runs before the other cliques' pods, so it never gets ready and the clique starts cold. The pod group design captures such cliques together when they share a scaling group ([GREP-1134](https://github.com/ai-dynamo/grove/issues/1134)).
 #### Risks
 
