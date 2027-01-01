@@ -143,7 +143,7 @@ func TestRunConcurrentlyWithBounds(t *testing.T) {
 			for i := range 6 {
 				tasks = append(tasks, Task{
 					Name: fmt.Sprintf("task-%d", i),
-					Fn: func(ctx context.Context) error {
+					Fn: func(_ context.Context) error {
 						current := running.Add(1)
 						for {
 							observed := peak.Load()
