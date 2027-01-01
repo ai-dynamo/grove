@@ -749,6 +749,26 @@ func TestValidateServerConfiguration(t *testing.T) {
 			expectedFields: []string{"server.webhooks.serverCertDir"},
 			expectedTypes:  []field.ErrorType{field.ErrorTypeRequired},
 		},
+		{
+			name:   "valid: certProvisionMode is auto",
+			mutate: func(in *input) { in.server.Webhooks.CertProvisionMode = configv1beta1.CertProvisionModeAuto },
+		},
+		{
+			name:   "valid: certProvisionMode is manual",
+			mutate: func(in *input) { in.server.Webhooks.CertProvisionMode = configv1beta1.CertProvisionModeManual },
+		},
+		{
+			name:           "invalid: certProvisionMode is not a supported mode",
+			mutate:         func(in *input) { in.server.Webhooks.CertProvisionMode = "automatic" },
+			expectedFields: []string{"server.webhooks.certProvisionMode"},
+			expectedTypes:  []field.ErrorType{field.ErrorTypeNotSupported},
+		},
+		{
+			name:           "invalid: certProvisionMode has the wrong case",
+			mutate:         func(in *input) { in.server.Webhooks.CertProvisionMode = "Auto" },
+			expectedFields: []string{"server.webhooks.certProvisionMode"},
+			expectedTypes:  []field.ErrorType{field.ErrorTypeNotSupported},
+		},
 	}
 
 	for _, test := range tests {

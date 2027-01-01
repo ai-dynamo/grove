@@ -118,7 +118,8 @@ func validateClientConnectionConfiguration(cfg configv1beta1.ClientConnectionCon
 	return allErrs
 }
 
-// validateServerConfiguration validates the ports of all servers run by the operator, and the webhook certificate directory.
+// validateServerConfiguration validates the ports of all servers run by the operator, the webhook certificate
+// directory and the webhook cert provision mode.
 // The pprof server is configured in the debugging section, but it is validated here because its port must not collide
 // with the ports of the other servers.
 func validateServerConfiguration(server configv1beta1.ServerConfiguration, debugging *configv1beta1.DebuggingConfiguration, serverPath, debuggingPath *field.Path) field.ErrorList {
@@ -129,6 +130,10 @@ func validateServerConfiguration(server configv1beta1.ServerConfiguration, debug
 	allErrs = append(allErrs, validateUniquePort(server.Webhooks.Port, usedPorts, webhooksPath.Child("port"))...)
 	if len(strings.TrimSpace(server.Webhooks.ServerCertDir)) == 0 {
 		allErrs = append(allErrs, field.Required(webhooksPath.Child("serverCertDir"), "serverCertDir is required"))
+	}
+	// An empty certProvisionMode is valid here because defaulting sets it to auto.
+	if mode := server.Webhooks.CertProvisionMode; mode != "" && !slices.Contains(configv1beta1.AllCertProvisionModes, mode) {
+		allErrs = append(allErrs, field.NotSupported(webhooksPath.Child("certProvisionMode"), mode, configv1beta1.AllCertProvisionModes))
 	}
 	if server.HealthProbes != nil {
 		allErrs = append(allErrs, validateUniquePort(server.HealthProbes.Port, usedPorts, serverPath.Child("healthProbes", "port"))...)
