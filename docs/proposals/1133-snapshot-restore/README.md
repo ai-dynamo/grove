@@ -262,7 +262,7 @@ A failed restore turns the pod's `nvidia.com/Restored` condition `False`. Grove 
 **Where** The PodClique controller finds failed restores where it deletes terminal pods, and records each one there ([syncflow.go](https://github.com/ai-dynamo/grove/blob/72a3335bea7ed6dc2681b3fef53a870047aca955/operator/internal/controller/podclique/components/pod/syncflow.go#L402)). Once the snapshot is unusable, pod creation skips the restore settings right after `buildResource` ([task.go](https://github.com/ai-dynamo/grove/blob/72a3335bea7ed6dc2681b3fef53a870047aca955/operator/internal/controller/podclique/components/pod/task.go#L44)), so new pods start cold.
 
 - **Snapshot retries first.** Grove sets each restore pod's retry limit from `restoreRetryLimit`, two by default ([restore_retry.go](https://github.com/ai-dynamo/snapshot/blob/20da86685e0bef7282aec5a9c1eccd862b524270/api/podcontract/restore_retry.go#L12-L16)).
-- **Then Snapshot starts it cold in the same pod.** Grove asks for Snapshot's cold start on every restore pod ([restore_failure_policy.go](https://github.com/ai-dynamo/snapshot/blob/20da86685e0bef7282aec5a9c1eccd862b524270/api/podcontract/restore_failure_policy.go#L11-L14)), so a restore that fails before it touches the container runs the clique's own command. Grove counts that pod and keeps it until its container starts again. Snapshot doesn't restore that container or start it cold again ([controller.go](https://github.com/ai-dynamo/snapshot/blob/20da86685e0bef7282aec5a9c1eccd862b524270/agent/internal/controller/controller.go#L810-L816)), so Grove then replaces the pod.
+- **Then Snapshot starts it cold in the same pod.** Grove asks for Snapshot's cold start on every restore pod ([restore_failure_policy.go](https://github.com/ai-dynamo/snapshot/blob/20da86685e0bef7282aec5a9c1eccd862b524270/api/podcontract/restore_failure_policy.go#L11-L14)), so a restore that fails before it touches the container runs the clique's own command. Grove counts that pod and keeps it. If its container starts again, Snapshot restores into the new container the same way, cold start included ([#1665](https://github.com/ai-dynamo/snapshot/pull/1665)).
 - **One failure per pod.** A pod counts once when Snapshot ends its restore, hung ones included, however many attempts it made.
 - **Counted in memory.** The operator keeps each snapshot's failed pods in memory.
 - **Unusable at the limit.** At `restoreFailureLimit`, three by default, Grove marks the snapshot unusable.
@@ -273,7 +273,7 @@ for _, pod := range terminalOrFailedRestorePods(pclq) {
     if isFailedRestore(pod) {
         failures.Add(snapshotOf(pod), pod.UID)
     }
-    if !startedCold(pod) || restartedAfterColdStart(pod) {
+    if !startedCold(pod) {
         deletePod(pod)
     }
 }
