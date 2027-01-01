@@ -287,6 +287,9 @@ const (
 	CertProvisionModeManual CertProvisionMode = "manual"
 )
 
+// AllCertProvisionModes is a slice of all available cert provision modes.
+var AllCertProvisionModes = []CertProvisionMode{CertProvisionModeAuto, CertProvisionModeManual}
+
 const (
 	// DefaultWebhookSecretName is the default name of the Secret containing webhook TLS certificates.
 	DefaultWebhookSecretName = "grove-webhook-server-cert"
