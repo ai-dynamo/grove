@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -130,6 +131,55 @@ func TestRunConcurrentlyWithSlowStart(t *testing.T) {
 			assert.Len(t, actualRunResult.SuccessfulTasks, tc.expectedSuccessfulTasks)
 			assert.Len(t, actualRunResult.FailedTasks, tc.expectedFailedTasks)
 			assert.Len(t, actualRunResult.SkippedTasks, tc.expectedSkippedTasks)
+		})
+	}
+}
+
+func TestRunConcurrentlyWithBounds(t *testing.T) {
+	for _, bound := range []int{2, 1, 0, -3} {
+		t.Run(fmt.Sprintf("bound %d", bound), func(t *testing.T) {
+			var running, peak atomic.Int32
+			tasks := make([]Task, 0, 6)
+			for i := range 6 {
+				tasks = append(tasks, Task{
+					Name: fmt.Sprintf("task-%d", i),
+					Fn: func(_ context.Context) error {
+						current := running.Add(1)
+						for {
+							observed := peak.Load()
+							if current <= observed || peak.CompareAndSwap(observed, current) {
+								break
+							}
+						}
+						time.Sleep(20 * time.Millisecond)
+						running.Add(-1)
+						return nil
+					},
+				})
+			}
+
+			result := RunConcurrentlyWithBounds(context.Background(), logr.Discard(), tasks, bound)
+
+			assert.False(t, result.HasErrors())
+			assert.Len(t, result.SuccessfulTasks, len(tasks))
+			assert.LessOrEqual(t, peak.Load(), int32(max(bound, 1)), "more tasks ran at once than the bound allows")
+			if bound >= 1 {
+				assert.Equal(t, int32(bound), peak.Load(), "the bound should still allow that many tasks at once")
+			}
+		})
+	}
+}
+
+func TestRunConcurrentlyWithSlowStartNonPositiveInitialBatchSize(t *testing.T) {
+	for _, initialBatchSize := range []int{0, -1} {
+		t.Run(fmt.Sprintf("initialBatchSize %d", initialBatchSize), func(t *testing.T) {
+			tasks := createTasks([]testTaskConfig{{namePrefix: "task-a", numTasks: 3, taskType: successful}})
+
+			result := RunConcurrentlyWithSlowStart(context.Background(), logr.Discard(), initialBatchSize, tasks)
+
+			assert.False(t, result.HasErrors())
+			assert.Len(t, result.SuccessfulTasks, len(tasks))
+			assert.Empty(t, result.SkippedTasks)
 		})
 	}
 }
