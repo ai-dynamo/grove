@@ -614,6 +614,56 @@ func TestValidateClientConnectionConfiguration(t *testing.T) {
 			expectedFields: []string{"clientConnection.burst"},
 			expectedTypes:  []field.ErrorType{field.ErrorTypeInvalid},
 		},
+		{
+			name:         "valid: content types unset",
+			config:       configv1beta1.ClientConnectionConfiguration{Burst: 120},
+			expectErrors: 0,
+		},
+		{
+			name: "valid: json content type and accept list",
+			config: configv1beta1.ClientConnectionConfiguration{
+				Burst:              120,
+				ContentType:        "application/json",
+				AcceptContentTypes: "application/vnd.kubernetes.protobuf,application/json",
+			},
+			expectErrors: 0,
+		},
+		{
+			name: "valid: accept list with media type parameters",
+			config: configv1beta1.ClientConnectionConfiguration{
+				Burst:              120,
+				AcceptContentTypes: "application/json;as=Table;v=v1;g=meta.k8s.io, application/json",
+			},
+			expectErrors: 0,
+		},
+		{
+			name:           "invalid: malformed content type",
+			config:         configv1beta1.ClientConnectionConfiguration{Burst: 120, ContentType: "not a media type"},
+			expectErrors:   1,
+			expectedFields: []string{"clientConnection.contentType"},
+			expectedTypes:  []field.ErrorType{field.ErrorTypeInvalid},
+		},
+		{
+			name:           "invalid: wildcard content type",
+			config:         configv1beta1.ClientConnectionConfiguration{Burst: 120, ContentType: "*/*"},
+			expectErrors:   1,
+			expectedFields: []string{"clientConnection.contentType"},
+			expectedTypes:  []field.ErrorType{field.ErrorTypeInvalid},
+		},
+		{
+			name:           "invalid: malformed accept content type",
+			config:         configv1beta1.ClientConnectionConfiguration{Burst: 120, AcceptContentTypes: "application/json, not a media type"},
+			expectErrors:   1,
+			expectedFields: []string{"clientConnection.acceptContentTypes"},
+			expectedTypes:  []field.ErrorType{field.ErrorTypeInvalid},
+		},
+		{
+			name:           "invalid: empty accept content type entry",
+			config:         configv1beta1.ClientConnectionConfiguration{Burst: 120, AcceptContentTypes: "application/json,"},
+			expectErrors:   1,
+			expectedFields: []string{"clientConnection.acceptContentTypes"},
+			expectedTypes:  []field.ErrorType{field.ErrorTypeInvalid},
+		},
 	}
 
 	for _, test := range tests {
