@@ -112,6 +112,9 @@ func validateLeaderElectionConfiguration(cfg configv1beta1.LeaderElectionConfigu
 
 func validateClientConnectionConfiguration(cfg configv1beta1.ClientConnectionConfiguration, fldPath *field.Path) field.ErrorList {
 	allErrs := field.ErrorList{}
+	if cfg.QPS < 0 {
+		allErrs = append(allErrs, field.Invalid(fldPath.Child("qps"), cfg.QPS, "must be non-negative"))
+	}
 	if cfg.Burst < 0 {
 		allErrs = append(allErrs, field.Invalid(fldPath.Child("burst"), cfg.Burst, "must be non-negative"))
 	}
