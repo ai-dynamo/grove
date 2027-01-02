@@ -738,6 +738,36 @@ func TestValidateServerConfiguration(t *testing.T) {
 			expectedTypes:  []field.ErrorType{field.ErrorTypeDuplicate},
 		},
 		{
+			name:   "valid: pprof bind host is an IPv4 address",
+			mutate: func(in *input) { in.debugging.PprofBindHost = ptr.To("0.0.0.0") },
+		},
+		{
+			name:   "valid: pprof bind host is an IPv6 address",
+			mutate: func(in *input) { in.debugging.PprofBindHost = ptr.To("::1") },
+		},
+		{
+			name:   "valid: pprof bind host is a DNS name",
+			mutate: func(in *input) { in.debugging.PprofBindHost = ptr.To("localhost") },
+		},
+		{
+			name:           "invalid: pprof bind host is empty",
+			mutate:         func(in *input) { in.debugging.PprofBindHost = ptr.To("") },
+			expectedFields: []string{"debugging.pprofBindHost"},
+			expectedTypes:  []field.ErrorType{field.ErrorTypeRequired},
+		},
+		{
+			name:           "invalid: pprof bind host is not a host",
+			mutate:         func(in *input) { in.debugging.PprofBindHost = ptr.To("not a host") },
+			expectedFields: []string{"debugging.pprofBindHost"},
+			expectedTypes:  []field.ErrorType{field.ErrorTypeInvalid},
+		},
+		{
+			name:           "invalid: pprof bind host is a malformed IPv4 address",
+			mutate:         func(in *input) { in.debugging.PprofBindHost = ptr.To("999.999.999.999") },
+			expectedFields: []string{"debugging.pprofBindHost"},
+			expectedTypes:  []field.ErrorType{field.ErrorTypeInvalid},
+		},
+		{
 			name:           "invalid: serverCertDir is empty",
 			mutate:         func(in *input) { in.server.Webhooks.ServerCertDir = "" },
 			expectedFields: []string{"server.webhooks.serverCertDir"},
