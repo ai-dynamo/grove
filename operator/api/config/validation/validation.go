@@ -16,6 +16,7 @@ package validation
 
 import (
 	"fmt"
+	"net"
 	"slices"
 	"strings"
 	"time"
@@ -136,6 +137,9 @@ func validateServerConfiguration(server configv1beta1.ServerConfiguration, debug
 	if server.Metrics != nil {
 		allErrs = append(allErrs, validateUniquePort(server.Metrics.Port, usedPorts, serverPath.Child("metrics", "port"))...)
 	}
+	if debugging != nil && debugging.PprofBindHost != nil {
+		allErrs = append(allErrs, validateBindHost(*debugging.PprofBindHost, debuggingPath.Child("pprofBindHost"))...)
+	}
 	if debugging != nil && debugging.PprofBindPort != nil {
 		pprofPortPath := debuggingPath.Child("pprofBindPort")
 		if ptr.Deref(debugging.EnableProfiling, false) {
@@ -144,6 +148,29 @@ func validateServerConfiguration(server configv1beta1.ServerConfiguration, debug
 			// The pprof server does not listen when profiling is disabled, so its port cannot collide.
 			allErrs = append(allErrs, validatePort(*debugging.PprofBindPort, pprofPortPath)...)
 		}
+	}
+	return allErrs
+}
+
+// validateBindHost validates a host the operator binds a server to. An empty host would bind
+// on all interfaces, which for the pprof server would silently drop its loopback-only default,
+// so it is rejected: the field must be left unset to get the default, or set to an IP address
+// or DNS name to bind explicitly.
+func validateBindHost(host string, fldPath *field.Path) field.ErrorList {
+	if len(strings.TrimSpace(host)) == 0 {
+		return field.ErrorList{field.Required(fldPath, "host is required when set; leave it unset for the default")}
+	}
+	if net.ParseIP(host) != nil {
+		return nil
+	}
+	// A value made only of digits and dots, or containing a colon, can only be meant as an
+	// IP address, so do not let it through as a DNS name.
+	if strings.Contains(host, ":") || strings.Trim(host, "0123456789.") == "" {
+		return field.ErrorList{field.Invalid(fldPath, host, "must be a valid IP address or DNS name")}
+	}
+	allErrs := field.ErrorList{}
+	for _, msg := range utilvalidation.IsDNS1123Subdomain(host) {
+		allErrs = append(allErrs, field.Invalid(fldPath, host, msg))
 	}
 	return allErrs
 }
