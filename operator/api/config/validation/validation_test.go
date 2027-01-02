@@ -614,6 +614,20 @@ func TestValidateClientConnectionConfiguration(t *testing.T) {
 			expectedFields: []string{"clientConnection.burst"},
 			expectedTypes:  []field.ErrorType{field.ErrorTypeInvalid},
 		},
+		{
+			name:           "invalid: negative QPS",
+			config:         configv1beta1.ClientConnectionConfiguration{QPS: -5.0, Burst: 120},
+			expectErrors:   1,
+			expectedFields: []string{"clientConnection.qps"},
+			expectedTypes:  []field.ErrorType{field.ErrorTypeInvalid},
+		},
+		{
+			name:           "invalid: negative QPS and burst",
+			config:         configv1beta1.ClientConnectionConfiguration{QPS: -5.0, Burst: -1},
+			expectErrors:   2,
+			expectedFields: []string{"clientConnection.qps", "clientConnection.burst"},
+			expectedTypes:  []field.ErrorType{field.ErrorTypeInvalid, field.ErrorTypeInvalid},
+		},
 	}
 
 	for _, test := range tests {
