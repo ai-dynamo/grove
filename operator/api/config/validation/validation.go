@@ -16,6 +16,7 @@ package validation
 
 import (
 	"fmt"
+	"mime"
 	"slices"
 	"strings"
 	"time"
@@ -114,6 +115,19 @@ func validateClientConnectionConfiguration(cfg configv1beta1.ClientConnectionCon
 	allErrs := field.ErrorList{}
 	if cfg.Burst < 0 {
 		allErrs = append(allErrs, field.Invalid(fldPath.Child("burst"), cfg.Burst, "must be non-negative"))
+	}
+	if contentType := strings.TrimSpace(cfg.ContentType); len(contentType) > 0 {
+		if mediaType, _, err := mime.ParseMediaType(contentType); err != nil || strings.Contains(mediaType, "*") {
+			allErrs = append(allErrs, field.Invalid(fldPath.Child("contentType"), cfg.ContentType, "must be a valid media type"))
+		}
+	}
+	if len(strings.TrimSpace(cfg.AcceptContentTypes)) > 0 {
+		for _, accept := range strings.Split(cfg.AcceptContentTypes, ",") {
+			if _, _, err := mime.ParseMediaType(strings.TrimSpace(accept)); err != nil {
+				allErrs = append(allErrs, field.Invalid(fldPath.Child("acceptContentTypes"), cfg.AcceptContentTypes, "must be a comma-separated list of valid media types"))
+				break
+			}
+		}
 	}
 	return allErrs
 }
