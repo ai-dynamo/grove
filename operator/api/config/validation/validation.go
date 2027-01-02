@@ -39,6 +39,7 @@ func ValidateOperatorConfiguration(config *configv1beta1.OperatorConfiguration) 
 	allErrs = append(allErrs, validateClientConnectionConfiguration(config.ClientConnection, field.NewPath("clientConnection"))...)
 	allErrs = append(allErrs, validateServerConfiguration(config.Server, config.Debugging, field.NewPath("server"), field.NewPath("debugging"))...)
 	allErrs = append(allErrs, validateControllerConfiguration(config.Controllers, field.NewPath("controllers"))...)
+	allErrs = append(allErrs, validateAuthorizerConfiguration(config.Authorizer, field.NewPath("authorizer"))...)
 	return allErrs
 }
 
@@ -215,4 +216,45 @@ func mustBeGreaterThanZeroDuration(duration metav1.Duration, fldPath *field.Path
 		allErrs = append(allErrs, field.Invalid(fldPath, duration, "must be greater than 0"))
 	}
 	return allErrs
+}
+
+// validateAuthorizerConfiguration checks that every exempt username can actually match a request user.
+// The authorizer compares entries exactly against the authenticated username, so an entry that is not a
+// well-formed service account username (system:serviceaccount:<namespace>:<name>) or another system user
+// (for example the chart default system:kube-controller-manager) silently exempts nobody.
+func validateAuthorizerConfiguration(cfg configv1beta1.AuthorizerConfig, fldPath *field.Path) field.ErrorList {
+	allErrs := field.ErrorList{}
+	userNamesPath := fldPath.Child("exemptServiceAccountUserNames")
+	for i, userName := range cfg.ExemptServiceAccountUserNames {
+		if msg := validateExemptUserName(userName); msg != "" {
+			allErrs = append(allErrs, field.Invalid(userNamesPath.Index(i), userName, msg))
+		}
+	}
+	return allErrs
+}
+
+func validateExemptUserName(userName string) string {
+	const serviceAccountPrefix = "system:serviceaccount:"
+	if rest, ok := strings.CutPrefix(userName, serviceAccountPrefix); ok {
+		namespace, name, found := strings.Cut(rest, ":")
+		if !found {
+			return "must be of the form system:serviceaccount:<namespace>:<service-account-name>"
+		}
+		if msgs := utilvalidation.IsDNS1123Label(namespace); len(msgs) > 0 {
+			return fmt.Sprintf("namespace %q is not a valid namespace name: %s", namespace, strings.Join(msgs, ", "))
+		}
+		if msgs := utilvalidation.IsDNS1123Subdomain(name); len(msgs) > 0 {
+			return fmt.Sprintf("service account name %q is not a valid service account name: %s", name, strings.Join(msgs, ", "))
+		}
+		return ""
+	}
+	if rest, ok := strings.CutPrefix(userName, "system:"); ok {
+		for _, segment := range strings.Split(rest, ":") {
+			if len(segment) == 0 || strings.TrimSpace(segment) != segment {
+				return "must be of the form system:serviceaccount:<namespace>:<service-account-name> or another system user such as system:kube-controller-manager"
+			}
+		}
+		return ""
+	}
+	return "must be of the form system:serviceaccount:<namespace>:<service-account-name> or another system user such as system:kube-controller-manager"
 }
