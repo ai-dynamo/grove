@@ -106,6 +106,11 @@ func validateLeaderElectionConfiguration(cfg configv1beta1.LeaderElectionConfigu
 	}
 	if len(cfg.ResourceName) == 0 {
 		allErrs = append(allErrs, field.Required(fldPath.Child("resourceName"), "resourceName is required"))
+	} else {
+		// The resourceName names the leader election Lease or ConfigMap, so it must be a valid object name.
+		for _, msg := range utilvalidation.IsDNS1123Subdomain(cfg.ResourceName) {
+			allErrs = append(allErrs, field.Invalid(fldPath.Child("resourceName"), cfg.ResourceName, msg))
+		}
 	}
 	return allErrs
 }

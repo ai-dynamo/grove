@@ -534,6 +534,39 @@ func TestValidateLeaderElectionConfiguration(t *testing.T) {
 			expectedTypes:  []field.ErrorType{field.ErrorTypeRequired},
 		},
 		{
+			name: "valid: resourceName with dots",
+			config: func() configv1beta1.LeaderElectionConfiguration {
+				c := validCfg
+				c.ResourceName = "grove.operator.lock"
+				return c
+			}(),
+			expectErrors: 0,
+		},
+		{
+			name: "invalid: resourceName with uppercase and underscores",
+			config: func() configv1beta1.LeaderElectionConfiguration {
+				c := validCfg
+				c.ResourceName = "Grove_Operator_Lock"
+				return c
+			}(),
+			expectErrors:   1,
+			expectedFields: []string{"leaderElection.resourceName"},
+			expectedTypes:  []field.ErrorType{field.ErrorTypeInvalid},
+			expectedValues: []any{"Grove_Operator_Lock"},
+		},
+		{
+			name: "invalid: resourceName with a leading hyphen",
+			config: func() configv1beta1.LeaderElectionConfiguration {
+				c := validCfg
+				c.ResourceName = "-lock"
+				return c
+			}(),
+			expectErrors:   1,
+			expectedFields: []string{"leaderElection.resourceName"},
+			expectedTypes:  []field.ErrorType{field.ErrorTypeInvalid},
+			expectedValues: []any{"-lock"},
+		},
+		{
 			name: "invalid: all durations zero, missing resourceLock and resourceName",
 			config: configv1beta1.LeaderElectionConfiguration{
 				Enabled: true,
