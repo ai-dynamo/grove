@@ -116,6 +116,7 @@ func createManagerOptions(operatorCfg *configv1beta1.OperatorConfiguration) ctrl
 		LeaderElection:                operatorCfg.LeaderElection.Enabled,
 		LeaderElectionID:              operatorCfg.LeaderElection.ResourceName,
 		LeaderElectionResourceLock:    operatorCfg.LeaderElection.ResourceLock,
+		LeaderElectionNamespace:       operatorCfg.LeaderElection.ResourceNamespace,
 		LeaderElectionReleaseOnCancel: true,
 		LeaseDuration:                 &operatorCfg.LeaderElection.LeaseDuration.Duration,
 		RenewDeadline:                 &operatorCfg.LeaderElection.RenewDeadline.Duration,

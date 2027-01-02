@@ -134,6 +134,7 @@ func TestCreateManagerOptions(t *testing.T) {
 
 		assert.True(t, opts.LeaderElection)
 		assert.Equal(t, "grove-operator-leader", opts.LeaderElectionID)
+		assert.Equal(t, "grove-system", opts.LeaderElectionNamespace)
 		assert.NotNil(t, opts.LeaseDuration)
 		assert.Equal(t, 30*time.Second, *opts.LeaseDuration)
 		assert.NotNil(t, opts.RenewDeadline)
