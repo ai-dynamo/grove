@@ -864,6 +864,70 @@ func TestValidateControllerConfiguration(t *testing.T) {
 	}
 }
 
+func TestValidateAuthorizerConfiguration(t *testing.T) {
+	fldPath := field.NewPath("authorizer")
+	tests := []struct {
+		name           string
+		userNames      []string
+		expectedFields []string
+	}{
+		{name: "valid: no exempt usernames"},
+		{
+			name: "valid: chart defaults",
+			userNames: []string{
+				"system:serviceaccount:kube-system:generic-garbage-collector",
+				"system:serviceaccount:kube-system:horizontal-pod-autoscaler",
+				"system:kube-controller-manager",
+				"system:serviceaccount:kai-scheduler:pod-grouper",
+			},
+		},
+		{
+			name:           "invalid: missing system prefix",
+			userNames:      []string{"kueue-system:kueue-controller-manager"},
+			expectedFields: []string{"authorizer.exemptServiceAccountUserNames[0]"},
+		},
+		{
+			name:           "invalid: empty entry",
+			userNames:      []string{""},
+			expectedFields: []string{"authorizer.exemptServiceAccountUserNames[0]"},
+		},
+		{
+			name:           "invalid: service account without a name",
+			userNames:      []string{"system:serviceaccount:kueue-system"},
+			expectedFields: []string{"authorizer.exemptServiceAccountUserNames[0]"},
+		},
+		{
+			name:           "invalid: namespace is not a DNS label",
+			userNames:      []string{"system:serviceaccount:Kueue_System:kueue-controller-manager"},
+			expectedFields: []string{"authorizer.exemptServiceAccountUserNames[0]"},
+		},
+		{
+			name:           "invalid: service account name is not a DNS subdomain",
+			userNames:      []string{"system:serviceaccount:kueue-system:Kueue_Controller"},
+			expectedFields: []string{"authorizer.exemptServiceAccountUserNames[0]"},
+		},
+		{
+			name: "invalid: second entry is malformed",
+			userNames: []string{
+				"system:serviceaccount:kueue-system:kueue-controller-manager",
+				"system:serviceaccount::kueue-controller-manager",
+			},
+			expectedFields: []string{"authorizer.exemptServiceAccountUserNames[1]"},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			errs := validateAuthorizerConfiguration(configv1beta1.AuthorizerConfig{Enabled: true, ExemptServiceAccountUserNames: test.userNames}, fldPath)
+			require.Len(t, errs, len(test.expectedFields), "unexpected validation errors: %v", errs)
+			for i, expectedField := range test.expectedFields {
+				assert.Equal(t, expectedField, errs[i].Field)
+				assert.Equal(t, field.ErrorTypeInvalid, errs[i].Type)
+			}
+		})
+	}
+}
+
 func TestValidateOperatorConfiguration(t *testing.T) {
 	validConfig := func() *configv1beta1.OperatorConfiguration {
 		return &configv1beta1.OperatorConfiguration{
